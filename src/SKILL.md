@@ -146,6 +146,11 @@ Workers without a label or a pane stay hidden. Do not add labels just to run a
 background worker. Use app commands when the user wants to see a new tab or
 split, hc for orchestration that need not change the screen.
 
+`hc keep TERMINAL` recovers a lost program only when it advertised a resume
+protocol; otherwise the terminal returns as a shell. It does not replay an
+uncertain task prompt and is not approval to retry a DAG task. Inspect the
+same task and use its explicit reconciliation/retry workflow separately.
+
 Closing a pane, tab or space ends the terminals in it. Core ends their dependent
 children and keeps children started with `--outlive-parent` running. On cores
 older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`

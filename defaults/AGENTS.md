@@ -138,10 +138,12 @@ the highlighted line shows where it will land.
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
-  Terminal panes are kept by their machine's core (`keep: true`). A lost
-  terminal (core crash, reboot, logout) gets a shell in its last folder,
-  with the same address; its original command is never run again. Splits
-  and mod panes stay. An exited or killed terminal is closed, not restarted.
+  Terminal panes are kept by their machine's core (`keep: true`). After a
+  terminal is lost, the core resumes the program only when it advertised a
+  resume protocol; otherwise it starts a shell in the last folder with the
+  same address. This does not replay an uncertain orchestration prompt or
+  authorize retrying a DAG task. Splits and mod panes stay. An ordinary
+  program exit or an explicit kill is final.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
 - Every terminal is a core terminal. Herdr labels the ones it starts with
   `herdr.space=<id>` and `herdr.tab=<id>`. **A terminal with those
@@ -1200,6 +1202,11 @@ CLI requires a Git checkout. `search QUERY [--run RUN] [--limit N]` searches
 metadata, notes, messages and the bounded prompt/report/receipt artifacts
 already recorded for attempts; it does not scan repositories, private agent
 sessions, or a vault, and is not a conversation transcript search.
+External GitHub PR/issue links stay separate from local DAG tasks: add an
+explicit URL as a task note to associate it; search then opens that task's
+review/worktree. This records a reference only and never writes to GitHub.
+`automations create` starts disabled; `automations run-due` only creates queued
+runs and never dispatches workers or installs a timer/cron job.
 
 ### Terminal link handlers
 
