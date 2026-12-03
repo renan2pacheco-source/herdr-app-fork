@@ -21,6 +21,8 @@ export default class OrchestrateReview extends View {
     this.notes = [];
     this.messages = [];
     this.inbox = [];
+    this.agentHistory = [];
+    this.agentHistoryError = "";
     this.replyToId = null;
     this.messageKind = "status";
     this.error = "";
@@ -45,6 +47,8 @@ export default class OrchestrateReview extends View {
     this.notes = [];
     this.messages = [];
     this.inbox = [];
+    this.agentHistory = [];
+    this.agentHistoryError = "";
     this.replyToId = null;
     this.note.set_value("");
     this.message.set_value("");
@@ -72,6 +76,20 @@ export default class OrchestrateReview extends View {
         this.cli(selection, "messages", "list", selection.run_id, selection.task_id),
         this.cli(selection, ...inboxArgs(selection, 500)),
       ]);
+      let agentHistory = [];
+      let agentHistoryError = "";
+      try {
+        const agents = await this.cli(selection, "agents", "list", "--run",
+          selection.run_id, "--limit", "500");
+        const attempts = (agents.agents ?? [])
+          .filter((agent) => agent.task_id === selection.task_id);
+        agentHistory = await Promise.all(attempts.map(async (agent) => ({
+          agent,
+          history: await this.cli(selection, "agents", "history", agent.id, "--limit", "100"),
+        })));
+      } catch (error) {
+        agentHistoryError = `Attempt history unavailable: ${failure(error)}`;
+      }
       const taskList = status.tasks ?? [];
       const task = taskList.find((item) => item.id === selection.task_id);
       let taskData = task ? { task, review: null } : null;
@@ -89,6 +107,8 @@ export default class OrchestrateReview extends View {
       this.notes = notes.notes ?? [];
       this.messages = messages.messages ?? [];
       this.inbox = inbox.messages ?? [];
+      this.agentHistory = agentHistory;
+      this.agentHistoryError = agentHistoryError;
       this.reviewError = reviewError;
       this.error = "";
     } catch (error) {
@@ -246,6 +266,19 @@ export default class OrchestrateReview extends View {
     const allMessages = new Map([...this.messages, ...this.inbox]
       .map((message) => [message.id, message]));
     const pendingMessageIds = new Set(this.inbox.map((message) => message.id));
+    const agentHistoryRows = this.agentHistory.flatMap(({ agent, history }) => [
+      v_flex().id(`orchestrate-agent-${agent.id}`).gap(3).px(6).py(5)
+        .rounded(5).bg(t.background)
+        .child(div().text_size(10).font_semibold()
+          .child(`Attempt ${agent.attempt} · ${agent.id.slice(0, 8)} · ${agent.status}`))
+        .child(div().text_size(9).text_color(t.dim)
+          .child(`Started ${agent.started_at} · ${agent.terminal || "no terminal recorded"}`)),
+      ...history.events.map((event) => div().id(`orchestrate-agent-event-${event.id}`)
+        .px(8).py(3).text_size(9).text_color(t.muted)
+        .child(`${event.created_at} · ${event.origin} · ${event.kind} · ${event.status}`)),
+      ...(history.truncated ? [div().text_size(9).text_color(t.dim)
+        .child(`History truncated: showing ${history.events.length} of ${history.total} events.`)] : []),
+    ]);
     const messageRows = [...allMessages.values()].sort((left, right) => left.id - right.id).map((message) => {
       const pending = pendingMessageIds.has(message.id);
       return v_flex().id(`orchestrate-message-${message.id}`).gap(4).px(6).py(5)
@@ -289,6 +322,13 @@ export default class OrchestrateReview extends View {
         .child(entry("Prompt", task.prompt))
         .child(entry("Report", task.report))
         .child(entry("Receipt", task.receipt))
+        .child(div().text_size(10).font_semibold().text_color(t.dim).child("Agent attempts"))
+        .when(this.agentHistory.length === 0 && !this.agentHistoryError, (el) =>
+           el.child(div().text_size(10).text_color(t.muted)
+             .child("No persisted attempts for this task.")))
+        .children(agentHistoryRows)
+        .when(Boolean(this.agentHistoryError), (el) => el.child(div().text_size(10)
+           .text_color(t.blocked).child(this.agentHistoryError)))
         .child(entry("Dependencies", task.depends_on?.map(dependency).join("\n")))
         .child(entry("Commits", review?.commits?.map((item) => `${item.hash} ${item.subject}`).join("\n")))
         .child(entry("Diff summary", review?.diffstat))
