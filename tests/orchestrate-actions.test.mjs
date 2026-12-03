@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   cliArgs, taskActions, taskWorkspaceContains, taskWorkspaceSpace, taskBranchMatches,
-  taskWorkspaceError,
+  taskWorkspaceError, automationSummary,
 } from "../defaults/mods/orchestrate/actions.mjs";
 import {
   cliArgs as reviewCliArgs,
@@ -32,6 +32,19 @@ test("builds argument arrays without shell parsing", () => {
     ["--state-db", "/var/state/task db.sqlite", "messages", "send", "run1", "task1", "Run tests; then report"],
   );
   assert.deepEqual(cliArgs(null, "runs"), ["runs"]);
+});
+
+test("summarizes automation status and nearest enabled local due time", () => {
+  assert.deepEqual(automationSummary([
+    { id: "later", enabled: true, next_run_at: "2026-01-02T00:00:00+00:00", next_run_local: "2026-01-01T16:00:00-08:00" },
+    { id: "off", enabled: false, next_run_at: "2026-01-01T00:00:00+00:00", next_run_local: "2025-12-31T16:00:00-08:00" },
+    { id: "soon", enabled: true, next_run_at: "2026-01-01T12:00:00+00:00", next_run_local: "2026-01-01T04:00:00-08:00" },
+  ]), {
+    enabled: 2,
+    disabled: 1,
+    next: "2026-01-01T04:00:00-08:00",
+  });
+  assert.deepEqual(automationSummary([]), { enabled: 0, disabled: 0, next: null });
 });
 
 test("offers only actions valid for each task state", () => {

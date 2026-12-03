@@ -13,6 +13,21 @@ export function parseCliResult(result) {
   }
 }
 
+export function automationSummary(automations) {
+  const items = Array.isArray(automations) ? automations : [];
+  const enabledItems = items.filter((item) => item?.enabled === true);
+  const next = enabledItems.reduce((soonest, item) =>
+    typeof item.next_run_at === "string"
+      && (!soonest || item.next_run_at < soonest.next_run_at)
+      ? item
+      : soonest, null);
+  return {
+    enabled: enabledItems.length,
+    disabled: items.length - enabledItems.length,
+    next: typeof next?.next_run_local === "string" ? next.next_run_local : null,
+  };
+}
+
 export function resolveStateDb(explicit, selection) {
   for (const value of [explicit?.state_db, selection?.state_db]) {
     if (typeof value === "string" && value.trim()) return value.trim();

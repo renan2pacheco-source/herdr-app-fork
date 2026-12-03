@@ -5,7 +5,7 @@ import {
   props, run, shared, setShared, spaces, theme, window,
 } from "herdr";
 import {
-  cliArgs, parseCliResult, resolveStateDb, taskActions,
+  automationSummary, cliArgs, parseCliResult, resolveStateDb, taskActions,
   taskWorkspaceError, taskWorkspaceSpace,
 } from "./actions.mjs";
 
@@ -21,6 +21,8 @@ export default class Orchestrate extends View {
     this.db = resolveStateDb(props() ?? {}, null);
     this.runs = [];
     this.tasks = [];
+    this.automations = [];
+    this.automationError = "";
     this.runId = null;
     this.pinnedRunId = null;
     this.busy = false;
@@ -49,6 +51,13 @@ export default class Orchestrate extends View {
       const runs = (await this.cli("runs")).runs ?? [];
       if (loadId !== this.loadId) return;
       this.runs = runs;
+      try {
+        this.automations = (await this.cli("automations", "list")).automations ?? [];
+        this.automationError = "";
+      } catch {
+        this.automationError = "Automation status unavailable";
+      }
+      if (loadId !== this.loadId) return;
       const cwd = focused()?.cwd;
       let runId = selectedRunId;
       if (cwd && !pinnedRunId) {
@@ -174,6 +183,9 @@ export default class Orchestrate extends View {
   render(cx) {
     const t = theme();
     const current = this.runs.find((item) => item.id === this.runId);
+    const automation = automationSummary(this.automations);
+    const automationStatus = this.automationError
+      || `${automation.enabled} enabled · ${automation.disabled} disabled${automation.next ? ` · next ${automation.next}` : ""}`;
     const selectRun = (id, cx) => {
       this.runId = this.pinnedRunId = id;
       this.load(cx);
@@ -219,12 +231,16 @@ export default class Orchestrate extends View {
         .child(button("orchestrate-new-run", "New run…", (_e, cx) => this.newRun(cx)))
         .when(current, (el) => el.child(button("orchestrate-dispatch", this.busy ? "…" : "Dispatch",
           (_e, cx) => this.act("dispatch", ["dispatch", this.runId], cx), true))))
-      .child(v_flex().flex_none().px(12).pb(7)
-        .child(div().text_size(10).text_color(t.dim).child("Runs"))
-        .child(h_flex().gap(4).overflow_x_scrollbar().children(this.runs.map((item) =>
-          button(`orchestrate-run-${item.id}`, `${item.goal} · ${item.tasks}`,
-            (_e, cx) => selectRun(item.id, cx), item.id === this.runId)))))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().children(rows.length
+       .child(v_flex().flex_none().px(12).pb(7)
+         .child(div().text_size(10).text_color(t.dim).child("Runs"))
+         .child(h_flex().gap(4).overflow_x_scrollbar().children(this.runs.map((item) =>
+           button(`orchestrate-run-${item.id}`, `${item.goal} · ${item.tasks}`,
+             (_e, cx) => selectRun(item.id, cx), item.id === this.runId)))))
+       .child(v_flex().id("orchestrate-automation-status").flex_none().px(12).pb(7).gap(2)
+         .child(div().text_size(10).text_color(t.dim).child("Automations"))
+         .child(div().text_size(9.5).text_color(this.automationError ? t.blocked : t.muted)
+           .truncate().child(automationStatus)))
+       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().children(rows.length
         ? rows
         : [div().px(12).py(16).text_size(11).text_color(t.dim)
           .child(this.loading ? "Loading…" : this.error || "Select a manifest to create a run.")]));
