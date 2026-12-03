@@ -1191,6 +1191,15 @@ Optional `messages send ... --request-id ID` deduplicates the same message
 within its run/task and rejects reuse with different content. Delivery is not
 proof of reading. Stopping or abandoning work never removes its branch or
 worktree. Stop, abandon and retry require explicit confirmation.
+The Orchestration sidebar searches only the selected SQLite database and opens
+matching tasks in review or matching workspace comments at their recorded Git
+root; unavailable paths are reported rather than redirected. Task notes and
+workspace comments are separate: notes belong to one run/task, while comments
+belong to a persisted canonical Git checkout. The `comments add|list WORKSPACE`
+CLI requires a Git checkout. `search QUERY [--run RUN] [--limit N]` searches
+metadata, notes, messages and the bounded prompt/report/receipt artifacts
+already recorded for attempts; it does not scan repositories, private agent
+sessions, or a vault, and is not a conversation transcript search.
 
 ### Terminal link handlers
 

@@ -28,6 +28,24 @@ export function automationSummary(automations) {
   };
 }
 
+export function searchResultTarget(result) {
+  if (result?.source === "workspace_comment") {
+    return {
+      kind: "workspace",
+      workspace_path: result.workspace_path ?? null,
+      workspace_available: result.workspace_available === true,
+    };
+  }
+  if (typeof result?.run_id !== "string" || typeof result?.task_id !== "string") return null;
+  return {
+    kind: "task",
+    run_id: result.run_id,
+    task_id: result.task_id,
+    workspace_path: result.workspace_path ?? null,
+    workspace_available: result.workspace_available === true,
+  };
+}
+
 export function resolveStateDb(explicit, selection) {
   for (const value of [explicit?.state_db, selection?.state_db]) {
     if (typeof value === "string" && value.trim()) return value.trim();

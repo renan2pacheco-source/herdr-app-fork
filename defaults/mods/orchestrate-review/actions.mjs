@@ -88,6 +88,14 @@ export function sendMessageArgs(selection, body, { kind = "status", deliver = fa
   ];
 }
 
+export function workspaceCommentAddArgs(workspacePath, body) {
+  return ["comments", "add", workspacePath, body];
+}
+
+export function workspaceCommentListArgs(workspacePath, limit = 100) {
+  return ["comments", "list", workspacePath, "--limit", String(limit)];
+}
+
 export function clearReplyDraft(view) {
   view.message.set_value("");
   view.replyToId = null;

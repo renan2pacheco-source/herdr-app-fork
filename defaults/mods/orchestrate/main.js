@@ -1,11 +1,11 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import {
   checking, exec, focused, notify, openOverlay, panes, pickFiles, pickFolder,
   props, run, shared, setShared, spaces, theme, window,
 } from "herdr";
 import {
-  automationSummary, cliArgs, parseCliResult, resolveStateDb, taskActions,
+  automationSummary, cliArgs, parseCliResult, resolveStateDb, searchResultTarget, taskActions,
   taskWorkspaceError, taskWorkspaceSpace,
 } from "./actions.mjs";
 
@@ -23,6 +23,14 @@ export default class Orchestrate extends View {
     this.tasks = [];
     this.automations = [];
     this.automationError = "";
+    this.searchResults = [];
+    this.searchError = "";
+    this.searching = false;
+    this.searchToken = 0;
+    this.searchInput = InputState.new({ placeholder: "Search notes, messages, attempts…" });
+    this.searchInput.on("change", (_e, cx) => {
+      this.search(this.searchInput.value(), cx);
+    });
     this.runId = null;
     this.pinnedRunId = null;
     this.busy = false;
@@ -104,6 +112,69 @@ export default class Orchestrate extends View {
     }
     this.busy = false;
     await this.load(cx);
+  }
+
+  async search(query, cx) {
+    const token = ++this.searchToken;
+    const value = String(query ?? "").trim();
+    if (!value) {
+      this.searchResults = [];
+      this.searchError = "";
+      this.searching = false;
+      cx.notify();
+      return;
+    }
+    this.searching = true;
+    this.searchError = "";
+    cx.notify();
+    try {
+      const result = await this.cli("search", value, "--limit", "30");
+      if (token !== this.searchToken) return;
+      this.searchResults = result.results ?? [];
+    } catch (error) {
+      if (token !== this.searchToken) return;
+      this.searchResults = [];
+      this.searchError = failure(error);
+    } finally {
+      if (token === this.searchToken) {
+        this.searching = false;
+        cx.notify();
+      }
+    }
+  }
+
+  openSearchResult(result, cx) {
+    const target = searchResultTarget(result);
+    if (!target) return;
+    if (target.kind === "workspace") {
+      if (!target.workspace_available || !target.workspace_path) {
+        notify({
+          title: "Workspace unavailable",
+          body: target.workspace_path ?? "The recorded workspace path is missing.",
+          level: "error",
+        });
+        return;
+      }
+      const existing = taskWorkspaceSpace(
+        { worktree: target.workspace_path }, spaces(), panes(),
+      );
+      if (existing) run("space.select", { id: existing.id });
+      else run("space.new", { folder: target.workspace_path, focus: true });
+      return;
+    }
+    this.runId = this.pinnedRunId = target.run_id;
+    const selection = {
+      run_id: target.run_id,
+      task_id: target.task_id,
+      state_db: this.db,
+    };
+    setShared(STATE_KEY, selection);
+    openOverlay({
+      mod: "orchestrate-review", kind: "window",
+      key: `orchestrate-review-${target.run_id}-${target.task_id}`,
+      width: 720, height: 680, props: selection,
+    });
+    this.load(cx);
   }
 
   async newRun(cx) {
@@ -218,6 +289,21 @@ export default class Orchestrate extends View {
           : div())
         .child(task.receipt ? div().pl(14).text_size(9).text_color(t.dim).truncate().child(task.receipt) : div());
     });
+    const searchRows = this.searchResults.map((result, index) => {
+      const target = searchResultTarget(result);
+      const label = result.task_id
+        ? `${result.run_id} · ${result.task_id} · ${result.source}`
+        : `${result.source} · ${result.workspace_path ?? "workspace"}`;
+      return h_flex().id(`orchestrate-search-result-${index}`).gap(6).px(6).py(4)
+        .hover((el) => el.bg(t.hover))
+        .child(v_flex().flex_1().min_w(0).cursor_pointer()
+          .on_click((_e, cx) => this.openSearchResult(result, cx))
+          .child(div().text_size(9).text_color(t.dim).truncate().child(label))
+          .child(div().text_size(9.5).text_color(t.muted).truncate().child(result.preview ?? "")))
+        .when(Boolean(target?.workspace_path), (el) => el.child(div().text_size(8.5)
+          .text_color(target.workspace_available ? t.muted : t.blocked)
+          .child(target.workspace_available ? "workspace" : "unavailable")));
+    });
     return v_flex().id("orchestrate-sidebar").size_full().min_h(0).bg(t.chrome).text_color(t.foreground)
       .child(h_flex().flex_none().px(12).py(9).gap(8).items_center()
         .child(div().flex_1().text_size(13).font_semibold().child("Orchestration"))
@@ -231,6 +317,13 @@ export default class Orchestrate extends View {
         .child(button("orchestrate-new-run", "New run…", (_e, cx) => this.newRun(cx)))
         .when(current, (el) => el.child(button("orchestrate-dispatch", this.busy ? "…" : "Dispatch",
           (_e, cx) => this.act("dispatch", ["dispatch", this.runId], cx), true))))
+      .child(v_flex().flex_none().px(12).pb(7).gap(4)
+        .child(Input.new(this.searchInput).h(30).px(8).rounded(5).border_1()
+          .border_color(t.input).bg(t.background).text_size(10.5).text_color(t.foreground))
+        .when(Boolean(this.searchInput.value().trim()), (el) => el.children(
+          searchRows.length ? searchRows : [div().text_size(9.5).text_color(this.searchError ? t.blocked : t.dim)
+            .child(this.searchError || (this.searching ? "Searching…" : "No results."))],
+        )))
        .child(v_flex().flex_none().px(12).pb(7)
          .child(div().text_size(10).text_color(t.dim).child("Runs"))
          .child(h_flex().gap(4).overflow_x_scrollbar().children(this.runs.map((item) =>

@@ -6,7 +6,7 @@ import {
 import {
   ackMessageArgs, canApplyReviewResponse, clearReplyDraft, cliArgs, inboxArgs, parseCliResult,
   reconcileArgs, replyMessageArgs, resolveStateDb, retryArgs, reviewSelection, sameReviewSelection,
-  sendMessageArgs, taskActions,
+  sendMessageArgs, taskActions, workspaceCommentAddArgs, workspaceCommentListArgs,
 } from "./actions.mjs";
 
 const failure = (error) => String(error?.stderr || error?.stdout || error?.message || error).trim();
@@ -19,6 +19,8 @@ export default class OrchestrateReview extends View {
     this.taskData = null;
     this.taskList = [];
     this.notes = [];
+    this.workspaceComments = [];
+    this.workspaceCommentsError = "";
     this.messages = [];
     this.inbox = [];
     this.agentHistory = [];
@@ -30,6 +32,7 @@ export default class OrchestrateReview extends View {
     this.busy = false;
     this.loading = false;
     this.note = TextareaState.new({ placeholder: "Write a note…" });
+    this.workspaceComment = TextareaState.new({ placeholder: "Comment on this workspace…" });
     this.message = TextareaState.new({ placeholder: "Write a message…" });
     if (!checking() && !props()?.confirmAction) this.syncSelection(cx);
   }
@@ -45,12 +48,15 @@ export default class OrchestrateReview extends View {
     this.taskData = null;
     this.taskList = [];
     this.notes = [];
+    this.workspaceComments = [];
+    this.workspaceCommentsError = "";
     this.messages = [];
     this.inbox = [];
     this.agentHistory = [];
     this.agentHistoryError = "";
     this.replyToId = null;
     this.note.set_value("");
+    this.workspaceComment.set_value("");
     this.message.set_value("");
     this.error = "";
     this.reviewError = "";
@@ -94,17 +100,28 @@ export default class OrchestrateReview extends View {
       const task = taskList.find((item) => item.id === selection.task_id);
       let taskData = task ? { task, review: null } : null;
       let reviewError = "";
+      let workspaceComments = [];
+      let workspaceCommentsError = "";
       if (task?.worktree) {
         try {
           taskData = await this.cli(selection, "show", selection.run_id, selection.task_id);
         } catch (error) {
           reviewError = `Review data unavailable: ${failure(error)}`;
         }
+        try {
+          const comments = await this.cli(selection,
+            ...workspaceCommentListArgs(task.worktree, 500));
+          workspaceComments = comments.comments ?? [];
+        } catch (error) {
+          workspaceCommentsError = `Workspace comments unavailable: ${failure(error)}`;
+        }
       }
       if (!canApplyReviewResponse(requestId, this.requestId, selection, this.currentSelection())) return;
       this.taskList = taskList;
       this.taskData = taskData;
       this.notes = notes.notes ?? [];
+      this.workspaceComments = workspaceComments;
+      this.workspaceCommentsError = workspaceCommentsError;
       this.messages = messages.messages ?? [];
       this.inbox = inbox.messages ?? [];
       this.agentHistory = agentHistory;
@@ -174,6 +191,15 @@ export default class OrchestrateReview extends View {
       "notes", "add", p.run_id, p.task_id, this.note.value(),
     ], cx);
     if (succeeded) this.note.set_value("");
+  }
+
+  async saveWorkspaceComment(cx) {
+    const workspace = this.taskData?.task?.worktree;
+    if (!workspace) return;
+    const succeeded = await this.mutate("add workspace comment", [
+      ...workspaceCommentAddArgs(workspace, this.workspaceComment.value()),
+    ], cx);
+    if (succeeded) this.workspaceComment.set_value("");
   }
 
   async sendMessage(deliver, cx) {
@@ -333,10 +359,14 @@ export default class OrchestrateReview extends View {
         .child(entry("Commits", review?.commits?.map((item) => `${item.hash} ${item.subject}`).join("\n")))
         .child(entry("Diff summary", review?.diffstat))
         .child(entry("Patch", review?.patch))
-        .child(entry("Notes", this.notes.map((note) => `${note.author} · ${note.created_at}\n${note.body}`).join("\n\n")))
-         .child(div().text_size(10).font_semibold().text_color(t.dim)
-           .child(`Messages · ${this.inbox.length}${this.inbox.length === 500 ? "+" : ""} pending`))
-         .children(messageRows)
+        .child(entry("Task notes", this.notes.map((note) => `${note.author} · ${note.created_at}\n${note.body}`).join("\n\n")))
+        .child(entry("Workspace comments", this.workspaceComments.map((comment) =>
+          `${comment.author} · ${comment.created_at}\n${comment.body}`).join("\n\n")))
+        .when(Boolean(this.workspaceCommentsError), (el) => el.child(div().text_size(9.5)
+          .text_color(t.blocked).child(this.workspaceCommentsError)))
+        .child(div().text_size(10).font_semibold().text_color(t.dim)
+          .child(`Messages · ${this.inbox.length}${this.inbox.length === 500 ? "+" : ""} pending`))
+        .children(messageRows)
         .when(Boolean(this.error || this.reviewError), (el) => el.child(div().text_color(t.blocked)
           .child(this.error || this.reviewError))))
       .child(Textarea.new(this.note).h(60).rounded(6).border_1().border_color(t.input)
@@ -344,6 +374,13 @@ export default class OrchestrateReview extends View {
       .child(h_flex().flex_none().justify_end().child(control(
         "orchestrate-add-note", "Add note", (_e, cx) => this.saveNote(cx),
       )))
+      .when(Boolean(task.worktree), (el) => el
+        .child(Textarea.new(this.workspaceComment).h(48).rounded(6).border_1()
+          .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(11))
+        .child(h_flex().flex_none().justify_end().child(control(
+          "orchestrate-add-workspace-comment", "Add workspace comment",
+          (_e, cx) => this.saveWorkspaceComment(cx),
+        ))))
       .child(Textarea.new(this.message).h(60).rounded(6).border_1().border_color(t.input)
         .bg(t.background).text_color(t.foreground).text_size(11))
       .when(Boolean(this.replyToId), (el) => el.child(div().text_size(9).text_color(t.muted)

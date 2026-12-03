@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   cliArgs, taskActions, taskWorkspaceContains, taskWorkspaceSpace, taskBranchMatches,
-  taskWorkspaceError, automationSummary,
+  taskWorkspaceError, automationSummary, searchResultTarget,
 } from "../defaults/mods/orchestrate/actions.mjs";
 import {
   cliArgs as reviewCliArgs,
@@ -19,6 +19,8 @@ import {
   sendMessageArgs,
   clearReplyDraft,
   canApplyReviewResponse,
+  workspaceCommentAddArgs,
+  workspaceCommentListArgs,
 } from "../defaults/mods/orchestrate-review/actions.mjs";
 import {
   resolveStateDb as sidebarStateDb,
@@ -45,6 +47,42 @@ test("summarizes automation status and nearest enabled local due time", () => {
     next: "2026-01-01T04:00:00-08:00",
   });
   assert.deepEqual(automationSummary([]), { enabled: 0, disabled: 0, next: null });
+});
+
+test("search targets preserve task ids and workspace paths, including unavailable paths", () => {
+  assert.deepEqual(searchResultTarget({
+    source: "agent_report",
+    run_id: "run12345",
+    task_id: "test-task",
+    workspace_path: "/work/repo/task",
+    workspace_available: false,
+  }), {
+    kind: "task",
+    run_id: "run12345",
+    task_id: "test-task",
+    workspace_path: "/work/repo/task",
+    workspace_available: false,
+  });
+  assert.deepEqual(searchResultTarget({
+    source: "workspace_comment",
+    workspace_path: "/work/repo",
+    workspace_available: true,
+  }), {
+    kind: "workspace",
+    workspace_path: "/work/repo",
+    workspace_available: true,
+  });
+  assert.equal(searchResultTarget({ source: "note" }), null);
+});
+
+test("workspace comments use explicit repo paths and preserve Unicode and spaces", () => {
+  const path = "/work/repo with ünicode/task";
+  assert.deepEqual(workspaceCommentAddArgs(path, "Keep café"), [
+    "comments", "add", path, "Keep café",
+  ]);
+  assert.deepEqual(workspaceCommentListArgs(path), [
+    "comments", "list", path, "--limit", "100",
+  ]);
 });
 
 test("offers only actions valid for each task state", () => {
