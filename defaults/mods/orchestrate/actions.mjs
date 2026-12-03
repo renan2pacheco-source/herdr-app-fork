@@ -13,21 +13,21 @@ export function parseCliResult(result) {
   }
 }
 
-export function resolveStateDb(explicit, selection, configured) {
-  for (const value of [explicit?.state_db, selection?.state_db, configured]) {
+export function resolveStateDb(explicit, selection) {
+  for (const value of [explicit?.state_db, selection?.state_db]) {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
 }
 
-export function reviewSelection(explicit, selection, configured) {
+export function reviewSelection(explicit, selection) {
   const run_id = explicit?.run_id ?? selection?.run_id;
   const task_id = explicit?.task_id ?? selection?.task_id;
   if (!run_id || !task_id) return null;
   return {
     run_id,
     task_id,
-    state_db: resolveStateDb(explicit, selection, configured),
+    state_db: resolveStateDb(explicit, selection),
   };
 }
 

@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   checking, exec, focused, notify, openOverlay, panes, pickFiles, pickFolder,
-  run, settings, shared, setShared, spaces, theme, window,
+  props, run, shared, setShared, spaces, theme, window,
 } from "herdr";
 import { cliArgs, parseCliResult, resolveStateDb, taskActions } from "./actions.mjs";
 
@@ -14,8 +14,8 @@ const STATUS = {
 const failure = (error) => String(error?.stderr || error?.stdout || error?.message || error).trim();
 
 export default class Orchestrate extends View {
-  init(_props, cx) {
-    this.db = resolveStateDb(null, null, settings().orchestrate?.state_db);
+  init(_modProps, cx) {
+    this.db = resolveStateDb(props() ?? {}, null);
     this.runs = [];
     this.tasks = [];
     this.runId = null;

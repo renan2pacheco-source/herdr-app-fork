@@ -1,8 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
 import {
-  checking, closeOverlay, exec, notify, openOverlay, props, settings,
-  shared, theme,
+  checking, closeOverlay, exec, notify, openOverlay, props, shared, theme,
 } from "herdr";
 import {
   cliArgs, parseCliResult, resolveStateDb, retryArgs, reviewSelection,
@@ -30,7 +29,7 @@ export default class OrchestrateReview extends View {
   }
 
   currentSelection() {
-    return reviewSelection(props() ?? {}, shared(STATE_KEY), settings().orchestrate?.state_db);
+    return reviewSelection(props() ?? {}, shared(STATE_KEY));
   }
 
   syncSelection(cx) {

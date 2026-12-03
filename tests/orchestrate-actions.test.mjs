@@ -71,26 +71,29 @@ test("review selection prefers explicit window props and falls back to shared pa
     {},
     { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" },
   ), { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" });
-  assert.deepEqual(reviewSelection(
-    {}, { run_id: "shared-run", task_id: "shared-task" }, "/configured.sqlite",
-  ), { run_id: "shared-run", task_id: "shared-task", state_db: "/configured.sqlite" });
+  assert.deepEqual(sidebarReviewSelection(
+    { state_db: "/layout.sqlite" },
+    { run_id: "shared-run", task_id: "shared-task" },
+  ), { run_id: "shared-run", task_id: "shared-task", state_db: "/layout.sqlite" });
   assert.equal(reviewSelection({}, null), null);
   assert.deepEqual(sidebarReviewSelection(
     {}, { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" },
   ), reviewSelection({}, { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" }));
 });
 
-test("explicit or shared database wins over configured/default database consistently", () => {
+test("explicit layout database wins over shared selection and otherwise uses the CLI default", () => {
   const cases = [
-    [{ state_db: " /explicit.sqlite " }, { state_db: "/shared.sqlite" }, "/configured.sqlite", "/explicit.sqlite"],
-    [{}, { state_db: " /shared.sqlite " }, "/configured.sqlite", "/shared.sqlite"],
-    [{}, {}, " /configured.sqlite ", "/configured.sqlite"],
-    [{}, {}, "", null],
+    [{ state_db: " /explicit.sqlite " }, { state_db: "/shared.sqlite" }, "/explicit.sqlite"],
+    [{}, { state_db: " /shared.sqlite " }, "/shared.sqlite"],
+    [{}, {}, null],
+    [{ state_db: "  " }, {}, null],
   ];
-  for (const [props, shared, configured, expected] of cases) {
-    assert.equal(resolveStateDb(props, shared, configured), expected);
-    assert.equal(sidebarStateDb(props, shared, configured), expected);
+  for (const [props, shared, expected] of cases) {
+    assert.equal(resolveStateDb(props, shared), expected);
+    assert.equal(sidebarStateDb(props, shared), expected);
   }
+  assert.equal(resolveStateDb({}, {}, "/unsupported-settings.sqlite"), null);
+  assert.equal(sidebarStateDb({}, {}, "/unsupported-settings.sqlite"), null);
 });
 
 test("late responses are accepted only for the still-selected task and database", () => {
