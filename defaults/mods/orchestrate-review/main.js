@@ -4,8 +4,8 @@ import {
   checking, closeOverlay, exec, notify, openOverlay, props, shared, theme,
 } from "herdr";
 import {
-  cliArgs, parseCliResult, reconcileArgs, resolveStateDb, retryArgs, reviewSelection,
-  sameReviewSelection, taskActions,
+  ackMessageArgs, clearReplyDraft, cliArgs, inboxArgs, parseCliResult, reconcileArgs, replyMessageArgs,
+  resolveStateDb, retryArgs, reviewSelection, sameReviewSelection, sendMessageArgs, taskActions,
 } from "./actions.mjs";
 
 const failure = (error) => String(error?.stderr || error?.stdout || error?.message || error).trim();
@@ -19,6 +19,9 @@ export default class OrchestrateReview extends View {
     this.taskList = [];
     this.notes = [];
     this.messages = [];
+    this.inbox = [];
+    this.replyToId = null;
+    this.messageKind = "status";
     this.error = "";
     this.reviewError = "";
     this.busy = false;
@@ -40,6 +43,8 @@ export default class OrchestrateReview extends View {
     this.taskList = [];
     this.notes = [];
     this.messages = [];
+    this.inbox = [];
+    this.replyToId = null;
     this.note.set_value("");
     this.message.set_value("");
     this.error = "";
@@ -60,10 +65,11 @@ export default class OrchestrateReview extends View {
     this.selection = selection;
     this.loading = true;
     try {
-      const [status, notes, messages] = await Promise.all([
+      const [status, notes, messages, inbox] = await Promise.all([
         this.cli(selection, "status", selection.run_id),
         this.cli(selection, "notes", "list", selection.run_id, selection.task_id),
         this.cli(selection, "messages", "list", selection.run_id, selection.task_id),
+        this.cli(selection, ...inboxArgs(selection, 500)),
       ]);
       const taskList = status.tasks ?? [];
       const task = taskList.find((item) => item.id === selection.task_id);
@@ -81,6 +87,7 @@ export default class OrchestrateReview extends View {
       this.taskData = taskData;
       this.notes = notes.notes ?? [];
       this.messages = messages.messages ?? [];
+      this.inbox = inbox.messages ?? [];
       this.reviewError = reviewError;
       this.error = "";
     } catch (error) {
@@ -114,6 +121,11 @@ export default class OrchestrateReview extends View {
     }
     if (succeeded && !close && sameReviewSelection(selection, this.currentSelection())) {
       await this.load(cx, selection);
+    } else if (!succeeded && !close && sameReviewSelection(selection, this.currentSelection())) {
+      const message = this.error;
+      await this.load(cx, selection);
+      this.error = message;
+      cx.notify();
     }
     return succeeded;
   }
@@ -145,10 +157,27 @@ export default class OrchestrateReview extends View {
     const p = this.selection;
     if (!p) return;
     const succeeded = await this.mutate(deliver ? "deliver message" : "record message", [
-      "messages", "send", p.run_id, p.task_id, this.message.value(),
-      ...(deliver ? ["--deliver"] : []),
+      ...sendMessageArgs(p, this.message.value(), { kind: this.messageKind, deliver }),
     ], cx);
     if (succeeded) this.message.set_value("");
+  }
+
+  async sendReply(cx) {
+    const p = this.selection;
+    if (!p || !this.replyToId) return;
+    const succeeded = await this.mutate("reply to message", [
+      ...replyMessageArgs(p, this.replyToId, this.message.value()),
+    ], cx);
+    if (succeeded) {
+      clearReplyDraft(this);
+      cx.notify();
+    }
+  }
+
+  async acknowledge(message, cx) {
+    const p = this.selection;
+    if (!p) return;
+    await this.mutate("acknowledge message", [...ackMessageArgs(p, message.id)], cx);
   }
 
   async confirmAction(cx) {
@@ -211,6 +240,29 @@ export default class OrchestrateReview extends View {
       const item = this.taskList.find((candidate) => candidate.id === id);
       return `${id} · ${item?.status ?? "missing"}`;
     };
+    const allMessages = new Map([...this.messages, ...this.inbox]
+      .map((message) => [message.id, message]));
+    const pendingMessageIds = new Set(this.inbox.map((message) => message.id));
+    const messageRows = [...allMessages.values()].sort((left, right) => left.id - right.id).map((message) => {
+      const pending = pendingMessageIds.has(message.id);
+      return v_flex().id(`orchestrate-message-${message.id}`).gap(4).px(6).py(5)
+        .rounded(5).bg(t.background)
+        .child(h_flex().gap(5).items_center()
+          .child(div().flex_1().text_size(9.5).text_color(t.dim).truncate()
+            .child(`${message.sender} · ${message.kind} · ${message.created_at}${message.reply_to ? ` · reply to #${message.reply_to}` : ""}`))
+          .child(div().text_size(9).text_color(message.acknowledged_at ? t.dim : t.muted)
+            .child(message.acknowledged_at ? "acknowledged" : message.delivered ? "delivered" : "recorded")))
+        .child(div().text_size(10.5).selectable(true).child(message.body))
+        .when(Boolean(message.delivery_error), (el) => el.child(div().text_size(9)
+          .text_color(t.blocked).child(message.delivery_error)))
+        .when(pending, (el) => el.child(h_flex().gap(5).justify_end()
+          .child(control(`orchestrate-message-reply-${message.id}`, "Reply", (_e, cx) => {
+            this.replyToId = message.id;
+            cx.notify();
+          }))
+          .child(control(`orchestrate-message-ack-${message.id}`, "Acknowledge",
+            (_e, cx) => this.acknowledge(message, cx)))));
+    });
     return v_flex().id("orchestrate-review").size_full().min_h(0).p(14).gap(9)
       .bg(t.surface).text_color(t.foreground)
       .child(h_flex().flex_none().items_center().gap(8)
@@ -239,9 +291,9 @@ export default class OrchestrateReview extends View {
         .child(entry("Diff summary", review?.diffstat))
         .child(entry("Patch", review?.patch))
         .child(entry("Notes", this.notes.map((note) => `${note.author} · ${note.created_at}\n${note.body}`).join("\n\n")))
-        .child(entry("Messages", this.messages.map((message) =>
-          `${message.sender} · ${message.created_at} · ${message.delivered ? "delivered" : "recorded"}\n${message.body}${message.delivery_error ? `\n${message.delivery_error}` : ""}`,
-        ).join("\n\n")))
+         .child(div().text_size(10).font_semibold().text_color(t.dim)
+           .child(`Messages · ${this.inbox.length}${this.inbox.length === 500 ? "+" : ""} pending`))
+         .children(messageRows)
         .when(Boolean(this.error || this.reviewError), (el) => el.child(div().text_color(t.blocked)
           .child(this.error || this.reviewError))))
       .child(Textarea.new(this.note).h(60).rounded(6).border_1().border_color(t.input)
@@ -251,10 +303,21 @@ export default class OrchestrateReview extends View {
       )))
       .child(Textarea.new(this.message).h(60).rounded(6).border_1().border_color(t.input)
         .bg(t.background).text_color(t.foreground).text_size(11))
+      .when(Boolean(this.replyToId), (el) => el.child(div().text_size(9).text_color(t.muted)
+        .child(`Replying to message #${this.replyToId}; this records a reply but does not deliver it.`)))
       .child(h_flex().flex_none().justify_end().gap(6)
-        .child(control("orchestrate-record-message", "Record message", (_e, cx) => this.sendMessage(false, cx)))
+        .when(Boolean(this.replyToId), (el) => el.child(control(
+          "orchestrate-send-reply", "Send reply", (_e, cx) => this.sendReply(cx), true,
+        )))
+        .when(!this.replyToId, (el) => el
+          .child(control(`orchestrate-message-kind-${this.messageKind}`, `Type: ${this.messageKind}`, (_e, cx) => {
+            const kinds = ["status", "question", "handoff", "review"];
+            this.messageKind = kinds[(kinds.indexOf(this.messageKind) + 1) % kinds.length];
+            cx.notify();
+          }))
+          .child(control("orchestrate-record-message", "Record message", (_e, cx) => this.sendMessage(false, cx)))
         .when(task.status === "running", (el) => el.child(control(
           "orchestrate-deliver-message", "Deliver to worker", (_e, cx) => this.sendMessage(true, cx), true,
-        ))));
+        )))));
   }
 }

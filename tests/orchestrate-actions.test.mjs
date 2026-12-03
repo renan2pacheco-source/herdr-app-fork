@@ -13,6 +13,11 @@ import {
   sameReviewSelection,
   parseCliResult,
   taskActions as reviewTaskActions,
+  inboxArgs,
+  replyMessageArgs,
+  ackMessageArgs,
+  sendMessageArgs,
+  clearReplyDraft,
 } from "../defaults/mods/orchestrate-review/actions.mjs";
 import {
   resolveStateDb as sidebarStateDb,
@@ -105,6 +110,33 @@ test("review mod keeps the same CLI and eligibility contract within its sandbox"
     const task = { status, worktree: status === "queued" ? null : "/work/task" };
     assert.deepEqual(reviewTaskActions(task), taskActions(task));
   }
+});
+
+test("review message commands preserve run, task, type, reply and delivery scope", () => {
+  const selection = { run_id: "run-a", task_id: "task-a" };
+  assert.deepEqual(inboxArgs(selection, 500), [
+    "messages", "inbox", "run-a", "task-a", "--limit", "500",
+  ]);
+  assert.deepEqual(replyMessageArgs(selection, 17, "Keep the current API"), [
+    "messages", "reply", "run-a", "task-a", "17", "Keep the current API",
+  ]);
+  assert.deepEqual(ackMessageArgs(selection, 17), ["messages", "ack", "run-a", "task-a", "17"]);
+  assert.deepEqual(sendMessageArgs(selection, "Question?", { kind: "question" }), [
+    "messages", "send", "run-a", "task-a", "Question?", "--kind", "question",
+  ]);
+  assert.deepEqual(sendMessageArgs(selection, "Run tests", { deliver: true }), [
+    "messages", "send", "run-a", "task-a", "Run tests", "--deliver",
+  ]);
+});
+
+test("clearing a sent reply resets both its text and linked-message target", () => {
+  const state = {
+    message: { value: "Yes, add the test", set_value(value) { this.value = value; } },
+    replyToId: 17,
+  };
+  clearReplyDraft(state);
+  assert.equal(state.message.value, "");
+  assert.equal(state.replyToId, null);
 });
 
 test("blocked and ambiguous retries require explicit stopped confirmation", () => {

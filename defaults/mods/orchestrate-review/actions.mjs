@@ -63,3 +63,28 @@ export function retryArgs(task) {
 export function reconcileArgs(task) {
   return ["reconcile", task.run_id, task.id, "--confirm-stopped"];
 }
+
+export function inboxArgs(selection, limit = 100) {
+  return ["messages", "inbox", selection.run_id, selection.task_id, "--limit", String(limit)];
+}
+
+export function replyMessageArgs(selection, messageId, body) {
+  return ["messages", "reply", selection.run_id, selection.task_id, String(messageId), body];
+}
+
+export function ackMessageArgs(selection, messageId) {
+  return ["messages", "ack", selection.run_id, selection.task_id, String(messageId)];
+}
+
+export function sendMessageArgs(selection, body, { kind = "status", deliver = false } = {}) {
+  return [
+    "messages", "send", selection.run_id, selection.task_id, body,
+    ...(kind === "status" ? [] : ["--kind", kind]),
+    ...(deliver ? ["--deliver"] : []),
+  ];
+}
+
+export function clearReplyDraft(view) {
+  view.message.set_value("");
+  view.replyToId = null;
+}

@@ -1179,11 +1179,18 @@ repository to create a run; this does not start workers. For example, set
 on that layout block. Review the tasks, then explicitly choose **Dispatch**.
 The review window uses its explicit task props; a review panel can instead
 follow the shared `orchestrate.selection` chosen by the sidebar. Both use the
-same database. Review shows task prompts, reports, receipts,
-dependencies, commits and diffs, and can store notes or messages. Messages are
-recorded by default; **Deliver to worker** explicitly sends one to the recorded
-live terminal. Stopping or abandoning work never removes its branch or worktree.
-Stop, abandon and retry require explicit confirmation.
+same database. Review shows task prompts, reports, receipts, dependencies,
+commits and diffs, and stores notes and typed messages. Messages are `question`,
+`status` (default), `handoff` or `review`; **Deliver to worker** is a separate
+explicit send to the recorded live terminal. The thread shows pending questions
+and linked replies. Replies are recorded only; they are never typed into a
+worker terminal. **Acknowledge** marks an inbox message read without approving
+or changing the task. CLI commands include `messages inbox RUN TASK [--after ID]`,
+`messages reply RUN TASK MESSAGE_ID BODY` and `messages ack RUN TASK MESSAGE_ID`.
+Optional `messages send ... --request-id ID` deduplicates the same message
+within its run/task and rejects reuse with different content. Delivery is not
+proof of reading. Stopping or abandoning work never removes its branch or
+worktree. Stop, abandon and retry require explicit confirmation.
 
 ### Terminal link handlers
 
