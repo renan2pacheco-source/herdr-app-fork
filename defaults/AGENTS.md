@@ -1170,9 +1170,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 
 The shipped `orchestrate` mod is available from the command palette as
 **Orchestration runs**. It requires `herdr-orchestrate` on the local PATH and
-uses that CLI's default SQLite database. Choose a task manifest and repository
-to create a run; this does not start workers. Review the tasks, then explicitly
-choose **Dispatch**. The review window shows task prompts, reports, receipts,
+uses `settings.json`'s `orchestrate.state_db` when set, otherwise that CLI's
+default SQLite database. Choose a task manifest and repository to create a run;
+this does not start workers. Review the tasks, then explicitly choose
+**Dispatch**. The review window uses its explicit task props; a review panel can
+instead follow the shared `orchestrate.selection` chosen by the sidebar. Both
+use the same database selection. Review shows task prompts, reports, receipts,
 dependencies, commits and diffs, and can store notes or messages. Messages are
 recorded by default; **Deliver to worker** explicitly sends one to the recorded
 live terminal. Stopping or abandoning work never removes its branch or worktree.

@@ -1,12 +1,21 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
-import { checking, closeOverlay, exec, notify, openOverlay, props, theme } from "herdr";
-import { cliArgs, retryArgs, taskActions } from "./actions.mjs";
+import {
+  checking, closeOverlay, exec, notify, openOverlay, props, settings,
+  shared, theme,
+} from "herdr";
+import {
+  cliArgs, parseCliResult, resolveStateDb, retryArgs, reviewSelection,
+  sameReviewSelection, taskActions,
+} from "./actions.mjs";
 
 const failure = (error) => String(error?.stderr || error?.stdout || error?.message || error).trim();
+const STATE_KEY = "orchestrate.selection";
 
 export default class OrchestrateReview extends View {
   init(_props, cx) {
+    this.selection = null;
+    this.requestId = 0;
     this.taskData = null;
     this.taskList = [];
     this.notes = [];
@@ -14,74 +23,105 @@ export default class OrchestrateReview extends View {
     this.error = "";
     this.reviewError = "";
     this.busy = false;
+    this.loading = false;
     this.note = TextareaState.new({ placeholder: "Write a note…" });
     this.message = TextareaState.new({ placeholder: "Write a message…" });
-    if (!checking() && !props()?.confirmAction) cx.spawn(async (cx) => this.load(cx));
+    if (!checking() && !props()?.confirmAction) this.syncSelection(cx);
   }
 
-  async cli(...args) {
-    const stateDb = props()?.state_db;
+  currentSelection() {
+    return reviewSelection(props() ?? {}, shared(STATE_KEY), settings().orchestrate?.state_db);
+  }
+
+  syncSelection(cx) {
+    const selection = this.currentSelection();
+    if (sameReviewSelection(selection, this.selection)) return;
+    this.selection = selection;
+    this.taskData = null;
+    this.taskList = [];
+    this.notes = [];
+    this.messages = [];
+    this.note.set_value("");
+    this.message.set_value("");
+    this.error = "";
+    this.reviewError = "";
+    if (selection) this.load(cx, selection);
+    // shared() already subscribes this panel to selection changes.
+  }
+
+  async cli(selection, ...args) {
+    const stateDb = resolveStateDb(selection, null, null);
     const result = await exec("herdr-orchestrate", cliArgs(stateDb, ...args), { timeout: 120000 });
-    if (result.code !== 0) throw new Error(failure(result) || `herdr-orchestrate exited ${result.code}`);
-    try {
-      return JSON.parse(result.stdout);
-    } catch {
-      throw new Error("herdr-orchestrate returned invalid JSON");
-    }
+    return parseCliResult(result);
   }
 
-  async load(cx) {
-    const p = props() ?? {};
-    if (!p.run_id || !p.task_id) return;
+  async load(cx, selection = this.currentSelection()) {
+    if (!selection) return;
+    const requestId = ++this.requestId;
+    this.selection = selection;
+    this.loading = true;
     try {
       const [status, notes, messages] = await Promise.all([
-        this.cli("status", p.run_id),
-        this.cli("notes", "list", p.run_id, p.task_id),
-        this.cli("messages", "list", p.run_id, p.task_id),
+        this.cli(selection, "status", selection.run_id),
+        this.cli(selection, "notes", "list", selection.run_id, selection.task_id),
+        this.cli(selection, "messages", "list", selection.run_id, selection.task_id),
       ]);
-      this.taskList = status.tasks ?? [];
-      const task = this.taskList.find((item) => item.id === p.task_id);
-      this.taskData = task ? { task, review: null } : null;
-      this.notes = notes.notes ?? [];
-      this.messages = messages.messages ?? [];
-      this.reviewError = "";
+      const taskList = status.tasks ?? [];
+      const task = taskList.find((item) => item.id === selection.task_id);
+      let taskData = task ? { task, review: null } : null;
+      let reviewError = "";
       if (task?.worktree) {
         try {
-          const details = await this.cli("show", p.run_id, p.task_id);
-          this.taskData = details;
+          taskData = await this.cli(selection, "show", selection.run_id, selection.task_id);
         } catch (error) {
-          this.reviewError = `Review data unavailable: ${failure(error)}`;
+          reviewError = `Review data unavailable: ${failure(error)}`;
         }
       }
+      if (!sameReviewSelection(selection, this.currentSelection())) return;
+      this.taskList = taskList;
+      this.taskData = taskData;
+      this.notes = notes.notes ?? [];
+      this.messages = messages.messages ?? [];
+      this.reviewError = reviewError;
       this.error = "";
     } catch (error) {
-      this.error = failure(error);
+      if (sameReviewSelection(selection, this.currentSelection())) this.error = failure(error);
+    } finally {
+      if (requestId === this.requestId) {
+        this.loading = false;
+        cx.notify();
+      }
     }
-    cx.notify();
   }
 
   async mutate(label, args, cx, close = false) {
-    if (this.busy) return;
+    if (this.busy || this.loading || !this.selection) return;
+    const selection = this.selection;
     this.busy = true;
     cx.notify();
     let succeeded = false;
     try {
-      await this.cli(...args);
+      await this.cli(selection, ...args);
       succeeded = true;
-      if (close) closeOverlay(props().overlay);
+      if (close && props()?.overlay) closeOverlay(props().overlay);
       notify({ title: `Orchestration: ${label}`, body: "Complete", level: "success" });
-      if (!close) await this.load(cx);
     } catch (error) {
-      this.error = failure(error);
-      notify({ title: `Orchestration: ${label} failed`, body: this.error, level: "error", timeout: 15000 });
+      const message = failure(error);
+      if (sameReviewSelection(selection, this.currentSelection())) this.error = message;
+      notify({ title: `Orchestration: ${label} failed`, body: message, level: "error", timeout: 15000 });
+    } finally {
+      this.busy = false;
+      cx.notify();
     }
-    this.busy = false;
-    cx.notify();
+    if (succeeded && !close && sameReviewSelection(selection, this.currentSelection())) {
+      await this.load(cx, selection);
+    }
     return succeeded;
   }
 
   confirm(action, text) {
-    const p = props();
+    const p = this.selection;
+    if (!p) return;
     openOverlay({
       mod: "orchestrate-review", kind: "dialog", width: 400, height: 220,
       props: {
@@ -94,7 +134,8 @@ export default class OrchestrateReview extends View {
   }
 
   async saveNote(cx) {
-    const p = props();
+    const p = this.selection;
+    if (!p) return;
     const succeeded = await this.mutate("add note", [
       "notes", "add", p.run_id, p.task_id, this.note.value(),
     ], cx);
@@ -102,7 +143,8 @@ export default class OrchestrateReview extends View {
   }
 
   async sendMessage(deliver, cx) {
-    const p = props();
+    const p = this.selection;
+    if (!p) return;
     const succeeded = await this.mutate(deliver ? "deliver message" : "record message", [
       "messages", "send", p.run_id, p.task_id, this.message.value(),
       ...(deliver ? ["--deliver"] : []),
@@ -111,7 +153,9 @@ export default class OrchestrateReview extends View {
   }
 
   async confirmAction(cx) {
-    const p = props();
+    const p = this.selection ?? reviewSelection(props() ?? {}, null);
+    if (!p) return;
+    this.selection = p;
     const action = p.confirmAction;
     const args = action === "retry"
       ? retryArgs({
@@ -137,7 +181,7 @@ export default class OrchestrateReview extends View {
     const p = props();
     return v_flex().id("orchestrate-confirm").size_full().min_h(0).p(18).gap(12)
       .bg(t.popover).text_color(t.foreground)
-      .child(div().text_size(15).font_semibold().child(`${p.confirmAction} task?`))
+      .child(div().text_size(15).font_semibold().child(`${p.confirmAction} ${p.task_id}?`))
       .child(div().flex_1().text_size(12).text_color(t.muted).child(p.confirmText))
       .child(h_flex().justify_end().gap(8)
         .child(this.button("orchestrate-confirm-cancel", "Cancel", () => closeOverlay(p.overlay)))
@@ -148,12 +192,14 @@ export default class OrchestrateReview extends View {
     const t = theme();
     const p = props() ?? {};
     if (p.confirmAction) return this.renderConfirm(cx);
+    this.syncSelection(cx);
     const task = this.taskData?.task;
     const review = this.taskData?.review;
     const actions = task ? taskActions(task) : [];
     if (!task) {
       return v_flex().id("orchestrate-review").size_full().min_h(0).p(14).bg(t.surface)
-        .text_color(t.foreground).child(this.error || "Loading task review…");
+        .text_color(t.foreground)
+        .child(this.error || (this.selection ? "Loading task review…" : "Select a task in Orchestration runs."));
     }
     const control = (id, label, action, primary = false) =>
       this.button(id, label, action, primary);

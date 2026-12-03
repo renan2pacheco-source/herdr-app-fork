@@ -2,10 +2,11 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   checking, exec, focused, notify, openOverlay, panes, pickFiles, pickFolder,
-  run, spaces, theme, window,
+  run, settings, shared, setShared, spaces, theme, window,
 } from "herdr";
-import { cliArgs, taskActions } from "./actions.mjs";
+import { cliArgs, parseCliResult, resolveStateDb, taskActions } from "./actions.mjs";
 
+const STATE_KEY = "orchestrate.selection";
 const STATUS = {
   queued: "idle", starting: "working", running: "working", review: "done",
   approved: "done", stopped: "idle", abandoned: "idle", blocked: "blocked", failed: "blocked",
@@ -14,16 +15,16 @@ const failure = (error) => String(error?.stderr || error?.stdout || error?.messa
 
 export default class Orchestrate extends View {
   init(_props, cx) {
-    this.db = null;
+    this.db = resolveStateDb(null, null, settings().orchestrate?.state_db);
     this.runs = [];
     this.tasks = [];
     this.runId = null;
     this.pinnedRunId = null;
     this.busy = false;
     this.loading = false;
+    this.loadId = 0;
     this.error = "";
     if (checking()) return;
-    this.db = null;
     cx.timer.every(5000, (cx) => {
       if (window()?.visible !== false && !this.loading) this.load(cx, true);
     });
@@ -32,40 +33,49 @@ export default class Orchestrate extends View {
 
   async cli(...args) {
     const result = await exec("herdr-orchestrate", cliArgs(this.db, ...args), { timeout: 120000 });
-    if (result.code !== 0) throw new Error(failure(result) || `herdr-orchestrate exited ${result.code}`);
-    try {
-      return JSON.parse(result.stdout);
-    } catch {
-      throw new Error("herdr-orchestrate returned invalid JSON");
-    }
+    return parseCliResult(result);
   }
 
   async load(cx, quiet = false) {
-    if (this.loading) return;
+    if (this.loading && quiet) return;
+    const loadId = ++this.loadId;
     this.loading = true;
+    const selectedRunId = this.runId;
+    const pinnedRunId = this.pinnedRunId;
     try {
-      this.runs = (await this.cli("runs")).runs ?? [];
+      const runs = (await this.cli("runs")).runs ?? [];
+      if (loadId !== this.loadId) return;
+      this.runs = runs;
       const cwd = focused()?.cwd;
-      if (cwd && !this.pinnedRunId) {
+      let runId = selectedRunId;
+      if (cwd && !pinnedRunId) {
         const found = await this.cli("find", cwd);
-        if (found.run && this.runs.some((item) => item.id === found.run.id)) this.runId = found.run.id;
+        if (loadId !== this.loadId) return;
+        if (found.run && runs.some((item) => item.id === found.run.id)) runId = found.run.id;
       }
-      if (this.pinnedRunId && this.runs.some((item) => item.id === this.pinnedRunId)) {
-        this.runId = this.pinnedRunId;
-      } else if (!this.runs.some((item) => item.id === this.runId)) {
-        this.runId = this.runs[0]?.id ?? null;
+      if (pinnedRunId && runs.some((item) => item.id === pinnedRunId)) {
+        runId = pinnedRunId;
+      } else if (!runs.some((item) => item.id === runId)) {
+        runId = runs[0]?.id ?? null;
       }
-      this.tasks = this.runId ? (await this.cli("status", this.runId)).tasks ?? [] : [];
-      if (this.tasks.some((task) => task.status === "running")) {
-        await this.cli("refresh", this.runId);
-        this.tasks = (await this.cli("status", this.runId)).tasks ?? [];
+      this.runId = runId;
+      let tasks = runId ? (await this.cli("status", runId)).tasks ?? [] : [];
+      if (loadId !== this.loadId) return;
+      if (tasks.some((task) => task.status === "running")) {
+        await this.cli("refresh", runId);
+        if (loadId !== this.loadId) return;
+        tasks = (await this.cli("status", runId)).tasks ?? [];
       }
+      if (loadId !== this.loadId) return;
+      this.tasks = tasks;
       this.error = "";
     } catch (error) {
-      if (!quiet) this.error = failure(error);
+      if (!quiet && loadId === this.loadId) this.error = failure(error);
     } finally {
-      this.loading = false;
-      cx.notify();
+      if (loadId === this.loadId) {
+        this.loading = false;
+        cx.notify();
+      }
     }
   }
 
@@ -111,10 +121,16 @@ export default class Orchestrate extends View {
   }
 
   review(task) {
+    const selection = {
+      run_id: this.runId,
+      task_id: task.id,
+      state_db: this.db,
+    };
+    setShared(STATE_KEY, selection);
     openOverlay({
       mod: "orchestrate-review", kind: "window", key: `orchestrate-review-${this.runId}-${task.id}`,
       width: 720, height: 680,
-      props: { run_id: this.runId, task_id: task.id, state_db: this.db },
+      props: selection,
     });
   }
 
@@ -131,6 +147,11 @@ export default class Orchestrate extends View {
         .filter((pane) => (space.tabs ?? []).some((tab) => tab.id === pane.tab))
         .map((pane) => pane.cwd)].some(inside),
     );
+    setShared(STATE_KEY, {
+      run_id: this.runId,
+      task_id: task.id,
+      state_db: this.db,
+    });
     if (existing) run("space.select", { id: existing.id });
     else run("space.new", { name: task.id, folder: task.worktree, focus: true });
   }

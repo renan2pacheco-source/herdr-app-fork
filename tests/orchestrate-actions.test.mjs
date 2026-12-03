@@ -4,8 +4,17 @@ import { cliArgs, taskActions } from "../defaults/mods/orchestrate/actions.mjs";
 import {
   cliArgs as reviewCliArgs,
   retryArgs,
+  resolveStateDb,
+  reviewSelection,
+  sameReviewSelection,
+  parseCliResult,
   taskActions as reviewTaskActions,
 } from "../defaults/mods/orchestrate-review/actions.mjs";
+import {
+  resolveStateDb as sidebarStateDb,
+  reviewSelection as sidebarReviewSelection,
+  parseCliResult as parseSidebarCliResult,
+} from "../defaults/mods/orchestrate/actions.mjs";
 
 test("builds argument arrays without shell parsing", () => {
   assert.deepEqual(
@@ -51,4 +60,58 @@ test("blocked and ambiguous retries require explicit stopped confirmation", () =
   assert.deepEqual(retryArgs({
     run_id: "run1", id: "task1", status: "failed", retryable: 1,
   }), ["retry", "run1", "task1"]);
+});
+
+test("review selection prefers explicit window props and falls back to shared panel state", () => {
+  assert.deepEqual(reviewSelection(
+    { run_id: "window-run", task_id: "window-task", state_db: "/window.sqlite" },
+    { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" },
+  ), { run_id: "window-run", task_id: "window-task", state_db: "/window.sqlite" });
+  assert.deepEqual(reviewSelection(
+    {},
+    { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" },
+  ), { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" });
+  assert.deepEqual(reviewSelection(
+    {}, { run_id: "shared-run", task_id: "shared-task" }, "/configured.sqlite",
+  ), { run_id: "shared-run", task_id: "shared-task", state_db: "/configured.sqlite" });
+  assert.equal(reviewSelection({}, null), null);
+  assert.deepEqual(sidebarReviewSelection(
+    {}, { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" },
+  ), reviewSelection({}, { run_id: "shared-run", task_id: "shared-task", state_db: "/shared.sqlite" }));
+});
+
+test("explicit or shared database wins over configured/default database consistently", () => {
+  const cases = [
+    [{ state_db: " /explicit.sqlite " }, { state_db: "/shared.sqlite" }, "/configured.sqlite", "/explicit.sqlite"],
+    [{}, { state_db: " /shared.sqlite " }, "/configured.sqlite", "/shared.sqlite"],
+    [{}, {}, " /configured.sqlite ", "/configured.sqlite"],
+    [{}, {}, "", null],
+  ];
+  for (const [props, shared, configured, expected] of cases) {
+    assert.equal(resolveStateDb(props, shared, configured), expected);
+    assert.equal(sidebarStateDb(props, shared, configured), expected);
+  }
+});
+
+test("late responses are accepted only for the still-selected task and database", () => {
+  const request = { run_id: "run-a", task_id: "task-a", state_db: "/a.sqlite" };
+  assert.equal(sameReviewSelection(request, { ...request }), true);
+  assert.equal(sameReviewSelection(request, { ...request, task_id: "task-b" }), false);
+  assert.equal(sameReviewSelection(request, { ...request, state_db: "/b.sqlite" }), false);
+  assert.equal(sameReviewSelection(request, null), false);
+});
+
+test("review CLI rejects failed commands and malformed JSON with visible errors", () => {
+  assert.throws(() => parseCliResult({
+    code: 2, stdout: "", stderr: "database is locked",
+  }), /database is locked/);
+  assert.throws(() => parseCliResult({
+    code: 0, stdout: "not-json", stderr: "",
+  }), /invalid JSON/);
+  assert.deepEqual(parseCliResult({
+    code: 0, stdout: "{\"tasks\":[]}", stderr: "",
+  }), { tasks: [] });
+  assert.throws(() => parseSidebarCliResult({
+    code: 1, stdout: "", stderr: "bad state database",
+  }), /bad state database/);
 });
