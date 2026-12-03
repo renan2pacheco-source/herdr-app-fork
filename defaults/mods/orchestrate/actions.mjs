@@ -20,6 +20,42 @@ export function resolveStateDb(explicit, selection) {
   return null;
 }
 
+export function taskWorkspaceContains(taskPath, candidatePath) {
+  if (typeof taskPath !== "string" || typeof candidatePath !== "string") return false;
+  const normalize = (path) => path.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  const root = normalize(taskPath);
+  const candidate = normalize(candidatePath);
+  return candidate === root || candidate.startsWith(root === "/" ? root : `${root}/`);
+}
+
+export function taskWorkspaceSpace(task, allSpaces, allPanes) {
+  if (!task?.worktree || task.machine) return null;
+  return allSpaces.find((space) =>
+    (space.machine ?? null) === null
+    && [space.folder, ...allPanes
+      .filter((pane) => (space.tabs ?? []).some((tab) => tab.id === pane.tab))
+      .map((pane) => pane.cwd)]
+      .some((path) => taskWorkspaceContains(task.worktree, path)),
+  ) ?? null;
+}
+
+export function taskBranchMatches(task, branch) {
+  return typeof task?.branch === "string" && task.branch.length > 0 && task.branch === branch;
+}
+
+export function taskWorkspaceError(task, gitRoot, branch) {
+  if (task?.machine) return `Task is assigned to another machine: ${task.machine}.`;
+  if (!task?.worktree || !gitRoot) return "The recorded task worktree is missing or unavailable.";
+  const normalize = (path) => path.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  if (normalize(task.worktree) !== normalize(gitRoot)) {
+    return "The recorded task worktree no longer points to its repository root.";
+  }
+  if (!taskBranchMatches(task, branch)) {
+    return `The checkout branch does not match the task record (expected ${task.branch || "unknown"}, found ${branch || "unknown"}).`;
+  }
+  return null;
+}
+
 export function reviewSelection(explicit, selection) {
   const run_id = explicit?.run_id ?? selection?.run_id;
   const task_id = explicit?.task_id ?? selection?.task_id;

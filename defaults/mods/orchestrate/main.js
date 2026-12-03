@@ -4,7 +4,10 @@ import {
   checking, exec, focused, notify, openOverlay, panes, pickFiles, pickFolder,
   props, run, shared, setShared, spaces, theme, window,
 } from "herdr";
-import { cliArgs, parseCliResult, resolveStateDb, taskActions } from "./actions.mjs";
+import {
+  cliArgs, parseCliResult, resolveStateDb, taskActions,
+  taskWorkspaceError, taskWorkspaceSpace,
+} from "./actions.mjs";
 
 const STATE_KEY = "orchestrate.selection";
 const STATUS = {
@@ -134,21 +137,33 @@ export default class Orchestrate extends View {
     });
   }
 
-  workspace(task) {
+  async workspace(task) {
     if (!task.worktree) return;
-    const root = task.worktree.replace(/\\/g, "/").replace(/\/+$/, "");
-    const inside = (path) => {
-      const candidate = String(path ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
-      return candidate === root || candidate.startsWith(`${root}/`);
-    };
-    const existing = spaces().find((space) =>
-      (space.machine ?? null) === null
-      && [space.folder, ...panes()
-        .filter((pane) => (space.tabs ?? []).some((tab) => tab.id === pane.tab))
-        .map((pane) => pane.cwd)].some(inside),
-    );
+    const runId = this.runId;
+    if (task.machine) {
+      notify({
+        title: "Cannot open task workspace",
+        body: taskWorkspaceError(task, null, null),
+        level: "error",
+      });
+      return;
+    }
+    try {
+      const root = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: task.worktree });
+      const current = await exec("git", ["branch", "--show-current"], { cwd: task.worktree });
+      const problem = taskWorkspaceError(
+        task,
+        root.code === 0 ? root.stdout.trim() : null,
+        current.code === 0 ? current.stdout.trim() : null,
+      );
+      if (problem) throw new Error(problem);
+    } catch (error) {
+      notify({ title: "Cannot open task workspace", body: failure(error), level: "error", timeout: 15000 });
+      return;
+    }
+    const existing = taskWorkspaceSpace(task, spaces(), panes());
     setShared(STATE_KEY, {
-      run_id: this.runId,
+      run_id: runId,
       task_id: task.id,
       state_db: this.db,
     });

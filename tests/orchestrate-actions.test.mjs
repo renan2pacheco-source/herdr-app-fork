@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cliArgs, taskActions } from "../defaults/mods/orchestrate/actions.mjs";
+import {
+  cliArgs, taskActions, taskWorkspaceContains, taskWorkspaceSpace, taskBranchMatches,
+  taskWorkspaceError,
+} from "../defaults/mods/orchestrate/actions.mjs";
 import {
   cliArgs as reviewCliArgs,
   retryArgs,
@@ -41,6 +44,57 @@ test("offers only actions valid for each task state", () => {
 test("keeps details and note access without offering workspace before dispatch", () => {
   assert.deepEqual(taskActions({ status: "queued", worktree: null }),
     ["note", "message", "review", "abandon"]);
+});
+
+test("matches task worktrees by path boundary, including spaces and Unicode", () => {
+  const root = "/tmp/Área de trabalho/run á/task 1";
+  assert.equal(taskWorkspaceContains(root, `${root}/src/arquivo ü.rs`), true);
+  assert.equal(taskWorkspaceContains(root, root), true);
+  assert.equal(taskWorkspaceContains(root, `${root}-old`), false);
+  assert.equal(taskWorkspaceContains(root, "/tmp/Área de trabalho/run á/task 10"), false);
+  assert.equal(taskWorkspaceContains(root, null), false);
+});
+
+test("reuses only a local Herdr space rooted in the selected task checkout", () => {
+  const task = { worktree: "/repo one/checkout α" };
+  const local = { id: "local", machine: null, folder: "/repo one/checkout α", tabs: [] };
+  const nested = {
+    id: "nested", machine: null, folder: "/unrelated",
+    tabs: [{ id: "tab-1" }],
+  };
+  const remote = { id: "remote", machine: "offline-host", folder: task.worktree, tabs: [] };
+  const panes = [{ tab: "tab-1", cwd: `${task.worktree}/src` }];
+  assert.equal(taskWorkspaceSpace(task, [local, nested, remote], panes), local);
+  assert.equal(taskWorkspaceSpace({ ...task, machine: "offline-host" }, [local], panes), null);
+  assert.equal(taskWorkspaceSpace({ ...task, worktree: "/missing" }, [local], panes), null);
+});
+
+test("two DAG tasks in different repositories resolve to their own spaces", () => {
+  const taskA = { worktree: "/repos/one/task α" };
+  const taskB = { worktree: "/repos/two/task β" };
+  const spaces = [
+    { id: "space-a", machine: null, folder: taskA.worktree, tabs: [] },
+    { id: "space-b", machine: null, folder: taskB.worktree, tabs: [] },
+  ];
+  assert.equal(taskWorkspaceSpace(taskA, spaces, []).id, "space-a");
+  assert.equal(taskWorkspaceSpace(taskB, spaces, []).id, "space-b");
+});
+
+test("task workspace is rejected when its checkout branch differs", () => {
+  const task = { branch: "agent/run/task" };
+  assert.equal(taskBranchMatches(task, "agent/run/task"), true);
+  assert.equal(taskBranchMatches(task, "agent/other/task"), false);
+  assert.equal(taskBranchMatches(task, ""), false);
+  assert.equal(taskBranchMatches({}, "agent/run/task"), false);
+});
+
+test("task workspace validation fails closed for missing, moved, divergent, or remote checkouts", () => {
+  const task = { worktree: "/repo/checkout", branch: "agent/run/task" };
+  assert.match(taskWorkspaceError(task, null, null), /missing or unavailable/);
+  assert.match(taskWorkspaceError(task, "/repo/other", task.branch), /no longer points/);
+  assert.match(taskWorkspaceError(task, task.worktree, "agent/other/task"), /branch does not match/);
+  assert.match(taskWorkspaceError({ ...task, machine: "offline-host" }, null, null), /another machine/);
+  assert.equal(taskWorkspaceError(task, task.worktree, task.branch), null);
 });
 
 test("review mod keeps the same CLI and eligibility contract within its sandbox", () => {
