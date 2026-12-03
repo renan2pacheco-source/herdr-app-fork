@@ -38,6 +38,10 @@ export function sameReviewSelection(left, right) {
     && (left.state_db ?? null) === (right.state_db ?? null));
 }
 
+export function canApplyReviewResponse(requestId, latestRequestId, selection, currentSelection) {
+  return requestId === latestRequestId && sameReviewSelection(selection, currentSelection);
+}
+
 export function taskActions(task) {
   const actions = ["note", "message", "review"];
   if (task.worktree) actions.push("workspace");

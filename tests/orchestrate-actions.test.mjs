@@ -18,6 +18,7 @@ import {
   ackMessageArgs,
   sendMessageArgs,
   clearReplyDraft,
+  canApplyReviewResponse,
 } from "../defaults/mods/orchestrate-review/actions.mjs";
 import {
   resolveStateDb as sidebarStateDb,
@@ -137,6 +138,15 @@ test("clearing a sent reply resets both its text and linked-message target", () 
   clearReplyDraft(state);
   assert.equal(state.message.value, "");
   assert.equal(state.replyToId, null);
+});
+
+test("late review loads cannot replace a newer message inbox for the same selection", () => {
+  const selection = { run_id: "run-a", task_id: "task-a", state_db: null };
+  assert.equal(canApplyReviewResponse(4, 5, selection, selection), false);
+  assert.equal(canApplyReviewResponse(5, 5, selection, selection), true);
+  assert.equal(canApplyReviewResponse(5, 5, selection, {
+    ...selection, task_id: "task-b",
+  }), false);
 });
 
 test("blocked and ambiguous retries require explicit stopped confirmation", () => {

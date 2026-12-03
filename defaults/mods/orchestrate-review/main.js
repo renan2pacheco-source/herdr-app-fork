@@ -4,8 +4,9 @@ import {
   checking, closeOverlay, exec, notify, openOverlay, props, shared, theme,
 } from "herdr";
 import {
-  ackMessageArgs, clearReplyDraft, cliArgs, inboxArgs, parseCliResult, reconcileArgs, replyMessageArgs,
-  resolveStateDb, retryArgs, reviewSelection, sameReviewSelection, sendMessageArgs, taskActions,
+  ackMessageArgs, canApplyReviewResponse, clearReplyDraft, cliArgs, inboxArgs, parseCliResult,
+  reconcileArgs, replyMessageArgs, resolveStateDb, retryArgs, reviewSelection, sameReviewSelection,
+  sendMessageArgs, taskActions,
 } from "./actions.mjs";
 
 const failure = (error) => String(error?.stderr || error?.stdout || error?.message || error).trim();
@@ -82,7 +83,7 @@ export default class OrchestrateReview extends View {
           reviewError = `Review data unavailable: ${failure(error)}`;
         }
       }
-      if (!sameReviewSelection(selection, this.currentSelection())) return;
+      if (!canApplyReviewResponse(requestId, this.requestId, selection, this.currentSelection())) return;
       this.taskList = taskList;
       this.taskData = taskData;
       this.notes = notes.notes ?? [];
@@ -91,7 +92,9 @@ export default class OrchestrateReview extends View {
       this.reviewError = reviewError;
       this.error = "";
     } catch (error) {
-      if (sameReviewSelection(selection, this.currentSelection())) this.error = failure(error);
+      if (canApplyReviewResponse(requestId, this.requestId, selection, this.currentSelection())) {
+        this.error = failure(error);
+      }
     } finally {
       if (requestId === this.requestId) {
         this.loading = false;
