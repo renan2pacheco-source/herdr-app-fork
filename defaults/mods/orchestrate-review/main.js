@@ -4,7 +4,7 @@ import {
   checking, closeOverlay, exec, notify, openOverlay, props, shared, theme,
 } from "herdr";
 import {
-  cliArgs, parseCliResult, resolveStateDb, retryArgs, reviewSelection,
+  cliArgs, parseCliResult, reconcileArgs, resolveStateDb, retryArgs, reviewSelection,
   sameReviewSelection, taskActions,
 } from "./actions.mjs";
 
@@ -156,7 +156,9 @@ export default class OrchestrateReview extends View {
     if (!p) return;
     this.selection = p;
     const action = p.confirmAction;
-    const args = action === "retry"
+    const args = action === "reconcile"
+      ? reconcileArgs({ run_id: p.run_id, id: p.task_id })
+      : action === "retry"
       ? retryArgs({
         run_id: p.run_id,
         id: p.task_id,
@@ -225,7 +227,9 @@ export default class OrchestrateReview extends View {
         .when(actions.includes("stop"), (el) => el.child(control("orchestrate-stop", "Stop",
           () => this.confirm("stop", "This stops the recorded worker but keeps its branch and worktree."))))
         .when(actions.includes("abandon"), (el) => el.child(control("orchestrate-abandon", "Abandon",
-          () => this.confirm("abandon", "This is terminal for dispatch/retry; task files remain untouched.")))))
+          () => this.confirm("abandon", "This is terminal for dispatch/retry; task files remain untouched."))))
+        .when(actions.includes("reconcile"), (el) => el.child(control("orchestrate-reconcile", "Reconcile start",
+          () => this.confirm("reconcile", "Confirm the interrupted coordinator has exited. Herdr checks the receipt terminal and never launches a worker: it reattaches a match, returns to queued only when no worktree or branch was created, marks recorded work blocked, and leaves unrecorded artifacts for inspection.")))))
       .child(v_flex().flex_1().min_h(0).gap(9).overflow_y_scrollbar()
         .child(entry("Prompt", task.prompt))
         .child(entry("Report", task.report))
