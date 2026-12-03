@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Orchestration runs",
+      "command": "mod.open",
+      "args": { "name": "orchestrate" },
+      "words": "agents tasks worktrees approve retry"
+    }
+  ]
+}
