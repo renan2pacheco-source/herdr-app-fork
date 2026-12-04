@@ -314,6 +314,8 @@ pub(crate) enum Component {
     AvatarFallback,
     /// A full-color image, loaded from the application's own directory.
     Image(String),
+    /// A PNG image supplied directly as bytes by the script.
+    ImageData(Vec<u8>),
     /// A native GPUI path. Its geometry is retained in method operations and
     /// resolved against final element bounds during prepaint.
     Path {
@@ -692,6 +694,7 @@ impl Component {
             Component::OtpInput(_) => "OtpInput",
             Component::Svg(_) => "svg",
             Component::Image(_) => "image",
+            Component::ImageData(_) => "imageData",
             Component::Accordion(_) => "Accordion",
             Component::AccordionItem => "AccordionItem",
             Component::AccordionHeader => "AccordionHeader",
@@ -1350,6 +1353,7 @@ impl SpecArena {
             | Component::Popup(value)
             | Component::Select(value)
             | Component::Combobox(value) => out.push_str(&format!(" {value:?}")),
+            Component::ImageData(bytes) => out.push_str(&format!(" ({} bytes)", bytes.len())),
             // The focus handle is part of what a `DatePicker` *is* rather than
             // something called on it, so the dump carries it beside the id the
             // way a row carries its index.

@@ -25,7 +25,7 @@ use anyhow::{Context as _, Result, anyhow};
 use gpui::{App, AppContext as _, ClickEvent, Entity, Global, Subscription, WeakEntity, Window};
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, FromJs, Function, Object,
-    Persistent, Result as JsResult, Value,
+    Persistent, Result as JsResult, TypedArray, Value,
     function::{Args as JsArgs, Func, Opt, This},
     loader::{BuiltinResolver, ImportAttributes, Loader, ModuleLoader, Resolver},
     module::Declared,
@@ -1123,6 +1123,7 @@ pub(crate) mod exports {
         "div",
         "svg",
         "image",
+        "imageData",
         // GPUI's own lazy lists. Base's virtual lists live in `gpui-base`;
         // these are GPUI's, and are exported where `div` is.
         "list",
@@ -7158,6 +7159,7 @@ globalThis.__gpui = (() => {
     v_flex: () => element(__v_flex()),
     svg: (path) => element(__svg(String(path))),
     image: (path) => element(__image(String(path))),
+    imageData: (bytes) => element(__image_data(bytes)),
     PathBuilder: {
       fill: () => pathBuilder(true, 0),
       stroke: (width) => pathBuilder(false, finitePositive(width, "stroke width")),
@@ -7623,6 +7625,13 @@ impl ShellRuntime {
             )?;
             text_constructor(&globals, "__svg", runtime.clone(), Component::Svg)?;
             text_constructor(&globals, "__image", runtime.clone(), Component::Image)?;
+            let image_data_runtime = runtime.clone();
+            globals.set(
+                "__image_data",
+                Func::from(move |ctx, value| {
+                    image_data_constructor(&image_data_runtime, ctx, value)
+                }),
+            )?;
             text_constructor(
                 &globals,
                 "__accordion",
@@ -9204,6 +9213,28 @@ fn text_constructor(
             Ok(upgrade(&runtime, &ctx)?.push_node(build(value)))
         }),
     )
+}
+
+fn image_data_constructor<'js>(
+    runtime: &Weak<ShellRuntime>,
+    ctx: Ctx<'js>,
+    value: Value<'js>,
+) -> JsResult<SpecId> {
+    const MAX_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
+    let typed_array = TypedArray::<u8>::from_js(&ctx, value)
+        .map_err(|_| Exception::throw_type(&ctx, "imageData(bytes) expects a Uint8Array"))?;
+    let bytes = typed_array
+        .as_bytes()
+        .ok_or_else(|| {
+            Exception::throw_type(&ctx, "imageData(bytes) received a detached Uint8Array")
+        })?;
+    if bytes.len() > MAX_IMAGE_DATA_BYTES {
+        return Err(Exception::throw_range(
+            &ctx,
+            "imageData(bytes) exceeds the 8 MiB limit",
+        ));
+    }
+    Ok(upgrade(runtime, &ctx)?.push_node(Component::ImageData(bytes.to_vec())))
 }
 
 /// A constructor whose second argument is a one-based accessibility index.

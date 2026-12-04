@@ -1311,6 +1311,69 @@ fn machine_picker_keeps_long_lists_scrollable(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn image_data_accepts_a_uint8_array(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let probe = staged.0.join("mods/image-data");
+    std::fs::create_dir_all(&probe).unwrap();
+    std::fs::write(
+        probe.join("main.js"),
+        "import { View, imageData } from 'gpui-kit'; export default class Demo extends View { render() { return imageData(new Uint8Array([1, 2, 3])).size(20); } }",
+    )
+    .unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let tree = window
+        .update(cx, |_, window, cx| {
+            let mut session = DescriptionSession::load(
+                ShellRuntime::new_isolated().unwrap(),
+                &probe,
+                Policy::new(),
+                window,
+                cx,
+            )
+            .unwrap();
+            session.describe(window, cx).unwrap()
+        })
+        .unwrap();
+    assert!(tree.contains("imageData"), "{tree}");
+    for (source, expected) in [
+        (
+            "imageData('not bytes')",
+            "imageData(bytes) expects a Uint8Array",
+        ),
+        (
+            "imageData(new Uint8Array(8 * 1024 * 1024 + 1))",
+            "imageData(bytes) exceeds the 8 MiB limit",
+        ),
+    ] {
+        std::fs::write(
+            probe.join("main.js"),
+            format!(
+                "import {{ View, imageData }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {source}; }} }}"
+            ),
+        )
+        .unwrap();
+        let error = window
+            .update(cx, |_, window, cx| {
+                let mut session = DescriptionSession::load(
+                    ShellRuntime::new_isolated().unwrap(),
+                    &probe,
+                    Policy::new(),
+                    window,
+                    cx,
+                )
+                .unwrap();
+                session.describe(window, cx).unwrap_err().to_string()
+            })
+            .unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[gpui::test]
 fn machine_add_needing_input_keeps_the_picker_and_shows_instructions(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

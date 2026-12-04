@@ -58,6 +58,7 @@ use std::{
     cell::Cell,
     cell::RefCell,
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -1134,7 +1135,10 @@ fn materialize_component(
         | Component::Select(_)
         | Component::Combobox(_)
         | Component::DatePicker(..) => materialize_overlay_component(runtime, component, parts),
-        Component::Svg(_) | Component::Image(_) | Component::Path { .. } => {
+        Component::Svg(_)
+        | Component::Image(_)
+        | Component::ImageData(_)
+        | Component::Path { .. } => {
             materialize_media_component(node, id, component, inherited, parts, window, cx)
         }
         Component::Accordion(_)
@@ -1802,6 +1806,16 @@ fn materialize_media_component(
             if let gpui::ImageSource::Resource(gpui::Resource::Embedded(path)) = &mut source {
                 *path = crate::AppAssets::cache_key(path);
             }
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::ImageData(bytes) => {
+            warn_unhonoured_a11y(&behavior, "imageData", &[]);
+            let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                bytes,
+            )));
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()
