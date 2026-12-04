@@ -737,13 +737,32 @@ impl AppWindow {
         }));
         if let Some(events) = w.file_events.clone() {
             w._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                while let Ok(mut changed) = events.changes.recv().await {
-                    // An editor's save is several events: take them together.
+                'events: while let Ok(changed) = events.changes.recv().await {
+                    let (frames, mut changed) = crate::files::split_live_frame_changes(changed);
+                    if !frames.is_empty()
+                        && this.update_in(cx, |this, window, cx| this.files_changed(frames, window, cx)).is_err()
+                    {
+                        break;
+                    }
+                    if changed.is_empty() {
+                        continue;
+                    }
+
+                    // An editor's save is several events; stream frame assets
+                    // above bypass this quiet period and invalidate immediately.
                     cx.background_executor().timer(Duration::from_millis(80)).await;
                     while let Ok(more) = events.changes.try_recv() {
-                        changed.extend(more);
+                        let (frames, ordinary) = crate::files::split_live_frame_changes(more);
+                        if !frames.is_empty()
+                            && this.update_in(cx, |this, window, cx| this.files_changed(frames, window, cx)).is_err()
+                        {
+                            break 'events;
+                        }
+                        changed.extend(ordinary);
                     }
-                    if this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
+                    if !changed.is_empty()
+                        && this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err()
+                    {
                         break;
                     }
                 }
@@ -4589,7 +4608,10 @@ impl AppWindow {
         if changed.iter().any(|p| p.parent() == Some(std::path::Path::new("layouts"))) {
             crate::macos::refresh_menus(cx);
         }
-        let changed_mods: BTreeSet<String> = changed.iter().filter_map(|p| crate::files::mod_of(p)).collect();
+        let changed_mods: BTreeSet<String> = changed.iter()
+            .filter(|path| !crate::files::is_live_frame_asset(path))
+            .filter_map(|p| crate::files::mod_of(p))
+            .collect();
         let edited: BTreeSet<String> = changed_mods.into_iter().filter(|name| {
             let Some(folder) = self.folders.get(name) else { return true };
             let stamp = crate::files::mod_stamp(&folder.dir);
@@ -6490,6 +6512,83 @@ mod tests {
             assert!(!cx.has_asset::<ImgResourceLoader>(&missing));
         });
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_top_frame_keeps_the_previous_decoded_frame_visible(cx: &mut TestAppContext) {
+        use gpui::{ImageSource, Resource, http_client::{AsyncBody, FakeHttpClient, Response}};
+        use std::sync::Arc;
+
+        struct FrameStack {
+            lower: ImageSource,
+            upper: Option<ImageSource>,
+        }
+        impl Render for FrameStack {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let stack = div().relative().size_full()
+                    .child(gpui::img(self.lower.clone()).absolute().top(px(0.0)).left(px(0.0)).size_full())
+                    ;
+                if let Some(upper) = &self.upper {
+                    stack.child(gpui::img(upper.clone()).absolute().top(px(0.0)).left(px(0.0)).size_full())
+                } else {
+                    stack
+                }
+            }
+        }
+
+        let mut blue = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut blue, image::ImageFormat::Png).unwrap();
+        let blue = blue.into_inner();
+        let (ready, waiting) = async_channel::bounded::<()>(1);
+        let lower = ImageSource::Render(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+            image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255])))
+        ])));
+        let (view, context) = cx.add_window_view(|_, _| FrameStack { lower, upper: None });
+        let first = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(first)
+        });
+        context.run_until_parked();
+        let second = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(second)
+        });
+
+        context.update(|_, cx| cx.set_http_client(FakeHttpClient::create(move |_| {
+            let waiting = waiting.clone();
+            let blue = blue.clone();
+            async move {
+                waiting.recv().await.unwrap();
+                Ok(Response::builder().status(200).body(AsyncBody::from(blue)).unwrap())
+            }
+        })));
+        context.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.upper = Some(ImageSource::Resource(Resource::Uri("https://frames.test/current.png".into())));
+            });
+        });
+        let third = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(third)
+        });
+        context.run_until_parked();
+
+        let visible = context.update(|window, _| window.displayed_images());
+        assert_eq!(visible.len(), 1, "the decoded lower frame must remain visible while the new frame loads");
+        assert_eq!(visible[0].as_bytes(0).unwrap(), &[0, 0, 255, 255]);
+
+        ready.try_send(()).unwrap();
+        context.run_until_parked();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(view)
+        });
+        let visible = context.update(|window, _| window.displayed_images());
+        assert_eq!(visible.len(), 2, "the new frame must join the stack after its decode completes");
+        context.update(|window, cx| {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            window.remove_window();
+        });
     }
 
     #[gpui::test]
