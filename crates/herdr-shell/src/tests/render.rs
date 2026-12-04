@@ -2432,6 +2432,43 @@ export default class DirectImage extends View {{
 }
 
 #[gpui::test]
+fn an_encoded_jpeg_can_render_from_uint8_array_without_a_file(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let source = format!(
+        r#"
+import {{ View, imageData }} from "gpui-kit";
+export default class DirectImage extends View {{
+  render() {{ return imageData(Uint8Array.from({jpeg:?})).size(20); }}
+}}
+"#
+    );
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let view_type = runtime
+        .load_source("direct-jpeg.js", &source)
+        .expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+
+    draw(&mut context, &view);
+    context.run_until_parked();
+    draw(&mut context, &view);
+    let displayed = context.update(|window, _| window.displayed_images());
+    assert!(
+        displayed.iter().any(|image| image.frame_count() == 1),
+        "in-memory JPEG should be uploaded as a GPUI image"
+    );
+}
+
+#[gpui::test]
 fn an_external_link_survives_the_script_render(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let runtime = ShellRuntime::new_isolated().expect("runtime");

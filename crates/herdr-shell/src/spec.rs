@@ -314,7 +314,7 @@ pub(crate) enum Component {
     AvatarFallback,
     /// A full-color image, loaded from the application's own directory.
     Image(String),
-    /// A PNG image supplied directly as bytes by the script.
+    /// A PNG or JPEG image supplied directly as bytes by the script.
     ImageData(Vec<u8>),
     /// A native GPUI path. Its geometry is retained in method operations and
     /// resolved against final element bounds during prepaint.

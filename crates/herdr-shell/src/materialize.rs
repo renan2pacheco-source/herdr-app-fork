@@ -1812,10 +1812,12 @@ fn materialize_media_component(
         }
         Component::ImageData(bytes) => {
             warn_unhonoured_a11y(&behavior, "imageData", &[]);
-            let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Png,
-                bytes,
-            )));
+            let format = if bytes.starts_with(&[0xff, 0xd8]) {
+                gpui::ImageFormat::Jpeg
+            } else {
+                gpui::ImageFormat::Png
+            };
+            let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(format, bytes)));
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()

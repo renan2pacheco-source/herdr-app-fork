@@ -2137,7 +2137,7 @@ const ELEMENTS: &str = r#"
    */
   export function image(path: string): NativeElement;
 
-  /** A PNG image from encoded bytes, without loading it from disk. */
+  /** A PNG or JPEG image from encoded bytes, without loading it from disk. */
   export function imageData(bytes: Uint8Array): NativeElement;
 
   /** The visible items, as a half-open `[start, end)` interval. */
