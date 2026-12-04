@@ -2,7 +2,7 @@ Herdr third-party notices
 =========================
 Regenerate with just notices. See licenses/README.md.
 
-Input-SHA256: ecedf5d93b0c8584fbd8479f39c547a331beac987c23ddcccae9da88b2e925e6 Cargo.lock
+Input-SHA256: 73edf9bfdf70ea556c6c240c2256e2a8a89df028fcd551770fff553093573d41 Cargo.lock
 Input-SHA256: 9bd7aff03974b3b74eba715d9690856275cec037a14c24417a700078bd2dfbbd Cargo.toml
 Input-SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 LICENSE
 Input-SHA256: e58cb0de2dde300bcda769ca993fde2737f42c0274082f038621ab22975a49e2 about.toml
@@ -11,7 +11,7 @@ Input-SHA256: 30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad a
 Input-SHA256: e5e56b793839774266243b8dd89c618f2962f098a2076757a5f2839c27eaaabd assets/fonts/OFL.txt
 Input-SHA256: 9ccb6b1a96db08162bbeea238747fcf1e6d08537260f92529ae2eebe74d0f1b3 crates/ghostty-sys/Cargo.toml
 Input-SHA256: fbc6bf4ca768aadc8a6fed045721777034e8d4e2679af7cac7facac54dbce432 crates/ghostty-sys/build.rs
-Input-SHA256: 70e4a1252cbf8d3cd3ac0cc79b42ac6f9f3ae1fb15c41ec765d3ee6d25b5c416 crates/herdr-shell/Cargo.toml
+Input-SHA256: 2a405477a56759b73b4cc753ba3bd8894bf30fb11874624eeabc383e7d72bc47 crates/herdr-shell/Cargo.toml
 Input-SHA256: d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811 crates/herdr-shell/LICENSE-APACHE
 Input-SHA256: cd6a0e1b53913eb4f2559b79aae3b7877b41e9c559c56a0231501cbd0fe2ad3a crates/herdr-shell/rquickjs-compat/Cargo.toml
 Input-SHA256: add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a defaults/icons/LICENSE-LobeHub.txt
@@ -7366,7 +7366,7 @@ Apache License 2.0 (Apache-2.0)
   bumpalo 3.20.3 — https://github.com/fitzgen/bumpalo
   cap-primitives 4.0.3 — https://github.com/bytecodealliance/cap-std
   cap-std 4.0.3 — https://github.com/bytecodealliance/cap-std
-  cc 1.2.67 — https://github.com/rust-lang/cc-rs
+  cc 1.13.0 — https://github.com/rust-lang/cc-rs
   cexpr 0.6.0 — https://github.com/jethrogb/rust-cexpr
   cfg-if 1.0.4 — https://github.com/rust-lang/cfg-if
   concurrent-queue 2.5.0 — https://github.com/smol-rs/concurrent-queue
@@ -7393,7 +7393,7 @@ Apache License 2.0 (Apache-2.0)
   event-listener 5.4.2 — https://github.com/smol-rs/event-listener
   fastrand 2.5.0 — https://github.com/smol-rs/fastrand
   filetime 0.2.29 — https://github.com/alexcrichton/filetime
-  find-msvc-tools 0.1.11 — https://github.com/rust-lang/cc-rs
+  find-msvc-tools 0.1.17 — https://github.com/rust-lang/cc-rs
   fixedbitset 0.5.7 — https://github.com/petgraph/fixedbitset
   flate2 1.1.10 — https://github.com/rust-lang/flate2-rs
   fnv 1.0.7 — https://github.com/servo/rust-fnv
@@ -11989,12 +11989,6 @@ limitations under the License.
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  herdr-app 0.1.18
-  herdr-app 0.1.18
-  herdr-app 0.1.18
-  herdr-app 0.1.18
-  herdr-app 0.1.18
-  herdr-app 0.1.18
   gpui-pre 0.3.14 — https://github.com/zed-industries/zed
   gpui-pre-apple 0.3.14 — https://github.com/zed-industries/zed
   gpui-pre-linux 0.3.14 — https://github.com/zed-industries/zed
@@ -12242,8 +12236,6 @@ Apache License
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  herdr-app 0.1.18
-  herdr-app 0.1.18
   herdr-app 0.1.18
   herdr-shell 0.7.1
   gpui-base 0.11.0 — https://github.com/longbridge/gpui-kit

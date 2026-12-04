@@ -14,6 +14,8 @@ path = "src/lib.rs"
 [features]
 # HERDR: retained, description-only checks for embedded applications.
 render-test-support = []
+# Opt-in: requires system FFmpeg development libraries and a working Linux GPU.
+android-video-ffmpeg = ["dep:ffmpeg-sys-next"]
 default = ["quickjs"]
 # The scripting engine. See `src/engine/mod.rs` for the surface an engine has
 # to provide; QuickJS is the only implementation today, and the feature exists
@@ -88,6 +90,9 @@ gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] 
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-sys-next = { version = "9.1.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58.0", features = [
