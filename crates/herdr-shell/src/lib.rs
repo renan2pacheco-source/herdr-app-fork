@@ -55,6 +55,8 @@
 pub(crate) mod a11y;
 pub mod action;
 pub(crate) mod assets;
+#[allow(dead_code)] // Wired into the decoder/session in subsequent implementation stages.
+pub(crate) mod android_video;
 pub(crate) mod capability;
 mod component;
 mod component_registry;
