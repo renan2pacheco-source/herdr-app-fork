@@ -11077,7 +11077,8 @@ export default class Panel extends View { render() { return div(); } }
             r#"{ "main": "dist/public.js" }"#,
         )
         .expect("dependency package manifest");
-        git(&["add", "."]);
+        // Global Git excludes may hide fixture build outputs such as `dist/`.
+        git(&["add", "--force", "--", "."]);
         git(&["commit", "-m", "dependency"]);
 
         std::fs::write(

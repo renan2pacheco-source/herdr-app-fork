@@ -722,21 +722,21 @@ mod tests {
     #[test]
     fn git_ignored_directories_are_pruned_but_tracked_files_and_refs_stay_watched() {
         let root = test_repo("ignore");
-        std::fs::create_dir_all(root.join("target/deep")).unwrap();
+        std::fs::create_dir_all(root.join("ignored-build/deep")).unwrap();
         std::fs::create_dir_all(root.join("src/nested")).unwrap();
         std::fs::create_dir_all(root.join("tracked")).unwrap();
         std::fs::write(root.join("tracked/keep"), "tracked").unwrap();
         assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["add", "tracked/keep"]).status().unwrap().success());
-        std::fs::write(root.join(".gitignore"), "target/\ntracked/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored-build/\ntracked/\n").unwrap();
         let paths = watch_directories(&root).unwrap();
-        assert!(!paths.contains(&root.join("target")));
+        assert!(!paths.contains(&root.join("ignored-build")));
         assert!(paths.contains(&root.join("src/nested")));
         assert!(paths.contains(&root.join("tracked")));
         assert!(paths.contains(&root.join(".git/refs/heads")));
         assert!(!paths.contains(&root.join(".git/objects")));
         assert!(paths.contains(&root.join(".git/info")));
         // Starting directly in an ignored folder still watches what was requested.
-        assert!(watch_directories(&root.join("target")).unwrap().contains(&root.join("target/deep")));
+        assert!(watch_directories(&root.join("ignored-build")).unwrap().contains(&root.join("ignored-build/deep")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -745,8 +745,8 @@ mod tests {
     fn new_directories_and_changed_ignore_rules_update_live_watches() {
         use std::time::{Duration, Instant};
         let root = test_repo("dynamic");
-        std::fs::create_dir_all(root.join("target/deep")).unwrap();
-        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(root.join("ignored-build/deep")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored-build/\n").unwrap();
         // Poll once to install the watch, then abandon the waiter like a closed mod.
         install_watch(&root);
         std::fs::create_dir_all(root.join("fresh/nested")).unwrap();
@@ -762,12 +762,12 @@ mod tests {
             std::thread::sleep(BATCH);
         }
         folders().get_mut(&root).unwrap().pending.clear();
-        std::fs::write(root.join("target/deep/ignored"), "ignored").unwrap();
+        std::fs::write(root.join("ignored-build/deep/ignored"), "ignored").unwrap();
         std::thread::sleep(BATCH * 3);
         assert!(folders().get(&root).unwrap().pending.is_empty());
         std::fs::write(root.join(".gitignore"), "").unwrap();
         wait_for_change(&root, &root.join(".gitignore"));
-        std::fs::write(root.join("target/deep/now-visible"), "yes").unwrap();
+        std::fs::write(root.join("ignored-build/deep/now-visible"), "yes").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if folders().get(&root).unwrap().pending.iter().any(|p| p.ends_with("now-visible")) {

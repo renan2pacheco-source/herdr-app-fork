@@ -804,7 +804,8 @@ mod tests {
         }
 
         fn commit_all(&self, message: &str) {
-            git(&self.remote, &["add", "."]);
+            // The user's global Git excludes can hide fixture paths such as `dist/`.
+            git(&self.remote, &["add", "--force", "--", "."]);
             git(&self.remote, &["commit", "-m", message]);
         }
 
