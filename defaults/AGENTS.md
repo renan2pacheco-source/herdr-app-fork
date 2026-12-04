@@ -1427,6 +1427,9 @@ indent and the spacing of the indent guides. Set `hard_tabs: true` to insert
 literal tabs. The text renderer chooses the displayed width of tab characters.
 Once a file's style is known, call `state.set_tab_size(4, false)`.
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
+For decoded pixels, return `videoFrame(width, height, rgba)` from a retained
+view's `render()`: it accepts exactly `width * height * 4` RGBA bytes (up to
+8 MiB) and prepares them off the UI thread. For encoded PNG/JPEG use `imageData(bytes)`.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module

@@ -1124,6 +1124,7 @@ pub(crate) mod exports {
         "svg",
         "image",
         "imageData",
+        "videoFrame",
         // GPUI's own lazy lists. Base's virtual lists live in `gpui-base`;
         // these are GPUI's, and are exported where `div` is.
         "list",
@@ -7160,6 +7161,7 @@ globalThis.__gpui = (() => {
     svg: (path) => element(__svg(String(path))),
     image: (path) => element(__image(String(path))),
     imageData: (bytes) => element(__image_data(bytes)),
+    videoFrame: (width, height, rgba) => element(__video_frame(width, height, rgba)),
     PathBuilder: {
       fill: () => pathBuilder(true, 0),
       stroke: (width) => pathBuilder(false, finitePositive(width, "stroke width")),
@@ -7630,6 +7632,13 @@ impl ShellRuntime {
                 "__image_data",
                 Func::from(move |ctx, value| {
                     image_data_constructor(&image_data_runtime, ctx, value)
+                }),
+            )?;
+            let video_frame_runtime = runtime.clone();
+            globals.set(
+                "__video_frame",
+                Func::from(move |ctx, width, height, rgba| {
+                    video_frame_constructor(&video_frame_runtime, ctx, width, height, rgba)
                 }),
             )?;
             text_constructor(
@@ -9235,6 +9244,59 @@ fn image_data_constructor<'js>(
         ));
     }
     Ok(upgrade(runtime, &ctx)?.push_node(Component::ImageData(bytes.to_vec())))
+}
+
+fn video_frame_constructor<'js>(
+    runtime: &Weak<ShellRuntime>,
+    ctx: Ctx<'js>,
+    width: Value<'js>,
+    height: Value<'js>,
+    rgba: Value<'js>,
+) -> JsResult<SpecId> {
+    const MAX_DIMENSION: u32 = 4096;
+    const MAX_BYTES: u32 = 8 * 1024 * 1024;
+    let dimension = |value: Value<'js>| {
+        let n = value.as_number().ok_or_else(|| {
+            Exception::throw_type(&ctx, "videoFrame dimensions must be numbers")
+        })?;
+        if !(1.0..=f64::from(u32::MAX)).contains(&n) || n.fract() != 0.0 {
+            return Err(Exception::throw_range(
+                &ctx,
+                "videoFrame dimensions must be positive integers",
+            ));
+        }
+        Ok(n as u32)
+    };
+    let (width, height) = (dimension(width)?, dimension(height)?);
+    let len = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| Exception::throw_range(&ctx, "videoFrame byte length overflow"))?;
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(Exception::throw_range(
+            &ctx,
+            "videoFrame dimensions exceed 4096 pixels",
+        ));
+    }
+    if len > MAX_BYTES {
+        return Err(Exception::throw_range(&ctx, "videoFrame exceeds the 8 MiB limit"));
+    }
+    let rgba = TypedArray::<u8>::from_js(&ctx, rgba)
+        .map_err(|_| Exception::throw_type(&ctx, "videoFrame expects a Uint8Array"))?;
+    let bytes = rgba.as_bytes().ok_or_else(|| {
+        Exception::throw_type(&ctx, "videoFrame received a detached Uint8Array")
+    })?;
+    if bytes.len() != len as usize {
+        return Err(Exception::throw_range(
+            &ctx,
+            "videoFrame byte length must equal width * height * 4",
+        ));
+    }
+
+    let runtime = upgrade(runtime, &ctx)?;
+    let frame = crate::spec::VideoFrameSpec::new(width, height, bytes)
+        .ok_or_else(|| Exception::throw_range(&ctx, "videoFrame conversion queue is full"))?;
+    Ok(runtime.push_node(Component::VideoFrame(Rc::new(frame))))
 }
 
 /// A constructor whose second argument is a one-based accessibility index.

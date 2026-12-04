@@ -1138,6 +1138,7 @@ fn materialize_component(
         Component::Svg(_)
         | Component::Image(_)
         | Component::ImageData(_)
+        | Component::VideoFrame(_)
         | Component::Path { .. } => {
             materialize_media_component(node, id, component, inherited, parts, window, cx)
         }
@@ -1818,6 +1819,43 @@ fn materialize_media_component(
                 gpui::ImageFormat::Png
             };
             let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(format, bytes)));
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::VideoFrame(frame) => {
+            warn_unhonoured_a11y(&behavior, "videoFrame", &[]);
+            if !checking() && let Some(mut pending) = frame.pending.borrow_mut().take() {
+                let (width, height) = (frame.width, frame.height);
+                let weak_frame = Rc::downgrade(&frame);
+                let view = window.current_view();
+                let prepare = cx.background_executor().spawn(async move {
+                    // GPUI uploads BGRA. Take ownership of the already validated
+                    // bytes, swizzle in place, and never pass through a codec.
+                    let mut bytes = std::mem::take(&mut pending.0);
+                    for pixel in bytes.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let pixels = image::RgbaImage::from_raw(width, height, bytes)
+                        .expect("validated video frame dimensions and byte length");
+                    let frames = smallvec::smallvec![image::Frame::new(pixels)];
+                    (Arc::new(gpui::RenderImage::new(frames)), pending)
+                });
+                cx.spawn(async move |cx| {
+                    let (image, _permit) = prepare.await;
+                    if let Some(frame) = weak_frame.upgrade() {
+                        let _ = frame.ready.set(image);
+                        // Repaint the same description; rebuilding it would
+                        // submit another conversion instead of using this one.
+                        cx.update(|cx| cx.notify(view));
+                    }
+                })
+                .detach();
+            }
+            let source = match frame.ready.get() {
+                Some(image) => gpui::ImageSource::Render(image.clone()),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()

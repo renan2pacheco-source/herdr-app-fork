@@ -2140,6 +2140,14 @@ const ELEMENTS: &str = r#"
   /** A PNG or JPEG image from encoded bytes, without loading it from disk. */
   export function imageData(bytes: Uint8Array): NativeElement;
 
+  /**
+   * A raw RGBA8 frame for a retained view, prepared off the UI thread.
+   * Width and height are positive integers up to 4096. The array must contain
+   * exactly width * height * 4 bytes, at most 8 MiB. If the conversion queue
+   * is full, retry with the newest frame on a later update.
+   */
+  export function videoFrame(width: number, height: number, rgba: Uint8Array): NativeElement;
+
   /** The visible items, as a half-open `[start, end)` interval. */
   export interface ItemRange {
     start: number;

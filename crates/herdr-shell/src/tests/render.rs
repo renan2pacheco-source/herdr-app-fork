@@ -2432,6 +2432,94 @@ export default class DirectImage extends View {{
 }
 
 #[gpui::test]
+fn video_frame_uploads_raw_rgba_as_a_native_image(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { View, videoFrame } from "gpui-kit";
+export default class RawVideo extends View {
+  render() {
+    const rgba = Uint8Array.of(99, 255, 0, 0, 255, 1, 2, 3, 128, 99);
+    return videoFrame(2, 1, rgba.subarray(1, 9)).size(20);
+  }
+}
+"#;
+    let view_type = runtime
+        .load_source("raw-video.js", source)
+        .expect("load videoFrame");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+
+    draw(&mut context, &view);
+    context.run_until_parked();
+    draw(&mut context, &view);
+    let displayed = context.update(|window, _| window.displayed_images());
+    let [image] = displayed.as_slice() else {
+        panic!("expected one uploaded raw image, got {}", displayed.len());
+    };
+    assert_eq!(image.frame_count(), 1);
+    assert_eq!(image.size(0), gpui::size(2.into(), 1.into()));
+    assert_eq!(image.as_bytes(0).unwrap(), &[0, 0, 255, 255, 3, 2, 1, 128]);
+
+    draw(&mut context, &view);
+    let replayed = context.update(|window, _| window.displayed_images());
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].id, image.id, "snapshot replay reuses the native frame");
+}
+
+#[gpui::test]
+fn video_frame_rejects_invalid_dimensions_types_and_lengths(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+
+    for (name, args, expected) in [
+        ("plain-array", "1, 1, [0, 0, 0, 0]", "Uint8Array"),
+        ("wrong-typed-array", "1, 1, new Uint32Array(1)", "Uint8Array"),
+        ("clamped-typed-array", "1, 1, new Uint8ClampedArray(4)", "Uint8Array"),
+        ("string-width", "'1', 1, new Uint8Array(4)", "must be numbers"),
+        ("zero-width", "0, 1, new Uint8Array()", "positive integers"),
+        ("negative-height", "1, -1, new Uint8Array()", "positive integers"),
+        ("fractional-width", "1.5, 1, new Uint8Array(6)", "positive integers"),
+        ("infinite-height", "1, Infinity, new Uint8Array()", "positive integers"),
+        ("nan-width", "NaN, 1, new Uint8Array()", "positive integers"),
+        ("dimension-cast", "2 ** 32, 1, new Uint8Array()", "positive integers"),
+        ("pixel-overflow", "2 ** 31, 2, new Uint8Array()", "byte length overflow"),
+        ("rgba-overflow", "2 ** 30, 1, new Uint8Array()", "byte length overflow"),
+        ("dimension-cap", "4097, 1, new Uint8Array()", "4096 pixels"),
+        ("byte-cap", "2048, 1025, new Uint8Array()", "8 MiB limit"),
+        ("short-array", "1, 1, new Uint8Array(3)", "width * height * 4"),
+        ("long-array", "1, 1, new Uint8Array(5)", "width * height * 4"),
+    ] {
+        let source = format!(
+            r#"
+import {{ View, videoFrame }} from "gpui-kit";
+export default class InvalidVideo extends View {{
+  render() {{ return videoFrame({args}); }}
+}}
+"#
+        );
+        let view_type = runtime
+            .load_source(&format!("{name}.js"), &source)
+            .expect("load");
+        let object = context
+            .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+            .expect("instantiate");
+        let error = context
+            .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+            .expect_err(name);
+        assert!(error.to_string().contains(expected), "{name}: {error:#}");
+    }
+}
+
+#[gpui::test]
 fn an_encoded_jpeg_can_render_from_uint8_array_without_a_file(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let mut jpeg = Vec::new();

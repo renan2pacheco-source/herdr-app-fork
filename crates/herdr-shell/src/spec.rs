@@ -13,7 +13,15 @@
 //! frame that materializes the snapshot, which is what keeps repainting off the
 //! VM.
 
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use gpui::SharedString;
 use smallvec::SmallVec;
@@ -228,6 +236,49 @@ impl PartialEq for TextViewSpec {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct VideoFrameSpec {
+    pub width: u32,
+    pub height: u32,
+    pub pending: RefCell<Option<PendingVideoFrame>>,
+    pub ready: OnceCell<Arc<gpui::RenderImage>>,
+}
+
+impl PartialEq for VideoFrameSpec {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl VideoFrameSpec {
+    pub(crate) fn new(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        // Bound copied frames across descriptions and the conversion executor,
+        // including descriptions that never reach materialization.
+        VIDEO_FRAMES_IN_FLIGHT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < 4).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self {
+            width,
+            height,
+            pending: RefCell::new(Some(PendingVideoFrame(rgba.to_vec()))),
+            ready: OnceCell::new(),
+        })
+    }
+}
+
+static VIDEO_FRAMES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub(crate) struct PendingVideoFrame(pub Vec<u8>);
+
+impl Drop for PendingVideoFrame {
+    fn drop(&mut self) {
+        VIDEO_FRAMES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Which constructor produced a node.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Component {
@@ -316,6 +367,8 @@ pub(crate) enum Component {
     Image(String),
     /// A PNG or JPEG image supplied directly as bytes by the script.
     ImageData(Vec<u8>),
+    /// Raw pixels converted once per retained description.
+    VideoFrame(Rc<VideoFrameSpec>),
     /// A native GPUI path. Its geometry is retained in method operations and
     /// resolved against final element bounds during prepaint.
     Path {
@@ -695,6 +748,7 @@ impl Component {
             Component::Svg(_) => "svg",
             Component::Image(_) => "image",
             Component::ImageData(_) => "imageData",
+            Component::VideoFrame(_) => "videoFrame",
             Component::Accordion(_) => "Accordion",
             Component::AccordionItem => "AccordionItem",
             Component::AccordionHeader => "AccordionHeader",
@@ -1354,6 +1408,9 @@ impl SpecArena {
             | Component::Select(value)
             | Component::Combobox(value) => out.push_str(&format!(" {value:?}")),
             Component::ImageData(bytes) => out.push_str(&format!(" ({} bytes)", bytes.len())),
+            Component::VideoFrame(frame) => {
+                out.push_str(&format!(" ({}x{})", frame.width, frame.height));
+            }
             // The focus handle is part of what a `DatePicker` *is* rather than
             // something called on it, so the dump carries it beside the id the
             // way a row carries its index.
