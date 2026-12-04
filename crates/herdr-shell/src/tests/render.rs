@@ -2388,6 +2388,50 @@ export default class BrandImage extends View {
 }
 
 #[gpui::test]
+fn an_encoded_png_can_render_from_uint8_array_without_a_file(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    image::ImageEncoder::write_image(
+        encoder,
+        &[255, 0, 0, 255],
+        1,
+        1,
+        image::ExtendedColorType::Rgba8,
+    )
+    .unwrap();
+    let source = format!(
+        r#"
+import {{ View, imageData }} from "gpui-kit";
+export default class DirectImage extends View {{
+  render() {{ return imageData(Uint8Array.from({png:?})).size(20); }}
+}}
+"#
+    );
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let view_type = runtime
+        .load_source("direct-image.js", &source)
+        .expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
+
+    draw(&mut context, &view);
+    context.run_until_parked();
+    draw(&mut context, &view);
+    let displayed = context.update(|window, _| window.displayed_images());
+    let image = displayed
+        .iter()
+        .find(|image| image.frame_count() == 1)
+        .expect("in-memory PNG should be uploaded as a GPUI image");
+    assert_eq!(image.as_bytes(0).unwrap(), &[0, 0, 255, 255]);
+}
+
+#[gpui::test]
 fn an_external_link_survives_the_script_render(cx: &mut TestAppContext) {
     cx.update(crate::init);
     let runtime = ShellRuntime::new_isolated().expect("runtime");
