@@ -3324,7 +3324,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park" | "file.open" | "file.diff" | "file.open_changed") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -4040,6 +4040,34 @@ impl AppWindow {
                 cx.quit();
             }
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
+            "file.open" => {
+                let Some(path) = Self::arg(a, "path") else { return self.fail("file.open needs path") };
+                let line = a.get("line").and_then(Value::as_u64);
+                let title = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("Files");
+                let props = match line {
+                    Some(l) => json!({ "file": path, "line": l }),
+                    None => json!({ "file": path }),
+                };
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "files".into(), props, true);
+                self.answer(r);
+            }
+            "file.diff" => {
+                let path = Self::arg(a, "path");
+                let title = path
+                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Diff");
+                let props = match path {
+                    Some(p) => json!({ "file": p }),
+                    None => json!({}),
+                };
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "changes".into(), props, true);
+                self.answer(r);
+            }
+            "file.open_changed" => {
+                let r = self.new_mod_tab(Self::owned(a, "space"), "Changes", "changes".into(), json!({}), true);
+                self.answer(r);
+            }
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
             other => {
