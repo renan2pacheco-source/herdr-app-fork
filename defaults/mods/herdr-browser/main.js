@@ -36,6 +36,7 @@ export default class HerdrBrowser extends View {
     this.strokes = [];
     this.activeStroke = null;
     this.pendingPassword = null;
+    this.ignoredPasswordEvents = new Set();
     this.pickedElement = null;
 
     this.cookieSources = [];
@@ -177,8 +178,20 @@ export default class HerdrBrowser extends View {
             }
             if (this.pickingElement || tick % 28 === 0) {
               const ev = await this.rpc(["events"]).catch(() => null);
-              if (ev?.passwords?.length > 0) {
-                this.pendingPassword = ev.passwords[ev.passwords.length - 1];
+              const tab = this.activeTab();
+              const pending = ev?.passwords?.find((p) =>
+                p.tab_id === tab?.id && !this.ignoredPasswordEvents.has(`${p.tab_id}:${p.submitted_at}`)
+              );
+              if (pending && pending.origin === new URL(tab.url).origin && pending.page_url === tab.url && Date.now() - pending.submitted_at <= 120_000) {
+                this.pendingPassword = pending;
+                cx.notify();
+              } else if (this.pendingPassword && (
+                this.pendingPassword.tab_id !== tab?.id ||
+                this.pendingPassword.origin !== new URL(tab?.url || "about:blank").origin ||
+                this.pendingPassword.page_url !== tab?.url ||
+                Date.now() - this.pendingPassword.submitted_at > 120_000
+              )) {
+                this.pendingPassword = null;
                 cx.notify();
               }
               if (ev?.picks?.length > 0) {
@@ -403,20 +416,28 @@ export default class HerdrBrowser extends View {
   savePendingPassword(cx) {
     const pw = this.pendingPassword;
     if (!pw) return;
+    this.pendingPassword = null;
     cx.spawn(async (cx) => {
       try {
-        await this.rpc([
-          "passwords", "save", pw.origin || "",
-          "--username", pw.username || "",
-          "--password", pw.password || "",
-        ]);
+        await this.rpc(["save-password-from-tab", "--tab-id", pw.tab_id, "--origin", pw.origin, "--page-url", pw.page_url, "--submitted-at", String(pw.submitted_at)]);
         this.statusMsg = "Senha salva no Secret Service";
-        this.pendingPassword = null;
       } catch (err) {
         this.error = String(err);
       }
       cx.notify();
     });
+  }
+
+  dismissPendingPassword(cx) {
+    const pw = this.pendingPassword;
+    if (pw) {
+      this.ignoredPasswordEvents.add(`${pw.tab_id}:${pw.submitted_at}`);
+      if (this.ignoredPasswordEvents.size > 50) {
+        this.ignoredPasswordEvents.delete(this.ignoredPasswordEvents.values().next().value);
+      }
+    }
+    this.pendingPassword = null;
+    cx.notify();
   }
 
   openModal(name, cx) {
@@ -763,12 +784,17 @@ export default class HerdrBrowser extends View {
         .child(h_flex().flex_1().min_w(0).h(30).px(10).gap(6).items_center().rounded(8).bg(t.background).border_1().border_color(t.input)
           .child(uiIcon(tab?.url?.startsWith("https://") ? "lock" : "globe", t.muted, 13))
           .child(Input.new(this.urlInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
-        .when(Boolean(this.pendingPassword), (el) => el.child(
-          Button.new("save-pw").h(28).px(10).rounded(6).bg(t.raised)
-            .on_click((_e, cx) => this.savePendingPassword(cx))
-            .child(h_flex().items_center().gap(5)
-              .child(uiIcon("key-round", t.foreground, 12))
-              .child(div().text_size(11.5).child("Salvar senha")))
+        .when(Boolean(this.pendingPassword && this.pendingPassword.tab_id === tab?.id), (el) => el.child(
+          h_flex().items_center().gap(4)
+            .child(div().text_size(10).text_color(t.muted).child("Salvar senha enviada?"))
+            .child(Button.new("save-pw").h(28).px(10).rounded(6).bg(t.raised)
+              .on_click((_e, cx) => this.savePendingPassword(cx))
+              .child(h_flex().items_center().gap(5)
+                .child(uiIcon("key-round", t.foreground, 12))
+                .child(div().text_size(11.5).child("Salvar"))))
+            .child(Button.new("dismiss-pw").h(28).px(8).rounded(6)
+              .on_click((_e, cx) => this.dismissPendingPassword(cx))
+              .child(div().text_size(11).child("Ignorar")))
         ))
         .child(this.iconBtn("btn-shot", "camera", "Capturar tela", (_e, cx) => this.takeScreenshot(cx), t))
         .child(this.iconBtn("btn-draw", "pen-tool", "Desenhar na captura", (_e, cx) => {

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,23 +24,66 @@ pub struct RpcResponse {
     pub error: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+pub fn peer_is_same_user(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let ok = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            cred.as_mut_ptr().cast(), &mut len) == 0
+    };
+    ok && unsafe { cred.assume_init().uid } == unsafe { libc::geteuid() }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+pub fn peer_is_same_user(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == libc::geteuid() }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+pub fn peer_is_same_user(_stream: &UnixStream) -> bool { true }
+
 pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("herdr-browser.sock");
     }
-    std::env::temp_dir().join(format!("herdr-browser-{}.sock", std::process::id()))
+    std::env::temp_dir()
+        .join(format!("herdr-browser-{}", unsafe { libc::geteuid() }))
+        .join("herdr-browser.sock")
 }
 
 pub fn bind_listener() -> Result<UnixListener> {
     let path = socket_path();
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::symlink_metadata(parent)?;
+            anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "socket parent must be a real directory");
+            anyhow::ensure!(meta.uid() == unsafe { libc::geteuid() }, "socket parent owned by another user");
+            if parent == std::env::temp_dir().join(format!("herdr-browser-{}", unsafe { libc::geteuid() })) {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            } else {
+                anyhow::ensure!(meta.mode() & 0o022 == 0, "socket parent is group/world writable");
+            }
+        }
+    }
+    // Reclaim only a stale socket, never a regular file or symlink.
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        anyhow::ensure!(meta.file_type().is_socket(), "refusing unsafe socket path: {}", path.display());
+        if UnixStream::connect(&path).is_ok() {
+            anyhow::bail!("browser daemon already running");
+        }
+        std::fs::remove_file(&path)?;
     }
     let listener = UnixListener::bind(&path)
         .with_context(|| format!("binding herdr-browser socket at {}", path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }

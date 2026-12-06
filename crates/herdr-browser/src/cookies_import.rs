@@ -72,7 +72,7 @@ pub fn read_firefox_cookies(db_path: &Path, domain_filter: Option<&str>) -> Resu
         let c = item?;
         if let Some(filter) = domain_filter
             && !filter.is_empty()
-            && !c.host.contains(filter)
+            && !domain_matches(&c.host, filter)
         {
             continue;
         }
@@ -101,7 +101,7 @@ pub fn parse_netscape_cookies(content: &str, domain_filter: Option<&str>) -> Vec
         let host = parts[0].to_owned();
         if let Some(filter) = domain_filter
             && !filter.is_empty()
-            && !host.contains(filter)
+            && !domain_matches(&host, filter)
         {
             continue;
         }
@@ -116,6 +116,22 @@ pub fn parse_netscape_cookies(content: &str, domain_filter: Option<&str>) -> Vec
         });
     }
     out
+}
+
+fn domain_matches(host: &str, filter: &str) -> bool {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    let filter = filter.trim_start_matches('.').to_ascii_lowercase();
+    host == filter || host.strip_suffix(&filter).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+pub fn validate_cookie(cookie: &ImportedCookie) -> bool {
+    let host = cookie.host.trim_start_matches('.');
+    !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && cookie.path.starts_with('/')
+        && !cookie.path.contains(['\n', '\r', '\0'])
+        && !cookie.name.is_empty()
+        && !cookie.name.contains(['\n', '\r', '\0', ';', '='])
 }
 
 #[cfg(test)]
@@ -134,5 +150,19 @@ mod tests {
         let filtered = parse_netscape_cookies(sample, Some("example.com"));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "sid");
+    }
+
+    #[test]
+    fn domain_filter_is_label_bounded_and_cookie_fields_validated() {
+        assert!(!domain_matches("notexample.com", "example.com"));
+        assert!(domain_matches(".sub.example.com", "example.com"));
+        let cookie = ImportedCookie {
+            host: "example.com".into(), name: "sid".into(), value: "v".into(),
+            path: "/".into(), expires_unix: 0, secure: false, http_only: false,
+        };
+        assert!(validate_cookie(&cookie));
+        let mut bad = cookie;
+        bad.path = "relative".into();
+        assert!(!validate_cookie(&bad));
     }
 }

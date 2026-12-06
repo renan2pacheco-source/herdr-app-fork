@@ -83,24 +83,36 @@ pub const CONSOLE_NETWORK_HOOK: &str = r#"
 
 pub const PASSWORD_DETECTOR: &str = r#"
 (() => {
-  if (window.__herdrPwInstalled) return;
-  window.__herdrPwInstalled = true;
-  const notify = (form) => {
-    const pw = form.querySelector('input[type="password"]');
-    if (!pw || !pw.value) return;
-    const user = form.querySelector('input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i]');
-    const payload = {
-      origin: location.origin,
-      username: user ? user.value : '',
-      password: pw.value,
-    };
-    window.webkit?.messageHandlers?.herdrPassword?.postMessage(JSON.stringify(payload));
+  if (window.__herdrPasswordPromptInstalled) return;
+  window.__herdrPasswordPromptInstalled = true;
+  let submitted = null;
+  window.__herdrReadSubmittedPassword = () => {
+    const state = submitted;
+    submitted = null;
+    if (!state || Date.now() - state.submitted_at > 120_000 || state.page_url !== location.href) return null;
+    if (!state.form.isConnected) return null;
+    const password = state.form.querySelector('input[type="password"]');
+    if (!password || password.value !== state.password) return null;
+    const username = state.form.querySelector('input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i]');
+    if ((username?.value || '') !== state.username) return null;
+    return { origin: location.origin, page_url: location.href, username: state.username, password: state.password };
   };
   document.addEventListener('submit', (e) => {
-    if (e.target instanceof HTMLFormElement) notify(e.target);
+    if (!(e.target instanceof HTMLFormElement)) return;
+    const form = e.target;
+    const password = form.querySelector('input[type="password"]');
+    if (!password?.value) return;
+    const username = form.querySelector('input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i]');
+    const submitted_at = Date.now();
+    submitted = { form, password: password.value, username: username?.value || '', page_url: location.href, submitted_at };
+    window.webkit?.messageHandlers?.herdrPassword?.postMessage(
+      JSON.stringify({ origin: location.origin, page_url: location.href, submitted_at, password_present: true })
+    );
   }, true);
 })();
 "#;
+
+pub const PASSWORD_READ_ON_CONSENT_JS: &str = "window.__herdrReadSubmittedPassword?.() ?? null";
 
 pub const A11Y_SNAPSHOT_JS: &str = r#"
 ((opts) => {

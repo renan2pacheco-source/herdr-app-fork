@@ -16,6 +16,7 @@ browser-servo = []
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures-lite = "2"
+libc = "0.2"
 oo7 = "0.6"
 rusqlite = "0.39"
 serde = { version = "1", features = ["derive"] }

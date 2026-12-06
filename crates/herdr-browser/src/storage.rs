@@ -235,6 +235,9 @@ impl BrowserStore {
     }
 
     pub fn upsert_extension(&self, ext: &UserExtension) -> Result<()> {
+        anyhow::ensure!(!ext.matches.is_empty(), "extension requires explicit URL scope");
+        anyhow::ensure!(ext.matches.iter().all(|m| m != "<all_urls>" && (m.starts_with("https://") || m.starts_with("http://"))), "extension URL scope must be explicit http(s)");
+        anyhow::ensure!(Path::new(&ext.script_path).is_file(), "extension script file not found");
         let matches_json = serde_json::to_string(&ext.matches)?;
         self.conn.execute(
             "INSERT INTO extensions (id, profile_id, name, version, description, enabled, script_path, run_at, matches_json)
@@ -333,5 +336,24 @@ mod tests {
         cfg.appearance = "dark".to_owned();
         store.save_settings(&cfg).unwrap();
         assert_eq!(store.get_settings().unwrap().appearance, "dark");
+    }
+
+    #[test]
+    fn extensions_require_existing_script_and_explicit_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BrowserStore::open(tmp.path()).unwrap();
+        let script = tmp.path().join("userscript.js");
+        std::fs::write(&script, "/* userscript */").unwrap();
+        let ext = UserExtension {
+            id: "x".into(), profile_id: "default".into(), name: "x".into(),
+            version: "1".into(), description: "".into(), enabled: true,
+            script_path: script.to_string_lossy().into(), run_at: "document_end".into(),
+            matches: vec!["<all_urls>".into()],
+        };
+        assert!(store.upsert_extension(&ext).is_err());
+        let mut scoped = ext;
+        scoped.matches = vec!["https://example.com/*".into()];
+        store.upsert_extension(&scoped).unwrap();
+        assert_eq!(store.list_extensions("default").unwrap().len(), 1);
     }
 }

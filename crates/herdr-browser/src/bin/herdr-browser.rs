@@ -4,7 +4,7 @@ use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cook
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
 use herdr_browser::engine::{BrowserEngine, DeltaTracker, ViewportSpec};
 use herdr_browser::ipc::{RpcRequest, RpcResponse, bind_listener, send_rpc};
-use herdr_browser::scripts::A11Y_SNAPSHOT_JS;
+use herdr_browser::scripts::{A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS};
 use herdr_browser::storage::{BrowserSettings, BrowserStore, UserExtension, default_state_dir};
 use herdr_browser::vault::{find_credentials, save_credential};
 use serde_json::json;
@@ -181,6 +181,13 @@ enum Cmd {
         username: Option<String>,
         #[arg(long)]
         password: Option<String>,
+    },
+    /// Save the active submitted form after explicit UI consent (secret stays in daemon).
+    SavePasswordFromTab {
+        tab_id: String,
+        origin: String,
+        page_url: String,
+        submitted_at: i64,
     },
     /// Send mouse event (move|down|up|click) to page coordinates
     Mouse {
@@ -406,7 +413,7 @@ fn main() -> Result<()> {
                     send_rpc("extensions.upsert", json!({
                         "id": ext_id, "profile_id": prof, "name": n, "version": "1.0",
                         "description": "", "enabled": true, "script_path": p,
-                        "run_at": "document_end", "matches": ["<all_urls>"]
+                        "run_at": "document_end", "matches": ["https://*/*"]
                     }))?
                 }
                 "enable" | "disable" => send_rpc("extensions.toggle", json!({
@@ -427,6 +434,13 @@ fn main() -> Result<()> {
                 }))?,
                 _ => bail!("passwords action must be list or save"),
             };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::SavePasswordFromTab { tab_id, origin, page_url, submitted_at } => {
+            let res = send_rpc("passwords.save_from_tab", json!({
+                "tab_id": tab_id, "origin": origin, "page_url": page_url, "submitted_at": submitted_at
+            }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -503,8 +517,8 @@ fn resolve_tab_id(engine: &WebKitEngine, requested: Option<&str>) -> Result<Stri
 
 fn run_daemon() -> Result<()> {
     let base_dir = default_state_dir();
-    let store = BrowserStore::open(&base_dir)?;
     let mut engine = WebKitEngine::new(&base_dir)?;
+    let store = BrowserStore::open(&base_dir)?;
     let mut deltas = DeltaTracker::new();
     let listener = bind_listener()?;
 
@@ -515,6 +529,9 @@ fn run_daemon() -> Result<()> {
     loop {
         engine.pump_events();
         while let Ok((mut stream, _)) = listener.accept() {
+            if !herdr_browser::ipc::peer_is_same_user(&stream) {
+                continue;
+            }
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
@@ -732,6 +749,36 @@ fn dispatch_rpc(
             "passwords": engine.take_pending_passwords(),
             "picks": engine.take_pending_picks(),
         })),
+        "passwords.save_from_tab" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
+            let expected_origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
+            let expected_url = p.get("page_url").and_then(|v| v.as_str()).context("page_url required")?;
+            let submitted_at = p.get("submitted_at").and_then(|v| v.as_i64()).context("submission id required")?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("system clock before Unix epoch")?
+                .as_millis() as i64;
+            let pending = submitted_at <= now_ms
+                && now_ms - submitted_at <= 120_000
+                && engine.consume_pending_password(tab_id, expected_origin, expected_url, submitted_at);
+            anyhow::ensure!(pending, "password save consent expired; submit the form again");
+            let current_tab = engine.list_tabs().into_iter().find(|tab| tab.id == tab_id);
+            anyhow::ensure!(
+                current_tab.as_ref().is_some_and(|tab| tab.url == expected_url),
+                "page changed; password was not saved"
+            );
+            let captured = engine.eval_js(tab_id, PASSWORD_READ_ON_CONSENT_JS)?;
+            let Some(value) = captured.get("value").filter(|v| !v.is_null()) else {
+                anyhow::bail!("password form is no longer available; submit again");
+            };
+            let origin = value.get("origin").and_then(|v| v.as_str()).context("form origin unavailable")?;
+            anyhow::ensure!(origin == expected_origin && value.get("page_url").and_then(|v| v.as_str()) == Some(expected_url), "page changed; password was not saved");
+            let username = value.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let password = value.get("password").and_then(|v| v.as_str()).context("password unavailable")?;
+            anyhow::ensure!(!password.is_empty(), "password field is empty");
+            save_credential(origin, username, password)?;
+            Ok(json!({"saved": true}))
+        }
         "page.mouse" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("click");

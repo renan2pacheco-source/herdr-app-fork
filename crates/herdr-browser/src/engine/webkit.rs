@@ -1,5 +1,5 @@
 use super::{BrowserEngine, FindStatus, TabInfo, ViewportSpec};
-use crate::cookies_import::ImportedCookie;
+use crate::cookies_import::{ImportedCookie, validate_cookie};
 use crate::scripts::{CONSOLE_NETWORK_HOOK, ELEMENT_PICKER_START_JS, PASSWORD_DETECTOR};
 use crate::storage::UserExtension;
 use anyhow::{Context, Result, bail};
@@ -52,6 +52,7 @@ impl WebKitEngine {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
         gtk::init().context("initializing GTK for WebKitGTK")?;
+        secure_private_dir(base_dir)?;
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             tabs: HashMap::new(),
@@ -62,12 +63,32 @@ impl WebKitEngine {
         })
     }
 
-    pub fn take_pending_passwords(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.pending_passwords.borrow_mut())
-    }
-
     pub fn take_pending_picks(&self) -> Vec<serde_json::Value> {
         std::mem::take(&mut *self.pending_picks.borrow_mut())
+    }
+
+    pub fn take_pending_passwords(&self) -> Vec<serde_json::Value> {
+        self.pending_passwords.borrow().clone()
+    }
+
+    pub fn consume_pending_password(
+        &self,
+        tab_id: &str,
+        origin: &str,
+        page_url: &str,
+        submitted_at: i64,
+    ) -> bool {
+        let mut events = self.pending_passwords.borrow_mut();
+        let Some(index) = events.iter().position(|event| {
+            event.get("tab_id").and_then(|v| v.as_str()) == Some(tab_id)
+                && event.get("origin").and_then(|v| v.as_str()) == Some(origin)
+                && event.get("page_url").and_then(|v| v.as_str()) == Some(page_url)
+                && event.get("submitted_at").and_then(|v| v.as_i64()) == Some(submitted_at)
+        }) else {
+            return false;
+        };
+        events.remove(index);
+        true
     }
 
     pub fn inject_cookies(&self, tab_id: &str, cookies: &[ImportedCookie]) -> Result<usize> {
@@ -80,6 +101,7 @@ impl WebKitEngine {
         };
         let mut count = 0usize;
         for c in cookies {
+            anyhow::ensure!(validate_cookie(c), "invalid cookie host, path, or name");
             let mut cookie = soup::Cookie::new(
                 &c.name,
                 &c.value,
@@ -209,12 +231,25 @@ impl BrowserEngine for WebKitEngine {
         Self::install_builtin_scripts(&ucm);
 
         let pw_queue = self.pending_passwords.clone();
+        let tab_id = id.clone();
         ucm.register_script_message_handler("herdrPassword");
         ucm.connect_script_message_received(Some("herdrPassword"), move |_, res| {
             if let Some(val) = res.js_value() {
-                let s = val.to_string();
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s.as_str()) {
-                    pw_queue.borrow_mut().push(parsed);
+                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&val.to_string()) {
+                    if meta.get("password_present").and_then(|v| v.as_bool()) == Some(true)
+                        && let Some(origin) = meta.get("origin").and_then(|v| v.as_str())
+                        && let Some(page_url) = meta.get("page_url").and_then(|v| v.as_str())
+                        && let Some(submitted_at) = meta.get("submitted_at").and_then(|v| v.as_i64())
+                    {
+                        let mut queue = pw_queue.borrow_mut();
+                        queue.retain(|p| p.get("tab_id").and_then(|v| v.as_str()) != Some(&tab_id));
+                        queue.push(serde_json::json!({
+                            "tab_id": tab_id,
+                            "origin": origin,
+                            "page_url": page_url,
+                            "submitted_at": submitted_at
+                        }));
+                    }
                 }
             }
         });
@@ -254,7 +289,7 @@ impl BrowserEngine for WebKitEngine {
             webview.load_uri(url);
         }
 
-        let shm_path = std::env::temp_dir().join(format!("herdr-browser-{id}.bgra"));
+        let shm_path = self.base_dir.join(format!("{id}.bgra"));
         let tab = WebKitTab {
             id: id.clone(),
             profile_id: profile_id.to_owned(),
@@ -493,13 +528,29 @@ fn write_shm_frame(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<
     let tmp = path.with_extension("bgra.tmp");
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&tmp)?;
     f.write_all(&width.to_le_bytes())?;
     f.write_all(&height.to_le_bytes())?;
     f.write_all(bgra)?;
     f.flush()?;
     std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::create_dir_all(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "browser state path must be a real directory");
+    anyhow::ensure!(meta.uid() == unsafe { libc::geteuid() }, "browser state directory owned by another user");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
     Ok(())
 }

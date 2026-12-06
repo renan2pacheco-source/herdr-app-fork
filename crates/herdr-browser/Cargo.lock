@@ -794,6 +794,7 @@ dependencies = [
  "gdk-pixbuf",
  "gio",
  "gtk",
+ "libc",
  "oo7",
  "rusqlite",
  "serde",

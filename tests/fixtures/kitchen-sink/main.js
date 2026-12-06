@@ -4,11 +4,16 @@ import {
   div,
   svg,
   image,
+  imageData,
+  videoFrame,
+  videoSurface,
+  shmSurface,
   list,
   uniform_list,
   PathBuilder,
   Background,
 } from "gpui-kit";
+import * as androidVideoApi from "android/video";
 import {
   h_flex,
   v_flex,
@@ -144,6 +149,30 @@ import {
   nextCommand,
   watchFolder,
 } from "herdr";
+
+// Compile-only contract coverage for APIs whose operations need a live device.
+/** @param {androidVideoApi.Session} session @param {androidVideoApi.Frame} frame */
+function exerciseAndroidVideoApi(session, frame) {
+  void imageData(frame.rgba);
+  void videoFrame(frame.width, frame.height, frame.rgba);
+  void videoSurface(session);
+  void shmSurface("/tmp/frame");
+  const started = androidVideoApi.start("serial");
+  started.stop();
+  const defaultStarted = androidVideoApi.default.start("serial");
+  defaultStarted.stop();
+  void session.status;
+  void session.ready();
+  void session.nextFrame();
+  void session.waitFrame();
+  void session.metrics();
+  void session.touch("down", 0, 0);
+  void session.key("down", 0);
+  void session.text("");
+  void session.scroll(0, 0, 0, 0);
+  void session.rotate();
+  session.stop();
+}
 
 class ChildCard extends View {
   /** @param {import("gpui-shell").Props} props */
