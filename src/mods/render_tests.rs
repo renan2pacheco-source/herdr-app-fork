@@ -255,6 +255,12 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
+                "exec" if first == "herdr-android" || (first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("exec herdr-android")))) == Some(true)) => {
+                    Some(json!({"code":0,"stdout":"{\"devices\":[]}","stderr":""}))
+                }
+                "exec" if first == "herdr-browser" || (first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("exec herdr-browser")))) == Some(true)) => {
+                    Some(json!({"code":0,"stdout":"[]","stderr":""}))
+                }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
                 }

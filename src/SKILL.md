@@ -227,6 +227,17 @@ those files or the generated guide. The app rewrites them on start.
   not in an earlier task. The installed guide explains its 250 ms quit budget
   and which cleanup commands go out before shutdown.
 
+The built-in `herdr-sim` pane connects only after **Connect** and requires an
+explicit ADB serial (for example `emulator-5554`). It starts or reuses that
+serial's scrcpy 2.4 session, waits for the first hardware-decoded H.264 frame,
+and forwards pointer drags as touch events in device pixels. **Stop** closes
+the session. Builds without a supported hardware H.264 decoder report the
+capability error; this path does not enable software decoding. Mods may use
+`start(serial)` from `"android/video"`, then `ready()`, `nextFrame(timeoutMs)`,
+`touch(action, x, y)` and `stop()`. Frames are RGBA and can be rendered with
+`videoFrame(width, height, rgba)`. Existing encoded `imageData` behavior stays
+unchanged.
+
 After every mod change:
 
 ```sh

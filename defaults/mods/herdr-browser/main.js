@@ -1,0 +1,1139 @@
+import { View, div, svg, shmSurface, PathBuilder } from "gpui-kit";
+import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
+import { exec, props, theme } from "herdr";
+
+function uiIcon(name, color, size = 14) {
+  return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
+}
+
+const VIEWPORT_PRESETS = [
+  { id: "desktop", label: "Desktop (1280×800)", w: 1280, h: 800, mobile: false },
+  { id: "wide", label: "Desktop Largo (1440×900)", w: 1440, h: 900, mobile: false },
+  { id: "iphone", label: "iPhone 15 (390×844)", w: 390, h: 844, mobile: true },
+  { id: "pixel", label: "Pixel 8 (412×915)", w: 412, h: 915, mobile: true },
+  { id: "ipad", label: "iPad (768×1024)", w: 768, h: 1024, mobile: false },
+];
+
+export default class HerdrBrowser extends View {
+  init(_props, cx) {
+    this.tabs = [];
+    this.activeTabId = null;
+    this.profileId = "default";
+    this.profiles = [{ id: "default", name: "Padrão" }];
+    this.zoom = 1.0;
+    this.appearance = "system";
+    this.viewportLabel = "Desktop";
+    this.statusMsg = null;
+    this.error = null;
+    this.lastSyncedUrl = "";
+
+    this.menuOpen = false;
+    this.submenu = null; // "viewport" | "appearance" | null
+    this.modal = null;   // "cookies" | "profiles" | "extensions" | "history" | "settings" | null
+    this.findOpen = false;
+    this.drawMode = false;
+    this.drawTool = "free"; // "free" | "rect"
+    this.strokes = [];
+    this.activeStroke = null;
+    this.pendingPassword = null;
+    this.pickedElement = null;
+
+    this.cookieSources = [];
+    this.selectedCookieSource = null;
+    this.historyItems = [];
+    this.extensions = [];
+    this.settings = { home_page: "https://www.google.com", appearance: "system", engine: "webkit" };
+
+    this.viewportFocus = cx.focus_handle();
+    this.pickingElement = false;
+    this.lastMouseMoveAt = 0;
+
+    this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
+    this.urlInput.on("submit", (_e, cx) => this.navigate(this.urlInput.value(), cx));
+
+    this.findInput = InputState.new({ value: "", placeholder: "Localizar na página…" });
+    this.findInput.on("submit", (_e, cx) => this.runFind(true, cx));
+
+    this.historyQuery = InputState.new({ value: "", placeholder: "Filtrar histórico…" });
+    this.historyQuery.on("change", (_e, cx) => this.loadHistory(cx));
+
+    this.cookieDomain = InputState.new({ value: "", placeholder: "Domínio (ex.: github.com)" });
+    this.cookieFilePath = InputState.new({ value: "", placeholder: "Ou caminho Netscape cookies.txt" });
+    this.profileName = InputState.new({ value: "", placeholder: "Nome do novo perfil" });
+    this.extName = InputState.new({ value: "", placeholder: "Nome do script" });
+    this.extPath = InputState.new({ value: "", placeholder: "/caminho/script.user.js" });
+    this.homeInput = InputState.new({ value: "https://www.google.com", placeholder: "Página inicial" });
+
+    this.viewSize = { width: 1280, height: 800 };
+    this.customViewport = false;
+    this.lastViewportSync = "";
+    this.browserBin = null;
+    this.scrollPending = null;
+    this.closed = false;
+
+    const initialUrl = props()?.url || "https://www.google.com";
+    this.boot(initialUrl, cx);
+  }
+
+  async rpc(cmdArgs) {
+    let res;
+    if (this.browserBin !== "sh") {
+      try {
+        res = await exec("herdr-browser", cmdArgs);
+        this.browserBin = "direct";
+      } catch {
+        this.browserBin = "sh";
+      }
+    }
+    if (!res) {
+      res = await exec("sh", [
+        "-c",
+        'PATH="$HOME/.local/bin:$PATH" exec herdr-browser "$@"',
+        "sh",
+        ...cmdArgs,
+      ]);
+    }
+    if (res.code !== 0) {
+      throw new Error(res.stderr || res.stdout || `herdr-browser exit ${res.code}`);
+    }
+    return res.stdout ? JSON.parse(res.stdout) : null;
+  }
+
+  queueScroll(x, y, dx, dy, tabId) {
+    if (!this.scrollPending) {
+      this.scrollPending = { x, y, dx, dy, tabId };
+      setTimeout(() => {
+        const s = this.scrollPending;
+        this.scrollPending = null;
+        if (s && (s.dx !== 0 || s.dy !== 0)) {
+          this.sendInput(["scroll", String(s.x), String(s.y), String(s.dx), String(s.dy), "--tab", s.tabId]);
+        }
+      }, 20);
+    } else {
+      this.scrollPending.x = x;
+      this.scrollPending.y = y;
+      this.scrollPending.dx += dx;
+      this.scrollPending.dy += dy;
+      this.scrollPending.tabId = tabId;
+    }
+  }
+
+  boot(initialUrl, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const [cfg, profs, list] = await Promise.all([
+          this.rpc(["settings"]).catch(() => null),
+          this.rpc(["profile", "list"]).catch(() => null),
+          this.rpc(["tabs"]),
+        ]);
+        if (cfg) {
+          this.settings = cfg;
+          this.appearance = cfg.appearance || "system";
+          this.homeInput.set_value(cfg.home_page || "https://www.google.com");
+        }
+        if (Array.isArray(profs) && profs.length > 0) {
+          this.profiles = profs;
+        }
+        if (Array.isArray(list) && list.length > 0) {
+          this.tabs = list;
+          this.activeTabId = list[list.length - 1].id;
+        } else {
+          const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
+          const tab = await this.rpc(["open", startUrl, "--profile", this.profileId]);
+          if (tab) {
+            this.tabs = [tab];
+            this.activeTabId = tab.id;
+          }
+        }
+        this.syncUrlFromActive(cx);
+      } catch (err) {
+        this.error = `Erro ao iniciar herdr-browser: ${String(err)}`;
+      }
+      cx.notify();
+
+      // Fast 30Hz SHM surface refresh (stat-cached in Rust, ~1µs when idle) + 450ms metadata poll.
+      let tick = 0;
+      let lastTabsSig = "";
+      while (!this.closed) {
+        await new Promise((r) => setTimeout(r, 33));
+        if (this.closed) break;
+        tick++;
+        if (this.activeTab()?.shm_path) {
+          cx.notify();
+        }
+        if (this.pickingElement || tick % 14 === 0) {
+          try {
+            if (tick % 14 === 0) {
+              const list = await this.rpc(["tabs"]);
+              if (Array.isArray(list)) {
+                const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.width}x${t.height}|${t.zoom}`).join(";");
+                if (sig !== lastTabsSig) {
+                  lastTabsSig = sig;
+                  this.tabs = list;
+                  this.syncUrlFromActive(cx);
+                  cx.notify();
+                }
+              }
+            }
+            if (this.pickingElement || tick % 28 === 0) {
+              const ev = await this.rpc(["events"]).catch(() => null);
+              if (ev?.passwords?.length > 0) {
+                this.pendingPassword = ev.passwords[ev.passwords.length - 1];
+                cx.notify();
+              }
+              if (ev?.picks?.length > 0) {
+                const pick = ev.picks[ev.picks.length - 1];
+                this.pickingElement = false;
+                if (pick.cancelled) {
+                  this.statusMsg = "Captura cancelada";
+                } else {
+                  this.pickedElement = pick;
+                  if (pick.selector) cx.write_to_clipboard?.(pick.selector);
+                  this.statusMsg = `Seletor copiado: ${pick.selector}`;
+                }
+                cx.notify();
+              }
+            }
+          } catch {
+            // Ignore transient poll errors
+          }
+        }
+      }
+    });
+  }
+
+  activeTab() {
+    return this.tabs.find((t) => t.id === this.activeTabId) || this.tabs[0] || null;
+  }
+
+  syncUrlFromActive(cx) {
+    const tab = this.activeTab();
+    if (tab && tab.url && tab.url !== this.lastSyncedUrl) {
+      this.lastSyncedUrl = tab.url;
+      this.urlInput.set_value(tab.url);
+      this.zoom = tab.zoom || 1.0;
+    }
+  }
+
+  navigate(url, cx) {
+    const tab = this.activeTab();
+    const target = (url || "").trim();
+    if (!target) return;
+    this.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        if (!tab) {
+          const created = await this.rpc(["open", target, "--profile", this.profileId]);
+          if (created) {
+            this.tabs.push(created);
+            this.activeTabId = created.id;
+          }
+        } else {
+          await this.rpc(["goto", target, "--tab", tab.id]);
+        }
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  newTab(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const created = await this.rpc(["open", this.settings.home_page || "https://www.google.com", "--profile", this.profileId]);
+        if (created) {
+          this.tabs.push(created);
+          this.activeTabId = created.id;
+          this.syncUrlFromActive(cx);
+        }
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  closeTab(tabId, cx) {
+    cx.spawn(async (cx) => {
+      await this.rpc(["close", tabId]).catch(() => {});
+      this.tabs = this.tabs.filter((t) => t.id !== tabId);
+      if (this.activeTabId === tabId) {
+        this.activeTabId = this.tabs[0]?.id || null;
+      }
+      cx.notify();
+    });
+  }
+
+  tabAction(cmd, extraArgs = [], cx) {
+    const tab = this.activeTab();
+    if (!tab) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc([cmd, "--tab", tab.id, ...extraArgs]);
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  runFind(forward, cx) {
+    const tab = this.activeTab();
+    const q = this.findInput.value();
+    if (!tab) return;
+    cx.spawn(async (cx) => {
+      const args = ["find", q, "--tab", tab.id];
+      if (!forward) args.push("--prev");
+      await this.rpc(args).catch(() => {});
+      cx.notify();
+    });
+  }
+
+  setZoom(nextZoom, cx) {
+    const clamped = Math.max(0.5, Math.min(2.5, Math.round(nextZoom * 10) / 10));
+    this.zoom = clamped;
+    this.tabAction("zoom", [String(clamped)], cx);
+  }
+
+  setViewport(preset, cx) {
+    this.viewportLabel = preset.label.split(" ")[0];
+    this.customViewport = preset.id !== "desktop";
+    this.menuOpen = false;
+    this.submenu = null;
+    const w = preset.id === "desktop" && this.viewSize.width > 200 ? Math.round(this.viewSize.width) : preset.w;
+    const h = preset.id === "desktop" && this.viewSize.height > 200 ? Math.round(this.viewSize.height) : preset.h;
+    const args = [String(w), String(h)];
+    if (preset.mobile) args.push("--mobile");
+    this.tabAction("viewport", args, cx);
+  }
+
+  syncViewportToPane(size) {
+    if (this.customViewport || this.closed) return;
+    const tab = this.activeTab();
+    if (!tab) return;
+    const w = Math.max(320, Math.round(size.width));
+    const h = Math.max(240, Math.round(size.height));
+    const key = `${tab.id}:${w}x${h}`;
+    if (key === this.lastViewportSync || (Math.abs((tab.width || 0) - w) < 4 && Math.abs((tab.height || 0) - h) < 4)) {
+      return;
+    }
+    this.lastViewportSync = key;
+    this.rpc(["viewport", String(w), String(h), "--tab", tab.id]).catch(() => {});
+  }
+
+  openExternal(cx) {
+    const url = this.activeTab()?.url;
+    if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) return;
+    this.menuOpen = false;
+    cx.spawn(async (cx) => {
+      await exec("xdg-open", [url]).catch(() => {});
+      cx.notify();
+    });
+  }
+
+  takeScreenshot(cx) {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const path = `/tmp/herdr-browser-${Date.now()}.png`;
+    this.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["screenshot", path, "--tab", tab.id]);
+        await exec("sh", [
+          "-c",
+          'if command -v wl-copy >/dev/null 2>&1; then wl-copy --type image/png < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i "$1"; fi',
+          "sh",
+          path,
+        ]).catch(() => {});
+        cx.write_to_clipboard?.(path);
+        this.statusMsg = `Captura salva: ${path}`;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  sendInput(args) {
+    this.rpc(args).catch(() => {});
+  }
+
+  clearFind(cx) {
+    const tab = this.activeTab();
+    this.findOpen = false;
+    if (tab) {
+      this.rpc(["find", "", "--tab", tab.id]).catch(() => {});
+    }
+    cx.notify();
+  }
+
+  setAppearance(mode, cx) {
+    this.appearance = mode;
+    this.settings.appearance = mode;
+    this.submenu = null;
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["settings", "--appearance", mode]);
+        this.statusMsg = `Aparência: ${mode === "system" ? "Sistema" : mode === "light" ? "Claro" : "Escuro"}`;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  startPick(cx) {
+    const tab = this.activeTab();
+    this.menuOpen = false;
+    if (!tab) return;
+    this.pickingElement = true;
+    this.statusMsg = "Clique em um elemento na página…";
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["pick", "--tab", tab.id]);
+      } catch (err) {
+        this.pickingElement = false;
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  savePendingPassword(cx) {
+    const pw = this.pendingPassword;
+    if (!pw) return;
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc([
+          "passwords", "save", pw.origin || "",
+          "--username", pw.username || "",
+          "--password", pw.password || "",
+        ]);
+        this.statusMsg = "Senha salva no Secret Service";
+        this.pendingPassword = null;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  openModal(name, cx) {
+    this.menuOpen = false;
+    this.submenu = null;
+    this.modal = name;
+    if (name === "cookies") this.loadCookieSources(cx);
+    else if (name === "profiles") this.loadProfiles(cx);
+    else if (name === "extensions") this.loadExtensions(cx);
+    else if (name === "history") this.loadHistory(cx);
+    else if (name === "settings") this.loadSettings(cx);
+    cx.notify();
+  }
+
+  loadCookieSources(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.rpc(["cookies", "sources"]);
+        this.cookieSources = res?.sources || [];
+        if (!this.selectedCookieSource && this.cookieSources.length > 0) {
+          this.selectedCookieSource = this.cookieSources[0].path;
+        }
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  importCookies(cx) {
+    const tab = this.activeTab();
+    if (!tab) return;
+    const netscapePath = this.cookieFilePath.value().trim();
+    const domain = this.cookieDomain.value().trim();
+    const src = netscapePath || this.selectedCookieSource;
+    if (!src) {
+      this.error = "Selecione um perfil Firefox ou informe um arquivo cookies.txt";
+      cx.notify();
+      return;
+    }
+    const kind = netscapePath ? "netscape" : "firefox";
+    const args = ["cookies", kind, "--tab", tab.id, "--source", src];
+    if (domain) args.push("--domain", domain);
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.rpc(args);
+        this.statusMsg = `${res?.imported ?? 0} cookies importados`;
+        this.modal = null;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  loadProfiles(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const list = await this.rpc(["profile", "list"]);
+        if (Array.isArray(list) && list.length > 0) this.profiles = list;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  switchProfile(profileId, cx) {
+    this.profileId = profileId;
+    this.modal = null;
+    const existing = this.tabs.find((t) => t.profile_id === profileId);
+    if (existing) {
+      this.activeTabId = existing.id;
+      this.syncUrlFromActive(cx);
+      cx.notify();
+    } else {
+      this.newTab(cx);
+    }
+  }
+
+  createProfile(cx) {
+    const name = this.profileName.value().trim();
+    if (!name) return;
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `p-${Date.now()}`;
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["profile", "create", id, name]);
+        const list = await this.rpc(["profile", "list"]).catch(() => null);
+        if (Array.isArray(list) && list.length > 0) this.profiles = list;
+        this.profileName.set_value("");
+        this.switchProfile(id, cx);
+        this.statusMsg = `Perfil "${name}" criado`;
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  loadExtensions(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const list = await this.rpc(["extensions", "list", "--profile", this.profileId]);
+        this.extensions = Array.isArray(list) ? list : [];
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  addExtension(cx) {
+    const name = this.extName.value().trim();
+    const path = this.extPath.value().trim();
+    if (!path) {
+      this.error = "Informe o caminho do arquivo .user.js";
+      cx.notify();
+      return;
+    }
+    const args = ["extensions", "add", "--profile", this.profileId, "--path", path];
+    if (name) args.push("--name", name);
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(args);
+        this.extName.set_value("");
+        this.extPath.set_value("");
+        this.statusMsg = `Extensão adicionada: ${name || path}`;
+        this.loadExtensions(cx);
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  toggleExtension(ext, cx) {
+    const action = ext.enabled ? "disable" : "enable";
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["extensions", action, "--profile", this.profileId, "--id", ext.id]);
+        this.loadExtensions(cx);
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  loadHistory(cx) {
+    const q = this.historyQuery.value().trim();
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["history", "--profile", this.profileId];
+        if (q) args.push("--query", q);
+        const list = await this.rpc(args);
+        this.historyItems = Array.isArray(list) ? list : [];
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  clearHistory(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await this.rpc(["history", "--profile", this.profileId, "--clear"]);
+        this.historyItems = [];
+        this.statusMsg = "Histórico limpo";
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  loadSettings(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const cfg = await this.rpc(["settings"]);
+        if (cfg) {
+          this.settings = cfg;
+          this.appearance = cfg.appearance || "system";
+          this.homeInput.set_value(cfg.home_page || "https://www.google.com");
+        }
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  saveSettings(cx) {
+    const home = this.homeInput.value().trim() || "https://www.google.com";
+    const appearance = this.settings.appearance || this.appearance || "system";
+    const engine = this.settings.engine || "webkit";
+    cx.spawn(async (cx) => {
+      try {
+        const saved = await this.rpc([
+          "settings",
+          "--home-page", home,
+          "--appearance", appearance,
+          "--engine", engine,
+        ]);
+        if (saved) this.settings = saved;
+        this.appearance = appearance;
+        this.modal = null;
+        this.statusMsg = "Configurações salvas";
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  handleViewportKey(event, cx) {
+    const mod = event.modifiers || {};
+    const ctrlOrCmd = Boolean(mod.control || mod.platform);
+    if (ctrlOrCmd && event.key === "f") {
+      this.findOpen = true;
+      cx.notify();
+      return;
+    }
+    if (ctrlOrCmd && event.key === "h") {
+      this.openModal("history", cx);
+      return;
+    }
+    if (ctrlOrCmd && mod.shift && event.key === "r") {
+      this.tabAction("reload", ["--hard"], cx);
+      return;
+    }
+    if (ctrlOrCmd && mod.shift && event.key === "c") {
+      this.startPick(cx);
+      return;
+    }
+    if (event.key === "escape") {
+      if (this.menuOpen) { this.menuOpen = false; this.submenu = null; cx.notify(); return; }
+      if (this.modal) { this.modal = null; cx.notify(); return; }
+      if (this.findOpen) { this.clearFind(cx); return; }
+      if (this.drawMode) { this.drawMode = false; this.strokes = []; cx.notify(); return; }
+    }
+    const tab = this.activeTab();
+    if (!tab || this.modal || this.menuOpen || this.drawMode) return;
+    if (!ctrlOrCmd && !mod.alt && event.key_char) {
+      this.sendInput(["key", "text", event.key_char, "--tab", tab.id]);
+      return;
+    }
+    const keyMap = {
+      enter: "Enter",
+      backspace: "Backspace",
+      delete: "Delete",
+      tab: "Tab",
+      escape: "Escape",
+      up: "ArrowUp",
+      down: "ArrowDown",
+      left: "ArrowLeft",
+      right: "ArrowRight",
+      home: "Home",
+      end: "End",
+      pageup: "PageUp",
+      pagedown: "PageDown",
+      space: " ",
+    };
+    const mapped = keyMap[event.key] || event.key;
+    if (mapped) {
+      this.sendInput(["key", "down", mapped, "--tab", tab.id]);
+    }
+  }
+
+  mapPointer(event) {
+    const tab = this.activeTab();
+    const box = this.viewSize;
+    if (!tab || !tab.width || !tab.height || box.width <= 0 || box.height <= 0 || !event.local_position) {
+      return null;
+    }
+    const scale = Math.min(box.width / tab.width, box.height / tab.height);
+    const left = (box.width - tab.width * scale) / 2;
+    const top = (box.height - tab.height * scale) / 2;
+    const x = Math.round((event.local_position.x - left) / scale);
+    const y = Math.round((event.local_position.y - top) / scale);
+    if (x < 0 || y < 0 || x >= tab.width || y >= tab.height) return null;
+    return { x, y };
+  }
+
+  async close() {
+    this.closed = true;
+  }
+
+  iconBtn(id, icon, tooltip, onClick, t, active = false) {
+    return Button.new(id)
+      .h(28).w(28).rounded(6)
+      .bg(active ? t.solid : t.raised)
+      .flex().items_center().justify_center()
+      .tooltip(tooltip)
+      .on_click(onClick)
+      .child(uiIcon(icon, active ? t.solid_foreground : t.foreground, 14));
+  }
+
+  menuRow(id, icon, label, rightText, onClick, t) {
+    return div().id(id).h(30).px(10).rounded(6).flex().items_center().gap(8).cursor_pointer()
+      .hover((s) => s.bg(t.raised))
+      .on_click(onClick)
+      .child(uiIcon(icon, t.muted, 14))
+      .child(div().flex_1().text_size(12).text_color(t.foreground).child(label))
+      .when(Boolean(rightText), (el) => el.child(div().text_size(11).text_color(t.muted).child(rightText)));
+  }
+
+  render() {
+    const t = theme();
+    const tab = this.activeTab();
+    const currentProfile = this.profiles.find((p) => p.id === this.profileId)?.name || "Padrão";
+
+    return v_flex().size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
+      // Tab strip
+      .child(h_flex().h(34).px(8).gap(4).items_center().bg(t.background).border_b_1().border_color(t.border)
+        .children(this.tabs.map((item) => {
+          const isActive = item.id === tab?.id;
+          return h_flex().id(`tab-${item.id}`).h(26).px(8).gap(6).items_center().rounded(6)
+            .bg(isActive ? t.surface : t.background)
+            .border_1().border_color(isActive ? t.border : "#00000000")
+            .on_click((_e, cx) => {
+              this.activeTabId = item.id;
+              this.syncUrlFromActive(cx);
+              cx.notify();
+            })
+            .child(uiIcon("globe", isActive ? t.foreground : t.muted, 12))
+            .child(div().max_w(140).truncate().text_size(11.5).child(item.title || item.url || "Nova aba"))
+            .child(div().id(`close-${item.id}`).p(2).rounded(4).hover((s) => s.bg(t.raised))
+              .on_click((e, cx) => {
+                e.stop_propagation?.();
+                this.closeTab(item.id, cx);
+              })
+              .child(uiIcon("x", t.muted, 11)));
+        }))
+        .child(this.iconBtn("browser-new-tab", "plus", "Nova aba", (_e, cx) => this.newTab(cx), t))
+        .child(div().flex_1())
+        .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(10.5).text_color(t.working).px(6).child(this.statusMsg))))
+
+      // Toolbar + URL bar
+      .child(h_flex().h(40).px(8).gap(6).items_center().bg(t.surface).border_b_1().border_color(t.border)
+        .child(this.iconBtn("nav-back", "arrow-left", "Voltar", (_e, cx) => this.tabAction("back", [], cx), t))
+        .child(this.iconBtn("nav-fwd", "arrow-right", "Avançar", (_e, cx) => this.tabAction("forward", [], cx), t))
+        .child(this.iconBtn("nav-reload", "rotate-cw", "Recarregar", (_e, cx) => this.tabAction("reload", [], cx), t))
+        .child(h_flex().flex_1().min_w(0).h(30).px(10).gap(6).items_center().rounded(8).bg(t.background).border_1().border_color(t.input)
+          .child(uiIcon(tab?.url?.startsWith("https://") ? "lock" : "globe", t.muted, 13))
+          .child(Input.new(this.urlInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+        .when(Boolean(this.pendingPassword), (el) => el.child(
+          Button.new("save-pw").h(28).px(10).rounded(6).bg(t.raised)
+            .on_click((_e, cx) => this.savePendingPassword(cx))
+            .child(h_flex().items_center().gap(5)
+              .child(uiIcon("key-round", t.foreground, 12))
+              .child(div().text_size(11.5).child("Salvar senha")))
+        ))
+        .child(this.iconBtn("btn-shot", "camera", "Capturar tela", (_e, cx) => this.takeScreenshot(cx), t))
+        .child(this.iconBtn("btn-draw", "pen-tool", "Desenhar na captura", (_e, cx) => {
+          this.drawMode = !this.drawMode;
+          cx.notify();
+        }, t, this.drawMode))
+        .child(this.iconBtn("btn-menu", "more-horizontal", "Menu do navegador", (_e, cx) => {
+          this.menuOpen = !this.menuOpen;
+          this.submenu = null;
+          cx.notify();
+        }, t, this.menuOpen)))
+
+      // Find bar (Ctrl+F)
+      .when(this.findOpen, (el) => el.child(
+        h_flex().h(36).px(10).gap(6).items_center().bg(t.background).border_b_1().border_color(t.border)
+          .child(uiIcon("search", t.muted, 13))
+          .child(div().w(240).h(26).px(8).rounded(6).bg(t.surface).border_1().border_color(t.input).flex().items_center()
+            .child(Input.new(this.findInput).h_full().text_size(11.5)))
+          .child(this.iconBtn("find-prev", "chevron-up", "Anterior", (_e, cx) => this.runFind(false, cx), t))
+          .child(this.iconBtn("find-next", "chevron-down", "Próximo", (_e, cx) => this.runFind(true, cx), t))
+          .child(this.iconBtn("find-close", "x", "Fechar busca", (_e, cx) => this.clearFind(cx), t))
+      ))
+
+      .when(Boolean(this.error), (el) => el.child(div().px(10).py(4).text_size(11).text_color(t.blocked).child(this.error)))
+
+      // Main page surface + optional drawing overlay
+      .child(div().id("browser-viewport").relative().flex_1().min_h(0).w_full().bg(t.background)
+        .track_focus(this.viewportFocus)
+        .on_size_change((size, cx) => {
+          this.viewSize = size;
+          this.syncViewportToPane(size);
+          cx.notify();
+        })
+        .on_key_down((event, cx) => this.handleViewportKey(event, cx))
+        .on_scroll_wheel((event, _cx) => {
+          if (this.drawMode || this.menuOpen || this.modal || !tab) return;
+          const pt = this.mapPointer(event) || {
+            x: Math.round((tab.width || 1280) / 2),
+            y: Math.round((tab.height || 800) / 2),
+          };
+          let dx = 0;
+          let dy = 0;
+          if (event.delta_lines) {
+            dx = -Math.round(event.delta_lines.x * 40);
+            dy = -Math.round(event.delta_lines.y * 40);
+          } else if (event.delta) {
+            dx = -Math.round(event.delta.x);
+            dy = -Math.round(event.delta.y);
+          }
+          if (dx !== 0 || dy !== 0) {
+            this.queueScroll(pt.x, pt.y, dx, dy, tab.id);
+          }
+        })
+        .on_mouse_down("left", (event, cx) => {
+          if (this.menuOpen) {
+            this.menuOpen = false;
+            this.submenu = null;
+            cx.notify();
+            return;
+          }
+          this.viewportFocus.focus();
+          if (this.drawMode && event.local_position) {
+            this.activeStroke = [event.local_position];
+            this.strokes.push(this.activeStroke);
+            cx.notify();
+            return;
+          }
+          const pt = this.mapPointer(event);
+          if (pt && tab) {
+            this.sendInput(["mouse", "down", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+          }
+        })
+        .on_mouse_down("right", (event, _cx) => {
+          if (this.menuOpen || this.drawMode) return;
+          this.viewportFocus.focus();
+          const pt = this.mapPointer(event);
+          if (pt && tab) {
+            this.sendInput(["mouse", "down", String(pt.x), String(pt.y), "--button", "2", "--tab", tab.id]);
+          }
+        })
+        .on_window_mouse_move((event, cx) => {
+          if (this.drawMode && this.activeStroke && event.local_position) {
+            this.activeStroke.push(event.local_position);
+            cx.notify();
+            return;
+          }
+          if (!this.drawMode && !this.menuOpen && !this.modal && tab && (this.pickingElement || event.pressed_button === "left")) {
+            const now = Date.now();
+            if (now - this.lastMouseMoveAt >= 80) {
+              const pt = this.mapPointer(event);
+              if (pt) {
+                this.lastMouseMoveAt = now;
+                this.sendInput(["mouse", "move", String(pt.x), String(pt.y), "--tab", tab.id]);
+              }
+            }
+          }
+        })
+        .on_window_mouse_up("left", (event, cx) => {
+          if (this.drawMode && this.activeStroke) {
+            this.activeStroke = null;
+            cx.notify();
+            return;
+          }
+          if (!this.drawMode && !this.menuOpen && !this.modal && tab) {
+            const pt = this.mapPointer(event);
+            if (pt) {
+              this.sendInput(["mouse", "up", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+            }
+          }
+        })
+        .when(Boolean(tab?.shm_path), (el) => el.child(
+          shmSurface(tab.shm_path).size_full()
+        ))
+        .when(this.drawMode && this.strokes.length > 0, (el) => {
+          const pb = PathBuilder.stroke(2.5);
+          let hasSegments = false;
+          for (const stroke of this.strokes) {
+            if (!stroke || stroke.length === 0) continue;
+            hasSegments = true;
+            pb.move_to(stroke[0].x, stroke[0].y);
+            if (stroke.length === 1) {
+              pb.line_to(stroke[0].x + 1, stroke[0].y + 1);
+            } else {
+              for (let i = 1; i < stroke.length; i++) {
+                pb.line_to(stroke[i].x, stroke[i].y);
+              }
+            }
+          }
+          if (!hasSegments) return el;
+          return el.child(div().absolute().inset_0().paint_path(pb.build(), "#ef4444"));
+        })
+        .when(this.drawMode, (el) => el.child(
+          h_flex().absolute().bottom(12).left(12).p(6).gap(6).rounded(8).bg(t.surface).border_1().border_color(t.border)
+            .child(div().text_size(11).text_color(t.muted).px(4).child("Anotação ativa"))
+            .child(this.iconBtn("draw-undo", "undo-2", "Desfazer", (_e, cx) => {
+              this.strokes.pop();
+              cx.notify();
+            }, t))
+            .child(this.iconBtn("draw-clear", "trash-2", "Limpar", (_e, cx) => {
+              this.strokes = [];
+              cx.notify();
+            }, t))
+            .child(this.iconBtn("draw-send", "camera", "Salvar PNG", (_e, cx) => {
+              this.takeScreenshot(cx);
+              this.drawMode = false;
+              this.strokes = [];
+            }, t))
+            .child(this.iconBtn("draw-close", "x", "Fechar", (_e, cx) => {
+              this.drawMode = false;
+              this.strokes = [];
+              cx.notify();
+            }, t))
+        ))
+        .when(Boolean(this.pickedElement), (el) => el.child(
+          v_flex().absolute().bottom(12).right(12).w(360).p(10).gap(6).rounded(8).bg(t.surface).border_1().border_color(t.border)
+            .child(h_flex().items_center().gap(6)
+              .child(uiIcon("crosshair", t.working, 13))
+              .child(div().flex_1().text_size(12).font_semibold().truncate().child(this.pickedElement.selector || ""))
+              .child(Button.new("pick-copy").h(24).px(8).rounded(5).bg(t.raised).text_size(11)
+                .on_click((_e, cx) => {
+                  cx.write_to_clipboard?.(this.pickedElement.selector || "");
+                  this.statusMsg = `Seletor copiado: ${this.pickedElement.selector}`;
+                  cx.notify();
+                })
+                .child("Copiar"))
+              .child(this.iconBtn("pick-close", "x", "Fechar", (_e, cx) => {
+                this.pickedElement = null;
+                cx.notify();
+              }, t)))
+            .when(Boolean(this.pickedElement.html), (p) => p.child(
+              div().text_size(10.5).text_color(t.muted).max_h(60).truncate().child(this.pickedElement.html)
+            ))
+            .when(Boolean(this.pickedElement.styles), (p) => p.child(
+              div().text_size(10.5).text_color(t.muted).truncate()
+                .child(`color: ${this.pickedElement.styles.color || ""} | bg: ${this.pickedElement.styles.background || ""}`)
+            ))
+        )))
+
+      // Dropdown menu matching screenshots
+      .when(this.menuOpen, (el) => el.child(
+        v_flex().absolute().top(76).right(10).w(272).p(6).gap(2).rounded(10).bg(t.surface).border_1().border_color(t.border).shadow_lg()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(this.menuRow("m-cookies", "cookie", "Importar Cookies...", "", (_e, cx) => this.openModal("cookies", cx), t))
+          .child(this.menuRow("m-profile", "user", "Perfil", `${currentProfile} ›`, (_e, cx) => this.openModal("profiles", cx), t))
+          .child(div().h(1).my(3).bg(t.border))
+          .child(this.menuRow("m-pick", "crosshair", "Capturar elemento da página", "Ctrl+C", (_e, cx) => this.startPick(cx), t))
+          .child(this.menuRow("m-draw", "pen-tool", "Desenhar na captura de tela", "", (_e, cx) => {
+            this.menuOpen = false;
+            this.drawMode = true;
+            cx.notify();
+          }, t))
+          .child(div().h(1).my(3).bg(t.border))
+          .child(this.menuRow("m-find", "search", "Localizar na página", "Ctrl+F", (_e, cx) => {
+            this.menuOpen = false;
+            this.findOpen = true;
+            cx.notify();
+          }, t))
+          .child(h_flex().h(30).px(10).gap(6).items_center()
+            .child(uiIcon("zoom-in", t.muted, 14))
+            .child(div().flex_1().text_size(12).child("Zoom"))
+            .child(this.iconBtn("z-out", "zoom-out", "Diminuir", (_e, cx) => this.setZoom(this.zoom - 0.1, cx), t))
+            .child(div().w(40).text_center().text_size(11.5).child(`${Math.round(this.zoom * 100)}%`))
+            .child(this.iconBtn("z-in", "zoom-in", "Aumentar", (_e, cx) => this.setZoom(this.zoom + 0.1, cx), t))
+            .child(this.iconBtn("z-reset", "rotate-ccw", "Resetar", (_e, cx) => this.setZoom(1.0, cx), t)))
+          .child(this.menuRow("m-viewport", "monitor", "Tamanho da Viewport", `${this.viewportLabel} ›`, (_e, cx) => {
+            this.submenu = this.submenu === "viewport" ? null : "viewport";
+            cx.notify();
+          }, t))
+          .child(this.menuRow("m-appearance", "sun-moon", "Aparência", `${this.appearance} ›`, (_e, cx) => {
+            this.submenu = this.submenu === "appearance" ? null : "appearance";
+            cx.notify();
+          }, t))
+          .when(this.submenu === "viewport", (sub) => sub.child(
+            v_flex().pl(16).py(2).gap(2)
+              .children(VIEWPORT_PRESETS.map((p) =>
+                this.menuRow(`vp-${p.id}`, p.mobile ? "smartphone" : "monitor", p.label, "", (_e, cx) => this.setViewport(p, cx), t)
+              ))
+          ))
+          .when(this.submenu === "appearance", (sub) => sub.child(
+            v_flex().pl(16).py(2).gap(2)
+              .children(["system", "light", "dark"].map((mode) =>
+                this.menuRow(`ap-${mode}`, "sun-moon", mode === "system" ? "Sistema" : mode === "light" ? "Claro" : "Escuro", this.appearance === mode ? "✓" : "", (_e, cx) => this.setAppearance(mode, cx), t)
+              ))
+          ))
+          .child(div().h(1).my(3).bg(t.border))
+          .child(this.menuRow("m-hard-reload", "rotate-cw", "Recarregamento Forçado", "Ctrl+Shift+R", (_e, cx) => {
+            this.menuOpen = false;
+            this.tabAction("reload", ["--hard"], cx);
+          }, t))
+          .child(this.menuRow("m-devtools", "code-2", "Abrir devtools do navegador", "", (_e, cx) => {
+            this.menuOpen = false;
+            this.tabAction("devtools", [], cx);
+          }, t))
+          .child(this.menuRow("m-ext-open", "external-link", "Abrir no navegador padrão", "", (_e, cx) => this.openExternal(cx), t))
+          .child(div().h(1).my(3).bg(t.border))
+          .child(this.menuRow("m-extensions", "puzzle", "Extensões", "›", (_e, cx) => this.openModal("extensions", cx), t))
+          .child(this.menuRow("m-history", "history", "Histórico", "Ctrl+H", (_e, cx) => this.openModal("history", cx), t))
+          .child(this.menuRow("m-settings", "settings", "Configurações do Navegador...", "", (_e, cx) => this.openModal("settings", cx), t))
+      ))
+
+      // Modals for Cookies / Profiles / Extensions / History / Settings
+      .when(Boolean(this.modal), (el) => el.child(
+        div().absolute().inset_0().flex().items_center().justify_center().bg("rgba(0,0,0,0.45)")
+          .child(v_flex().w(460).max_h(520).p(16).gap(10).rounded(12).bg(t.surface).border_1().border_color(t.border)
+            .child(h_flex().items_center()
+              .child(div().flex_1().text_size(14).font_semibold().child(
+                this.modal === "cookies" ? "Importar Cookies" :
+                this.modal === "profiles" ? "Perfis do Navegador" :
+                this.modal === "extensions" ? "Extensões (UserScripts)" :
+                this.modal === "history" ? "Histórico de Navegação" : "Configurações do Navegador"
+              ))
+              .child(this.iconBtn("modal-close", "x", "Fechar", (_e, cx) => {
+                this.modal = null;
+                cx.notify();
+              }, t)))
+            .when(this.modal === "cookies", (m) => m.child(
+              v_flex().gap(8)
+                .child(div().text_size(12).text_color(t.muted).child("Importe cookies de perfis Firefox locais ou arquivo Netscape para a aba ativa."))
+                .when(this.cookieSources.length > 0, (c) => c.child(
+                  v_flex().gap(4).max_h(130)
+                    .children(this.cookieSources.map((src, idx) =>
+                      this.menuRow(
+                        `ck-src-${idx}`,
+                        "globe",
+                        `${src.browser}: ${src.name}`,
+                        this.selectedCookieSource === src.path ? "✓" : "",
+                        (_e, cx) => { this.selectedCookieSource = src.path; cx.notify(); },
+                        t,
+                      )
+                    ))
+                ))
+                .when(this.cookieSources.length === 0, (c) => c.child(
+                  div().text_size(11.5).text_color(t.muted).child("Nenhum perfil Firefox detectado; informe um arquivo cookies.txt abaixo.")
+                ))
+                .child(div().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                  .child(Input.new(this.cookieFilePath).h_full().text_size(12)))
+                .child(div().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                  .child(Input.new(this.cookieDomain).h_full().text_size(12)))
+                .child(Button.new("import-cookies-btn").h(32).px(12).rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(12)
+                  .on_click((_e, cx) => this.importCookies(cx))
+                  .child("Importar"))
+            ))
+            .when(this.modal === "profiles", (m) => m.child(
+              v_flex().gap(8)
+                .children(this.profiles.map((p) =>
+                  this.menuRow(`prof-${p.id}`, "user", p.name, p.id === this.profileId ? "Ativo" : "", (_e, cx) => this.switchProfile(p.id, cx), t)
+                ))
+                .child(h_flex().gap(6)
+                  .child(div().flex_1().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                    .child(Input.new(this.profileName).h_full().text_size(12)))
+                  .child(Button.new("add-prof").h(32).px(12).rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(12)
+                    .on_click((_e, cx) => this.createProfile(cx))
+                    .child("Criar")))
+            ))
+            .when(this.modal === "extensions", (m) => m.child(
+              v_flex().gap(8)
+                .child(div().text_size(12).text_color(t.muted).child("UserScripts (.user.js) executados via WebKitUserContentManager."))
+                .when(this.extensions.length > 0, (e) => e.child(
+                  v_flex().gap(4).max_h(160)
+                    .children(this.extensions.map((ext) =>
+                      h_flex().id(`ext-row-${ext.id}`).h(32).px(8).gap(8).items_center().rounded(6).bg(t.background)
+                        .child(uiIcon("puzzle", t.muted, 13))
+                        .child(div().flex_1().truncate().text_size(12).child(ext.name || ext.id))
+                        .child(Button.new(`ext-toggle-${ext.id}`).h(24).px(8).rounded(5)
+                          .bg(ext.enabled ? t.solid : t.raised)
+                          .text_color(ext.enabled ? t.solid_foreground : t.foreground)
+                          .text_size(11)
+                          .on_click((_e, cx) => this.toggleExtension(ext, cx))
+                          .child(ext.enabled ? "Ativa" : "Inativa"))
+                    ))
+                ))
+                .child(div().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                  .child(Input.new(this.extName).h_full().text_size(12)))
+                .child(h_flex().gap(6)
+                  .child(div().flex_1().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                    .child(Input.new(this.extPath).h_full().text_size(12)))
+                  .child(Button.new("ext-add-btn").h(32).px(12).rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(12)
+                    .on_click((_e, cx) => this.addExtension(cx))
+                    .child("Adicionar")))
+            ))
+            .when(this.modal === "history", (m) => m.child(
+              v_flex().gap(8)
+                .child(h_flex().gap(6)
+                  .child(div().flex_1().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                    .child(Input.new(this.historyQuery).h_full().text_size(12)))
+                  .child(Button.new("history-clear-btn").h(32).px(10).rounded(6).bg(t.raised).text_size(12)
+                    .on_click((_e, cx) => this.clearHistory(cx))
+                    .child("Limpar histórico")))
+                .when(this.historyItems.length === 0, (h) => h.child(
+                  div().text_size(12).text_color(t.muted).child("Nenhum item no histórico.")
+                ))
+                .when(this.historyItems.length > 0, (h) => h.child(
+                  v_flex().gap(3).max_h(260)
+                    .children(this.historyItems.slice(0, 20).map((item, idx) =>
+                      this.menuRow(`hist-${idx}`, "globe", item.title || item.url, item.url, (_e, cx) => {
+                        this.modal = null;
+                        this.navigate(item.url, cx);
+                      }, t)
+                    ))
+                ))
+            ))
+            .when(this.modal === "settings", (m) => m.child(
+              v_flex().gap(8)
+                .child(div().text_size(12).text_color(t.muted).child(`Motor ativo: ${this.settings.engine || "webkit"} (Zero Chromium · Trait pronto para Servo)`))
+                .child(div().text_size(11.5).text_color(t.muted).child("Página inicial"))
+                .child(div().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).flex().items_center()
+                  .child(Input.new(this.homeInput).h_full().text_size(12)))
+                .child(div().text_size(11.5).text_color(t.muted).child("Aparência"))
+                .child(h_flex().gap(6)
+                  .children(["system", "light", "dark"].map((mode) =>
+                    Button.new(`cfg-ap-${mode}`).h(28).px(10).rounded(6)
+                      .bg((this.settings.appearance || this.appearance) === mode ? t.solid : t.raised)
+                      .text_color((this.settings.appearance || this.appearance) === mode ? t.solid_foreground : t.foreground)
+                      .text_size(11.5)
+                      .on_click((_e, cx) => {
+                        this.settings.appearance = mode;
+                        cx.notify();
+                      })
+                      .child(mode === "system" ? "Sistema" : mode === "light" ? "Claro" : "Escuro")
+                  )))
+                .child(Button.new("save-cfg").h(32).px(12).rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(12)
+                  .on_click((_e, cx) => this.saveSettings(cx))
+                  .child("Salvar"))
+            ))
+          )
+      ));
+  }
+}

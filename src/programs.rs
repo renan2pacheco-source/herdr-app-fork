@@ -170,6 +170,9 @@ pub fn install_icons() {
     let _ = std::fs::create_dir_all(&dir);
     for (name, bytes) in DEFAULT_ICONS {
         let file = dir.join(name);
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if std::fs::read(&file).ok().as_deref() != Some(*bytes) {
             let _ = crate::persist::write_atomic(&file, bytes);
         }
