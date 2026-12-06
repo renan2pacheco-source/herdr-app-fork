@@ -184,9 +184,13 @@ enum Cmd {
     },
     /// Save the active submitted form after explicit UI consent (secret stays in daemon).
     SavePasswordFromTab {
+        #[arg(long)]
         tab_id: String,
+        #[arg(long)]
         origin: String,
+        #[arg(long)]
         page_url: String,
+        #[arg(long)]
         submitted_at: i64,
     },
     /// Send mouse event (move|down|up|click) to page coordinates
@@ -413,7 +417,7 @@ fn main() -> Result<()> {
                     send_rpc("extensions.upsert", json!({
                         "id": ext_id, "profile_id": prof, "name": n, "version": "1.0",
                         "description": "", "enabled": true, "script_path": p,
-                        "run_at": "document_end", "matches": ["https://*/*"]
+                        "run_at": "document_end", "matches": ["https://*/*", "http://*/*"]
                     }))?
                 }
                 "enable" | "disable" => send_rpc("extensions.toggle", json!({
@@ -528,6 +532,7 @@ fn run_daemon() -> Result<()> {
     let mut last_capture = Instant::now();
     loop {
         engine.pump_events();
+        let mut handled = false;
         while let Ok((mut stream, _)) = listener.accept() {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
                 continue;
@@ -537,6 +542,7 @@ fn run_daemon() -> Result<()> {
             let mut line = String::new();
             let mut reader = BufReader::new(&stream);
             if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                handled = true;
                 let resp = match serde_json::from_str::<RpcRequest>(&line) {
                     Ok(req) => handle_rpc(&req, &mut engine, &store, &mut deltas),
                     Err(e) => RpcResponse {
@@ -552,6 +558,9 @@ fn run_daemon() -> Result<()> {
                     let _ = stream.flush();
                 }
             }
+        }
+        if handled {
+            engine.pump_events();
         }
         if last_capture.elapsed() >= Duration::from_millis(33) && !engine.list_tabs().is_empty() {
             engine.capture_frames();

@@ -1,4 +1,4 @@
-import { View, div, svg, shmSurface, PathBuilder } from "gpui-kit";
+import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
 import { exec, props, theme } from "herdr";
 
@@ -48,6 +48,7 @@ export default class HerdrBrowser extends View {
     this.viewportFocus = cx.focus_handle();
     this.pickingElement = false;
     this.lastMouseMoveAt = 0;
+    this.pointerDownPt = null;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
     this.urlInput.on("submit", (_e, cx) => this.navigate(this.urlInput.value(), cx));
@@ -73,7 +74,11 @@ export default class HerdrBrowser extends View {
     this.closed = false;
 
     const initialUrl = props()?.url || "https://www.google.com";
+    this.pollTick = 0;
+    this.pollBusy = false;
+    this.lastTabsSig = "";
     this.boot(initialUrl, cx);
+    this.startPolling(cx);
   }
 
   async rpc(cmdArgs) {
@@ -100,16 +105,16 @@ export default class HerdrBrowser extends View {
     return res.stdout ? JSON.parse(res.stdout) : null;
   }
 
-  queueScroll(x, y, dx, dy, tabId) {
+  queueScroll(x, y, dx, dy, tabId, cx) {
     if (!this.scrollPending) {
       this.scrollPending = { x, y, dx, dy, tabId };
-      setTimeout(() => {
+      cx.timer.after(20, () => {
         const s = this.scrollPending;
         this.scrollPending = null;
         if (s && (s.dx !== 0 || s.dy !== 0)) {
           this.sendInput(["scroll", String(s.x), String(s.y), String(s.dx), String(s.dy), "--tab", s.tabId]);
         }
-      }, 20);
+      });
     } else {
       this.scrollPending.x = x;
       this.scrollPending.y = y;
@@ -151,67 +156,73 @@ export default class HerdrBrowser extends View {
         this.error = `Erro ao iniciar herdr-browser: ${String(err)}`;
       }
       cx.notify();
+    });
+  }
 
-      // Fast 30Hz SHM surface refresh (stat-cached in Rust, ~1µs when idle) + 450ms metadata poll.
-      let tick = 0;
-      let lastTabsSig = "";
-      while (!this.closed) {
-        await new Promise((r) => setTimeout(r, 33));
-        if (this.closed) break;
-        tick++;
-        if (this.activeTab()?.shm_path) {
-          cx.notify();
-        }
-        if (this.pickingElement || tick % 14 === 0) {
-          try {
-            if (tick % 14 === 0) {
-              const list = await this.rpc(["tabs"]);
-              if (Array.isArray(list)) {
-                const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.width}x${t.height}|${t.zoom}`).join(";");
-                if (sig !== lastTabsSig) {
-                  lastTabsSig = sig;
-                  this.tabs = list;
-                  this.syncUrlFromActive(cx);
-                  cx.notify();
-                }
-              }
-            }
-            if (this.pickingElement || tick % 28 === 0) {
-              const ev = await this.rpc(["events"]).catch(() => null);
-              const tab = this.activeTab();
-              const pending = ev?.passwords?.find((p) =>
-                p.tab_id === tab?.id && !this.ignoredPasswordEvents.has(`${p.tab_id}:${p.submitted_at}`)
-              );
-              if (pending && pending.origin === new URL(tab.url).origin && pending.page_url === tab.url && Date.now() - pending.submitted_at <= 120_000) {
-                this.pendingPassword = pending;
-                cx.notify();
-              } else if (this.pendingPassword && (
-                this.pendingPassword.tab_id !== tab?.id ||
-                this.pendingPassword.origin !== new URL(tab?.url || "about:blank").origin ||
-                this.pendingPassword.page_url !== tab?.url ||
-                Date.now() - this.pendingPassword.submitted_at > 120_000
-              )) {
-                this.pendingPassword = null;
-                cx.notify();
-              }
-              if (ev?.picks?.length > 0) {
-                const pick = ev.picks[ev.picks.length - 1];
-                this.pickingElement = false;
-                if (pick.cancelled) {
-                  this.statusMsg = "Captura cancelada";
-                } else {
-                  this.pickedElement = pick;
-                  if (pick.selector) cx.write_to_clipboard?.(pick.selector);
-                  this.statusMsg = `Seletor copiado: ${pick.selector}`;
-                }
-                cx.notify();
-              }
-            }
-          } catch {
-            // Ignore transient poll errors
-          }
-        }
+  startPolling(cx) {
+    cx.timer.every(33, (cx) => {
+      if (this.closed) return;
+      this.pollTick++;
+      const tabIdle = !this.activeTab()?.is_loading && !this.drawMode && !this.pickingElement;
+      const overlayOpen = this.menuOpen || Boolean(this.modal);
+      if (this.activeTab()?.shm_path && !overlayOpen && (!tabIdle || this.pollTick % 2 === 0)) {
+        cx.notify();
       }
+      if (this.pollBusy || (!this.pickingElement && this.pollTick % 14 !== 0)) return;
+      this.pollBusy = true;
+      const checkTabs = this.pollTick % 14 === 0;
+      const checkEvents = this.pickingElement || this.pollTick % 28 === 0;
+      cx.spawn(async (cx) => {
+        try {
+          if (checkTabs) {
+            const list = await this.rpc(["tabs"]);
+            if (Array.isArray(list)) {
+              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.width}x${t.height}|${t.zoom}`).join(";");
+              if (sig !== this.lastTabsSig) {
+                this.lastTabsSig = sig;
+                this.tabs = list;
+                this.syncUrlFromActive(cx);
+                cx.notify();
+              }
+            }
+          }
+          if (checkEvents) {
+            const ev = await this.rpc(["events"]).catch(() => null);
+            const tab = this.activeTab();
+            const pending = ev?.passwords?.find((p) =>
+              p.tab_id === tab?.id && !this.ignoredPasswordEvents.has(`${p.tab_id}:${p.submitted_at}`)
+            );
+            if (pending && pending.origin === new URL(tab.url).origin && pending.page_url === tab.url && Date.now() - pending.submitted_at <= 120_000) {
+              this.pendingPassword = pending;
+              cx.notify();
+            } else if (this.pendingPassword && (
+              this.pendingPassword.tab_id !== tab?.id ||
+              this.pendingPassword.origin !== new URL(tab?.url || "about:blank").origin ||
+              this.pendingPassword.page_url !== tab?.url ||
+              Date.now() - this.pendingPassword.submitted_at > 120_000
+            )) {
+              this.pendingPassword = null;
+              cx.notify();
+            }
+            if (ev?.picks?.length > 0) {
+              const pick = ev.picks[ev.picks.length - 1];
+              this.pickingElement = false;
+              if (pick.cancelled) {
+                this.statusMsg = "Captura cancelada";
+              } else {
+                this.pickedElement = pick;
+                if (pick.selector) cx.write_to_clipboard?.(pick.selector);
+                this.statusMsg = `Seletor copiado: ${pick.selector}`;
+              }
+              cx.notify();
+            }
+          }
+        } catch {
+          // Ignore transient poll errors
+        } finally {
+          this.pollBusy = false;
+        }
+      });
     });
   }
 
@@ -353,13 +364,15 @@ export default class HerdrBrowser extends View {
     cx.spawn(async (cx) => {
       try {
         await this.rpc(["screenshot", path, "--tab", tab.id]);
-        await exec("sh", [
+        const clip = await exec("sh", [
           "-c",
-          'if command -v wl-copy >/dev/null 2>&1; then wl-copy --type image/png < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i "$1"; fi',
+          'if command -v wl-copy >/dev/null 2>&1; then wl-copy --type image/png < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i "$1"; else exit 1; fi',
           "sh",
           path,
-        ]).catch(() => {});
-        cx.write_to_clipboard?.(path);
+        ]).catch(() => ({ code: 1 }));
+        if (clip.code !== 0) {
+          cx.write_to_clipboard?.(path);
+        }
         this.statusMsg = `Captura salva: ${path}`;
       } catch (err) {
         this.error = String(err);
@@ -385,6 +398,7 @@ export default class HerdrBrowser extends View {
     this.appearance = mode;
     this.settings.appearance = mode;
     this.submenu = null;
+    this.menuOpen = false;
     cx.spawn(async (cx) => {
       try {
         await this.rpc(["settings", "--appearance", mode]);
@@ -740,9 +754,9 @@ export default class HerdrBrowser extends View {
     return div().id(id).h(30).px(10).rounded(6).flex().items_center().gap(8).cursor_pointer()
       .hover((s) => s.bg(t.raised))
       .on_click(onClick)
-      .child(uiIcon(icon, t.muted, 14))
-      .child(div().flex_1().text_size(12).text_color(t.foreground).child(label))
-      .when(Boolean(rightText), (el) => el.child(div().text_size(11).text_color(t.muted).child(rightText)));
+      .child(div().flex_none().child(uiIcon(icon, t.muted, 14)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(label))
+      .when(Boolean(rightText), (el) => el.child(div().flex_none().text_size(11).text_color(t.muted).child(rightText)));
   }
 
   render() {
@@ -766,8 +780,8 @@ export default class HerdrBrowser extends View {
             .child(uiIcon("globe", isActive ? t.foreground : t.muted, 12))
             .child(div().max_w(140).truncate().text_size(11.5).child(item.title || item.url || "Nova aba"))
             .child(div().id(`close-${item.id}`).p(2).rounded(4).hover((s) => s.bg(t.raised))
-              .on_click((e, cx) => {
-                e.stop_propagation?.();
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
                 this.closeTab(item.id, cx);
               })
               .child(uiIcon("x", t.muted, 11)));
@@ -829,7 +843,7 @@ export default class HerdrBrowser extends View {
           cx.notify();
         })
         .on_key_down((event, cx) => this.handleViewportKey(event, cx))
-        .on_scroll_wheel((event, _cx) => {
+        .on_scroll_wheel((event, cx) => {
           if (this.drawMode || this.menuOpen || this.modal || !tab) return;
           const pt = this.mapPointer(event) || {
             x: Math.round((tab.width || 1280) / 2),
@@ -845,7 +859,7 @@ export default class HerdrBrowser extends View {
             dy = -Math.round(event.delta.y);
           }
           if (dx !== 0 || dy !== 0) {
-            this.queueScroll(pt.x, pt.y, dx, dy, tab.id);
+            this.queueScroll(pt.x, pt.y, dx, dy, tab.id, cx);
           }
         })
         .on_mouse_down("left", (event, cx) => {
@@ -864,6 +878,7 @@ export default class HerdrBrowser extends View {
           }
           const pt = this.mapPointer(event);
           if (pt && tab) {
+            this.pointerDownPt = pt;
             this.sendInput(["mouse", "down", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
           }
         })
@@ -900,8 +915,13 @@ export default class HerdrBrowser extends View {
           }
           if (!this.drawMode && !this.menuOpen && !this.modal && tab) {
             const pt = this.mapPointer(event);
+            const down = this.pointerDownPt;
+            this.pointerDownPt = null;
             if (pt) {
               this.sendInput(["mouse", "up", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+              if (this.pickingElement || (down && Math.hypot(pt.x - down.x, pt.y - down.y) < 8)) {
+                this.sendInput(["mouse", "click", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+              }
             }
           }
         })
@@ -909,22 +929,24 @@ export default class HerdrBrowser extends View {
           shmSurface(tab.shm_path).size_full()
         ))
         .when(this.drawMode && this.strokes.length > 0, (el) => {
-          const pb = PathBuilder.stroke(2.5);
-          let hasSegments = false;
+          const dots = [];
           for (const stroke of this.strokes) {
             if (!stroke || stroke.length === 0) continue;
-            hasSegments = true;
-            pb.move_to(stroke[0].x, stroke[0].y);
-            if (stroke.length === 1) {
-              pb.line_to(stroke[0].x + 1, stroke[0].y + 1);
-            } else {
-              for (let i = 1; i < stroke.length; i++) {
-                pb.line_to(stroke[i].x, stroke[i].y);
+            for (let i = 0; i < stroke.length; i++) {
+              const a = stroke[i];
+              const b = i + 1 < stroke.length ? stroke[i + 1] : a;
+              const dist = Math.hypot(b.x - a.x, b.y - a.y);
+              const steps = Math.max(1, Math.min(24, Math.ceil(dist / 4)));
+              for (let s = 0; s < steps && dots.length < 1500; s++) {
+                const f = steps === 1 ? 0 : s / steps;
+                const x = Math.round(a.x + (b.x - a.x) * f - 2);
+                const y = Math.round(a.y + (b.y - a.y) * f - 2);
+                dots.push(div().absolute().left(x).top(y).w(4).h(4).rounded(2).bg("#ef4444"));
               }
             }
           }
-          if (!hasSegments) return el;
-          return el.child(div().absolute().inset_0().paint_path(pb.build(), "#ef4444"));
+          if (dots.length === 0) return el;
+          return el.child(div().absolute().inset_0().children(dots));
         })
         .when(this.drawMode, (el) => el.child(
           h_flex().absolute().bottom(12).left(12).p(6).gap(6).rounded(8).bg(t.surface).border_1().border_color(t.border)
@@ -941,6 +963,7 @@ export default class HerdrBrowser extends View {
               this.takeScreenshot(cx);
               this.drawMode = false;
               this.strokes = [];
+              cx.notify();
             }, t))
             .child(this.iconBtn("draw-close", "x", "Fechar", (_e, cx) => {
               this.drawMode = false;
@@ -980,7 +1003,7 @@ export default class HerdrBrowser extends View {
           .child(this.menuRow("m-cookies", "cookie", "Importar Cookies...", "", (_e, cx) => this.openModal("cookies", cx), t))
           .child(this.menuRow("m-profile", "user", "Perfil", `${currentProfile} ›`, (_e, cx) => this.openModal("profiles", cx), t))
           .child(div().h(1).my(3).bg(t.border))
-          .child(this.menuRow("m-pick", "crosshair", "Capturar elemento da página", "Ctrl+C", (_e, cx) => this.startPick(cx), t))
+          .child(this.menuRow("m-pick", "crosshair", "Capturar elemento da página", "Ctrl+Shift+C", (_e, cx) => this.startPick(cx), t))
           .child(this.menuRow("m-draw", "pen-tool", "Desenhar na captura de tela", "", (_e, cx) => {
             this.menuOpen = false;
             this.drawMode = true;
@@ -1003,7 +1026,7 @@ export default class HerdrBrowser extends View {
             this.submenu = this.submenu === "viewport" ? null : "viewport";
             cx.notify();
           }, t))
-          .child(this.menuRow("m-appearance", "sun-moon", "Aparência", `${this.appearance} ›`, (_e, cx) => {
+          .child(this.menuRow("m-appearance", "sun-moon", "Aparência", `${this.appearance === "system" ? "Sistema" : this.appearance === "light" ? "Claro" : "Escuro"} ›`, (_e, cx) => {
             this.submenu = this.submenu === "appearance" ? null : "appearance";
             cx.notify();
           }, t))
@@ -1038,7 +1061,13 @@ export default class HerdrBrowser extends View {
       // Modals for Cookies / Profiles / Extensions / History / Settings
       .when(Boolean(this.modal), (el) => el.child(
         div().absolute().inset_0().flex().items_center().justify_center().bg("rgba(0,0,0,0.45)")
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.modal = null;
+            cx.notify();
+          })
           .child(v_flex().w(460).max_h(520).p(16).gap(10).rounded(12).bg(t.surface).border_1().border_color(t.border)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(h_flex().items_center()
               .child(div().flex_1().text_size(14).font_semibold().child(
                 this.modal === "cookies" ? "Importar Cookies" :

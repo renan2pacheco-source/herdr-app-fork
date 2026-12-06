@@ -4562,7 +4562,7 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
         return Some(Arc::clone(&entry.image));
     }
 
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = std::fs::read(path).ok()?;
     if bytes.len() < 8 || bytes.len() > MAX_SHM_BYTES {
         return None;
     }
@@ -4575,7 +4575,8 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
     if width == 0 || height == 0 || bytes.len() - 8 != expected {
         return None;
     }
-    let image = crate::android_video::bgra_to_render_image(width, height, bytes[8..].to_vec())?;
+    bytes.drain(..8);
+    let image = crate::android_video::bgra_to_render_image(width, height, bytes)?;
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
             path.to_owned(),

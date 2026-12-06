@@ -32,11 +32,14 @@ struct WebKitTab {
     last_find_query: String,
     find_total: u32,
     find_active: u32,
+    bgra_buf: Vec<u8>,
 }
 
 pub struct WebKitEngine {
     base_dir: PathBuf,
     tabs: HashMap<String, WebKitTab>,
+    active_tab_id: Option<String>,
+    capture_tick: u64,
     next_id: u64,
     appearance: String,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -56,6 +59,8 @@ impl WebKitEngine {
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             tabs: HashMap::new(),
+            active_tab_id: None,
+            capture_tick: 0,
             next_id: 1,
             appearance: "system".to_owned(),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
@@ -143,7 +148,14 @@ impl WebKitEngine {
     }
 
     pub fn capture_frames(&mut self) {
+        self.capture_tick = self.capture_tick.wrapping_add(1);
+        let tick = self.capture_tick;
+        let active_id = self.active_tab_id.clone();
         for tab in self.tabs.values_mut() {
+            let is_active = active_id.as_deref() == Some(tab.id.as_str());
+            if !is_active && tab.frame_seq > 0 && tick % 25 != 0 {
+                continue;
+            }
             if let Some(pixbuf) = tab.window.pixbuf() {
                 let w = pixbuf.width().max(1) as u32;
                 let h = pixbuf.height().max(1) as u32;
@@ -159,9 +171,12 @@ impl WebKitEngine {
                 if sig == tab.last_frame_sig && w == tab.width && h == tab.height && tab.frame_seq > 0 {
                     continue;
                 }
-                let mut bgra = vec![0u8; (w * h * 4) as usize];
+                let needed = (w as usize) * (h as usize) * 4;
+                if tab.bgra_buf.len() != needed {
+                    tab.bgra_buf.resize(needed, 0);
+                }
                 let row_bytes = w as usize * channels;
-                for (y, dst_row) in bgra.chunks_exact_mut(w as usize * 4).enumerate() {
+                for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
                     let src_row = &src[y * rowstride..y * rowstride + row_bytes];
                     for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
                         dst[0] = px[2];
@@ -170,7 +185,7 @@ impl WebKitEngine {
                         dst[3] = if channels >= 4 { px[3] } else { 255 };
                     }
                 }
-                if write_shm_frame(&tab.shm_path, w, h, &bgra).is_ok() {
+                if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
                     tab.width = w;
                     tab.height = h;
                     tab.last_frame_sig = sig;
@@ -305,8 +320,10 @@ impl BrowserEngine for WebKitEngine {
             last_find_query: String::new(),
             find_total: 0,
             find_active: 0,
+            bgra_buf: Vec::new(),
         };
         let info = self.tab_info(&tab);
+        self.active_tab_id = Some(id.clone());
         self.tabs.insert(id, tab);
         Ok(info)
     }
@@ -378,8 +395,19 @@ impl BrowserEngine for WebKitEngine {
     fn set_appearance(&mut self, appearance: &str) -> Result<()> {
         self.appearance = appearance.to_owned();
         if let Some(gtk_settings) = gtk::Settings::default() {
-            let prefer_dark = appearance == "dark";
+            let prefer_dark = match appearance {
+                "dark" => true,
+                "light" => false,
+                _ => std::env::var("GTK_THEME")
+                    .map(|v| v.to_lowercase().contains("dark"))
+                    .unwrap_or(true),
+            };
             gtk_settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+            let scheme = if prefer_dark { "dark" } else { "light" };
+            let js = format!("if (document.documentElement) document.documentElement.style.colorScheme = '{scheme}';");
+            for tab in self.tabs.values() {
+                tab.webview.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
+            }
         }
         Ok(())
     }
@@ -388,6 +416,8 @@ impl BrowserEngine for WebKitEngine {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         if let Some(inspector) = tab.webview.inspector() {
             inspector.show();
+            // Host window is a gtk::OffscreenWindow; detaching opens a visible window.
+            inspector.detach();
         }
         Ok(())
     }
@@ -457,6 +487,7 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn mouse_event(&mut self, tab_id: &str, kind: &str, x: f64, y: f64, button: u32) -> Result<()> {
+        self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         let js = match kind {
             "click" => format!(
@@ -479,9 +510,10 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn scroll_event(&mut self, tab_id: &str, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
+        self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         let js = format!(
-            "(() => {{ let el = document.elementFromPoint({x}, {y}); while (el && el !== document.body && el !== document.documentElement) {{ const cs = getComputedStyle(el); const canY = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight; const canX = (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && el.scrollWidth > el.clientWidth; if (canY || canX) {{ el.scrollBy({dx}, {dy}); return; }} el = el.parentElement; }} window.scrollBy({dx}, {dy}); }})()"
+            "(() => {{ let el = document.elementFromPoint({x}, {y}); while (el && el !== document.body && el !== document.documentElement) {{ if (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) {{ const prevY = el.scrollTop, prevX = el.scrollLeft; el.scrollBy({dx}, {dy}); if (el.scrollTop !== prevY || el.scrollLeft !== prevX) return; }} el = el.parentElement; }} window.scrollBy({dx}, {dy}); }})()"
         );
         tab.webview
             .evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
@@ -528,7 +560,8 @@ fn write_shm_frame(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<
     let tmp = path.with_extension("bgra.tmp");
     let mut f = OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(true)
         .open(&tmp)?;
     f.write_all(&width.to_le_bytes())?;
     f.write_all(&height.to_le_bytes())?;
