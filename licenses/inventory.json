@@ -203,6 +203,14 @@
       "files": [
         "LICENSE"
       ]
+    },
+    {
+      "name": "scrcpy server 2.4 (Android H.264/control server)",
+      "source": "https://github.com/Genymobile/scrcpy/releases/download/v2.4/scrcpy-server-v2.4; SHA-256 recorded in licenses/scrcpy-server-v2.4-SHA256.txt",
+      "files": [
+        "licenses/scrcpy-server-v2.4-SHA256.txt",
+        "licenses/scrcpy-server-v2.4-LICENSE.txt"
+      ]
     }
   ]
 }

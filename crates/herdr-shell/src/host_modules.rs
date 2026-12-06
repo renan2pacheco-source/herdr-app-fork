@@ -791,6 +791,7 @@ pub const RESERVED_SPECIFIERS: &[&str] = &[
     "gpui-shell",
     "gpui-fps",
     // The Standard Runtime.
+    "android/video",
     "buffer",
     "console",
     "crypto",

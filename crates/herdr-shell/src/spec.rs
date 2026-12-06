@@ -279,6 +279,21 @@ impl Drop for PendingVideoFrame {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct VideoSurfaceSpec(pub crate::android_video::ScrcpySession);
+
+impl std::fmt::Debug for VideoSurfaceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("VideoSurfaceSpec").field(&self.0.id()).finish()
+    }
+}
+
+impl PartialEq for VideoSurfaceSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// Which constructor produced a node.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Component {
@@ -369,6 +384,10 @@ pub(crate) enum Component {
     ImageData(Vec<u8>),
     /// Raw pixels converted once per retained description.
     VideoFrame(Rc<VideoFrameSpec>),
+    /// Zero-copy live Android video surface bound to an active ScrcpySession.
+    VideoSurface(VideoSurfaceSpec),
+    /// Native BGRA frame read directly from a local shared-memory frame file (`[u32 w][u32 h][bgra...]`).
+    ShmSurface(String),
     /// A native GPUI path. Its geometry is retained in method operations and
     /// resolved against final element bounds during prepaint.
     Path {
@@ -749,6 +768,8 @@ impl Component {
             Component::Image(_) => "image",
             Component::ImageData(_) => "imageData",
             Component::VideoFrame(_) => "videoFrame",
+            Component::VideoSurface(_) => "videoSurface",
+            Component::ShmSurface(_) => "shmSurface",
             Component::Accordion(_) => "Accordion",
             Component::AccordionItem => "AccordionItem",
             Component::AccordionHeader => "AccordionHeader",
@@ -1410,6 +1431,12 @@ impl SpecArena {
             Component::ImageData(bytes) => out.push_str(&format!(" ({} bytes)", bytes.len())),
             Component::VideoFrame(frame) => {
                 out.push_str(&format!(" ({}x{})", frame.width, frame.height));
+            }
+            Component::VideoSurface(surface) => {
+                out.push_str(&format!(" (session #{})", surface.0.id()));
+            }
+            Component::ShmSurface(path) => {
+                out.push_str(&format!(" ({path})"));
             }
             // The focus handle is part of what a `DatePicker` *is* rather than
             // something called on it, so the dump carries it beside the id the

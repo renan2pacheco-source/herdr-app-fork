@@ -1139,6 +1139,8 @@ fn materialize_component(
         | Component::Image(_)
         | Component::ImageData(_)
         | Component::VideoFrame(_)
+        | Component::VideoSurface(_)
+        | Component::ShmSurface(_)
         | Component::Path { .. } => {
             materialize_media_component(node, id, component, inherited, parts, window, cx)
         }
@@ -1854,6 +1856,29 @@ fn materialize_media_component(
             }
             let source = match frame.ready.get() {
                 Some(image) => gpui::ImageSource::Render(image.clone()),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::VideoSurface(surface) => {
+            warn_unhonoured_a11y(&behavior, "videoSurface", &[]);
+            let source = match surface.0.current_surface() {
+                Some(ready) => gpui::ImageSource::Render(ready.image),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::ShmSurface(path) => {
+            warn_unhonoured_a11y(&behavior, "shmSurface", &[]);
+            let source = match (!checking())
+                .then(|| read_shm_render_image(&path))
+                .flatten()
+            {
+                Some(image) => gpui::ImageSource::Render(image),
                 None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
             };
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
@@ -4499,4 +4524,69 @@ fn selection_value(source: &str, selection: &TextViewSelection) -> crate::HostVa
         ));
     }
     Object(fields)
+}
+
+struct ShmCacheEntry {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    image: Arc<gpui::RenderImage>,
+}
+
+fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
+    const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, ShmCacheEntry>>> =
+        std::sync::OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len < 8 || len > MAX_SHM_BYTES as u64 {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(path)
+        && entry.len == len
+        && entry.modified == modified
+    {
+        #[cfg(unix)]
+        if entry.ino == ino {
+            return Some(Arc::clone(&entry.image));
+        }
+        #[cfg(not(unix))]
+        return Some(Arc::clone(&entry.image));
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 8 || bytes.len() > MAX_SHM_BYTES {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || bytes.len() - 8 != expected {
+        return None;
+    }
+    let image = crate::android_video::bgra_to_render_image(width, height, bytes[8..].to_vec())?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            path.to_owned(),
+            ShmCacheEntry {
+                len,
+                modified,
+                #[cfg(unix)]
+                ino,
+                image: Arc::clone(&image),
+            },
+        );
+    }
+    Some(image)
 }

@@ -2148,6 +2148,16 @@ const ELEMENTS: &str = r#"
    */
   export function videoFrame(width: number, height: number, rgba: Uint8Array): NativeElement;
 
+  /**
+   * Zero-copy live Android video surface bound to an active `android/video` Session.
+   */
+  export function videoSurface(session: import("android/video").Session): NativeElement;
+
+  /**
+   * Native BGRA surface read directly from a shared frame file (`[u32 w][u32 h][bgra...]`).
+   */
+  export function shmSurface(path: string): NativeElement;
+
   /** The visible items, as a half-open `[start, end)` interval. */
   export interface ItemRange {
     start: number;
@@ -3985,6 +3995,61 @@ declare module "process" {
   const process: { run: typeof run; exit: typeof exit; nextTick: typeof nextTick; platform: string; arch: string };
   export default process;
 }
+declare module "android/video" {
+  export interface Frame {
+    width: number;
+    height: number;
+    /** Microseconds from the Android media presentation timestamp. */
+    ptsUs: number;
+    rgba: Uint8Array;
+  }
+  export interface Metrics {
+    codec: string;
+    width: number | null;
+    height: number | null;
+    packetsReceived: number;
+    framesDecoded: number;
+    framesHandedToUi: number;
+    framesDropped: number;
+    resyncs: number;
+    touchAttempts: number;
+    touchEventsSent: number;
+    touchErrors: number;
+    touchAcknowledged: number | null;
+    sourceFps: number | null;
+    firstFrameMs: number | null;
+    frameAgeMs: number | null;
+    framesPresented: number | null;
+    decoder: string;
+    lastError: string | null;
+  }
+  export interface Session {
+    readonly status: "starting" | "ready" | "disconnected" | "stopped";
+    /** Resolves only after the first hardware-decoded frame; defaults to 30 seconds. */
+    ready(timeoutMs?: number): Promise<void>;
+    /** Waits up to 1 second by default; returns null when no frame arrives. */
+    nextFrame(timeoutMs?: number): Promise<Frame | null>;
+    /** Waits until a new decoded surface frame is ready or timeout expires. */
+    waitFrame(timeoutMs?: number): Promise<boolean>;
+    /** Read bounded stream metrics; compositor presentation and device touch ACK are unknown. */
+    metrics(): Metrics;
+    /** Injects a finger event in current video-frame pixel coordinates. */
+    touch(action: "down" | "move" | "up" | "cancel", x: number, y: number): Promise<void>;
+    /** Injects an Android keycode event (down/up). */
+    key(action: "down" | "up", keycode: number, repeat?: number, metastate?: number): Promise<void>;
+    /** Injects text (ASCII direct or Unicode via clipboard paste). */
+    text(value: string): Promise<void>;
+    /** Injects a scroll event in current video-frame pixel coordinates. */
+    scroll(x: number, y: number, hscroll: number, vscroll: number): Promise<void>;
+    /** Requests device orientation rotation. */
+    rotate(): Promise<void>;
+    stop(): void;
+  }
+  /** Starts or reuses the session for this exact ADB serial. */
+  export function start(serial: string): Session;
+  const androidVideo: { start: typeof start };
+  export default androidVideo;
+}
 declare module "os" {
   export function platform(): string;
   export function arch(): string;
@@ -4694,6 +4759,7 @@ mod tests {
         let declarations = base_declarations();
         for name in [
             "buffer",
+            "android/video",
             "path",
             "url",
             "crypto",

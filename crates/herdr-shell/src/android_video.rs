@@ -1,8 +1,16 @@
 use std::{
-    collections::VecDeque,
-    io,
-    sync::{Arc, Condvar, Mutex},
-    time::Instant,
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    fs::OpenOptions,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 const FRAME_HEADER_BYTES: usize = 12;
@@ -178,20 +186,1044 @@ const MAX_QUEUED_PACKETS: usize = 8;
 const MAX_QUEUED_BYTES: usize = MAX_PACKET_BYTES as usize;
 const MAX_RGBA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RGBA_DIMENSION: u32 = 4096;
+const SCRCPY_SERVER_VERSION: &str = "2.4";
+const SCRCPY_SERVER_DEVICE_PATH: &str = "/data/local/tmp/herdr-scrcpy-server-2.4.jar";
+const SCRCPY_SERVER_24: &[u8] = include_bytes!("../assets/scrcpy-server-v2.4");
+
+fn resolve_adb_executable(
+    android_home: Option<&OsStr>,
+    android_root: Option<&OsStr>,
+    home: Option<&OsStr>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let sdk = android_home
+        .or(android_root)
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| PathBuf::from(home).join("Android/Sdk")));
+    if let Some(sdk) = sdk {
+        let adb = sdk
+            .join("platform-tools")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        if adb.is_file() {
+            return Ok(adb);
+        }
+    }
+    crate::process::resolve_executable("adb", path)
+}
+
+fn scrcpy_server_arguments(scid: u32) -> Vec<String> {
+    [
+        SCRCPY_SERVER_VERSION.to_owned(),
+        format!("scid={:08x}", scid & 0x7fff_ffff),
+        "log_level=info".to_owned(),
+        "audio=false".to_owned(),
+        "control=true".to_owned(),
+        "cleanup=true".to_owned(),
+        "tunnel_forward=false".to_owned(),
+        "video_codec=h264".to_owned(),
+        "max_size=1280".to_owned(),
+        "video_bit_rate=8000000".to_owned(),
+    ]
+    .into()
+}
+
+fn adb_push_arguments(serial: &str, local_path: &str) -> Vec<String> {
+    [
+        "-s".to_owned(),
+        serial.to_owned(),
+        "push".to_owned(),
+        local_path.to_owned(),
+        SCRCPY_SERVER_DEVICE_PATH.to_owned(),
+    ]
+    .into()
+}
+
+fn adb_reverse_arguments(serial: &str, scid: u32, port: u16) -> Vec<String> {
+    [
+        "-s".to_owned(),
+        serial.to_owned(),
+        "reverse".to_owned(),
+        format!("localabstract:scrcpy_{:08x}", scid & 0x7fff_ffff),
+        format!("tcp:{port}"),
+    ]
+    .into()
+}
+
+fn adb_remove_reverse_arguments(serial: &str, scid: u32) -> Vec<String> {
+    [
+        "-s".to_owned(),
+        serial.to_owned(),
+        "reverse".to_owned(),
+        "--remove".to_owned(),
+        format!("localabstract:scrcpy_{:08x}", scid & 0x7fff_ffff),
+    ]
+    .into()
+}
+
+fn adb_server_arguments(serial: &str, scid: u32) -> Vec<String> {
+    let mut arguments = vec![
+        "-s".to_owned(),
+        serial.to_owned(),
+        "shell".to_owned(),
+        format!("CLASSPATH={SCRCPY_SERVER_DEVICE_PATH}"),
+        "app_process".to_owned(),
+        "/".to_owned(),
+        "com.genymobile.scrcpy.Server".to_owned(),
+    ];
+    arguments.extend(scrcpy_server_arguments(scid));
+    arguments
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TouchAction {
+    Down,
+    Up,
+    Move,
+    Cancel,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum KeyAction {
+    Down,
+    Up,
+}
+
+fn serialize_touch(action: TouchAction, x: u32, y: u32, width: u32, height: u32) -> [u8; 32] {
+    let mut message = [0; 32];
+    message[0] = 2; // SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT in scrcpy 2.4
+    message[1] = match action {
+        TouchAction::Down => 0, // AMOTION_EVENT_ACTION_DOWN
+        TouchAction::Up => 1,   // AMOTION_EVENT_ACTION_UP
+        TouchAction::Move => 2, // AMOTION_EVENT_ACTION_MOVE
+        TouchAction::Cancel => 3,
+    };
+    message[2..10].copy_from_slice(&u64::MAX.wrapping_sub(1).to_be_bytes()); // generic finger
+    message[10..14].copy_from_slice(&x.to_be_bytes());
+    message[14..18].copy_from_slice(&y.to_be_bytes());
+    message[18..20].copy_from_slice(&(width as u16).to_be_bytes());
+    message[20..22].copy_from_slice(&(height as u16).to_be_bytes());
+    let pressure = if matches!(action, TouchAction::Up | TouchAction::Cancel) {
+        0
+    } else {
+        u16::MAX
+    };
+    message[22..24].copy_from_slice(&pressure.to_be_bytes());
+    message
+}
+
+fn serialize_keycode(action: KeyAction, keycode: u32, repeat: u32, metastate: u32) -> [u8; 14] {
+    let mut message = [0; 14];
+    message[0] = 0; // SC_CONTROL_MSG_TYPE_INJECT_KEYCODE
+    message[1] = match action {
+        KeyAction::Down => 0,
+        KeyAction::Up => 1,
+    };
+    message[2..6].copy_from_slice(&keycode.to_be_bytes());
+    message[6..10].copy_from_slice(&repeat.to_be_bytes());
+    message[10..14].copy_from_slice(&metastate.to_be_bytes());
+    message
+}
+
+fn serialize_text(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(300);
+    let mut message = Vec::with_capacity(5 + len);
+    message.push(1); // SC_CONTROL_MSG_TYPE_INJECT_TEXT
+    message.extend_from_slice(&(len as u32).to_be_bytes());
+    message.extend_from_slice(&bytes[..len]);
+    message
+}
+
+fn serialize_scroll(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    hscroll: i16,
+    vscroll: i16,
+) -> [u8; 21] {
+    let mut message = [0; 21];
+    message[0] = 3; // SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT
+    message[1..5].copy_from_slice(&x.to_be_bytes());
+    message[5..9].copy_from_slice(&y.to_be_bytes());
+    message[9..11].copy_from_slice(&(width as u16).to_be_bytes());
+    message[11..13].copy_from_slice(&(height as u16).to_be_bytes());
+    message[13..15].copy_from_slice(&hscroll.to_be_bytes());
+    message[15..17].copy_from_slice(&vscroll.to_be_bytes());
+    // buttons = 0 (bytes 17..21)
+    message
+}
+
+fn serialize_set_clipboard(sequence: u64, text: &str, paste: bool) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256 * 1024);
+    let mut message = Vec::with_capacity(14 + len);
+    message.push(9); // SC_CONTROL_MSG_TYPE_SET_CLIPBOARD
+    message.extend_from_slice(&sequence.to_be_bytes());
+    message.push(u8::from(paste));
+    message.extend_from_slice(&(len as u32).to_be_bytes());
+    message.extend_from_slice(&bytes[..len]);
+    message
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadySurfaceFrame {
+    pub width: u32,
+    pub height: u32,
+    pub image: Arc<gpui::RenderImage>,
+}
+
+pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<gpui::RenderImage>> {
+    let pixels = image::RgbaImage::from_raw(width, height, bgra)?;
+    let frames = smallvec::smallvec![image::Frame::new(pixels)];
+    Some(Arc::new(gpui::RenderImage::new(frames)))
+}
 
 #[derive(Debug)]
 pub(crate) struct DecodedVideoFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub surface: Option<Arc<gpui::RenderImage>>,
     pub pts_us: u64,
     pub decoded_at: Instant,
+}
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrcpySessionStatus {
+    Starting,
+    Ready,
+    Disconnected,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScrcpySessionSnapshot {
+    pub id: u64,
+    pub serial: String,
+    pub status: ScrcpySessionStatus,
+    pub metadata: Option<ScrcpyVideoMeta>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScrcpyMetrics {
+    pub codec: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub packets_received: u64,
+    pub frames_decoded: u64,
+    pub frames_handed_to_ui: u64,
+    pub frames_dropped: u64,
+    pub resyncs: u64,
+    pub touch_attempts: u64,
+    pub touch_events_sent: u64,
+    pub touch_errors: u64,
+    pub touch_acknowledged: Option<u64>,
+    pub source_fps: Option<f64>,
+    pub first_frame_ms: Option<u64>,
+    pub frame_age_ms: Option<u64>,
+    pub frames_presented: Option<u64>,
+    pub decoder: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScrcpySessionRegistry {
+    sessions: Mutex<HashMap<String, Weak<ScrcpySessionShared>>>,
+    by_id: Mutex<HashMap<u64, Weak<ScrcpySessionShared>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScrcpySession(Arc<ScrcpySessionShared>);
+
+struct ScrcpySessionShared {
+    id: u64,
+    serial: String,
+    stopping: AtomicBool,
+    owners: AtomicUsize,
+    adb_cancellation: crate::process::Cancellation,
+    control: Mutex<Option<TcpStream>>,
+    state: Mutex<ScrcpySessionState>,
+    changed: Condvar,
+}
+
+struct ScrcpySessionState {
+    status: ScrcpySessionStatus,
+    metadata: Option<ScrcpyVideoMeta>,
+    error: Option<String>,
+    latest: Option<DecodedVideoFrame>,
+    surface: Option<ReadySurfaceFrame>,
+    surface_dirty: bool,
+    metrics: ScrcpyMetrics,
+    started_at: Instant,
+    last_decoded_at: Option<Instant>,
+    pts_window: VecDeque<u64>,
+    clipboard_seq: u64,
+    frame_wakers: Vec<async_channel::Sender<()>>,
+}
+
+impl ScrcpySessionRegistry {
+    /// Reserve one live session per exact ADB serial. `started` is false when
+    /// an active owner already exists and is reused.
+    pub(crate) fn reserve(&self, serial: &str) -> Result<(ScrcpySession, bool), &'static str> {
+        if !valid_adb_serial(serial) {
+            return Err("invalid Android device serial");
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, session| session.strong_count() > 0);
+        if let Some(session) = sessions.get(serial).and_then(Weak::upgrade) {
+            let active = matches!(
+                session.state.lock().unwrap().status,
+                ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
+            );
+            if active {
+                return Ok((ScrcpySession(session), false));
+            }
+        }
+        let session = Arc::new(ScrcpySessionShared {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            serial: serial.to_owned(),
+            stopping: AtomicBool::new(false),
+            owners: AtomicUsize::new(0),
+            adb_cancellation: crate::process::Cancellation::new(),
+            control: Mutex::new(None),
+            state: Mutex::new(ScrcpySessionState {
+                status: ScrcpySessionStatus::Starting,
+                metadata: None,
+                error: None,
+                latest: None,
+                surface: None,
+                surface_dirty: false,
+                metrics: ScrcpyMetrics {
+                    codec: "h264".to_owned(),
+                    decoder: "probing".to_owned(),
+                    ..ScrcpyMetrics::default()
+                },
+                started_at: Instant::now(),
+                last_decoded_at: None,
+                pts_window: VecDeque::with_capacity(30),
+                clipboard_seq: 1,
+                frame_wakers: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        });
+        sessions.insert(serial.to_owned(), Arc::downgrade(&session));
+        let mut by_id = self.by_id.lock().unwrap();
+        by_id.retain(|_, s| s.strong_count() > 0);
+        by_id.insert(session.id, Arc::downgrade(&session));
+        Ok((ScrcpySession(session), true))
+    }
+
+    pub(crate) fn get_by_id(&self, id: u64) -> Option<ScrcpySession> {
+        let mut by_id = self.by_id.lock().unwrap();
+        by_id.retain(|_, s| s.strong_count() > 0);
+        by_id.get(&id).and_then(Weak::upgrade).map(ScrcpySession)
+    }
+}
+
+pub(crate) fn lookup_scrcpy_session(id: u64) -> Option<ScrcpySession> {
+    SCRCPY_SESSIONS.get()?.get_by_id(id)
+}
+
+fn valid_adb_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= 256
+        && serial
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._:".contains(&byte))
+}
+
+impl ScrcpySession {
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub(crate) fn retain_owner(&self) {
+        self.0.owners.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release_owner(&self) {
+        if self.0.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.stop();
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ScrcpySessionSnapshot {
+        let state = self.0.state.lock().unwrap();
+        ScrcpySessionSnapshot {
+            id: self.0.id,
+            serial: self.0.serial.clone(),
+            status: state.status,
+            metadata: state.metadata,
+            error: state.error.clone(),
+        }
+    }
+
+    pub(crate) fn metrics(&self) -> ScrcpyMetrics {
+        let state = self.0.state.lock().unwrap();
+        let mut metrics = state.metrics.clone();
+        metrics.width = state.metadata.map(|meta| meta.width);
+        metrics.height = state.metadata.map(|meta| meta.height);
+        metrics.last_error = state.error.clone();
+        metrics.frame_age_ms = state
+            .last_decoded_at
+            .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        metrics
+    }
+
+    pub(crate) fn note_packet(&self, kind: PacketKind) {
+        let mut state = self.0.state.lock().unwrap();
+        state.metrics.packets_received = state.metrics.packets_received.saturating_add(1);
+        if kind == PacketKind::Config {
+            state.pts_window.clear();
+            state.metrics.source_fps = None;
+        }
+    }
+
+    pub(crate) fn note_resync(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.metrics.resyncs = state.metrics.resyncs.saturating_add(1);
+    }
+
+    fn set_decoder(&self, decoder: &str) {
+        self.0.state.lock().unwrap().metrics.decoder = decoder.to_owned();
+    }
+
+    /// Wait only for the first decoded frame, not merely for socket or codec
+    /// metadata. Returns false on timeout or terminal lifecycle state.
+    pub(crate) fn wait_ready(&self, timeout: Duration) -> bool {
+        self.wait_ready_cancellable(timeout, &AtomicBool::new(false))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn cancel_ready_wait(&self, cancelled: &AtomicBool) {
+        cancelled.store(true, Ordering::Release);
+        let _state = self.0.state.lock().unwrap();
+        self.0.changed.notify_all();
+    }
+
+    pub(crate) fn wait_ready_cancellable(
+        &self,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, ()> {
+        let deadline = Instant::now() + timeout;
+        let state = self.0.state.lock().unwrap();
+        let mut state = state;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(());
+            }
+            if state.status != ScrcpySessionStatus::Starting {
+                return Ok(state.status == ScrcpySessionStatus::Ready);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let (next, result) = self.0.changed.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && state.status == ScrcpySessionStatus::Starting {
+                return Ok(false);
+            }
+        }
+    }
+
+    pub(crate) fn set_metadata(&self, metadata: ScrcpyVideoMeta) {
+        let mut state = self.0.state.lock().unwrap();
+        if matches!(
+            state.status,
+            ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
+        ) {
+            state.metadata = Some(metadata);
+            state.status = ScrcpySessionStatus::Starting;
+            state.latest = None;
+            self.0.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn publish_frame(&self, frame: DecodedVideoFrame) {
+        let mut state = self.0.state.lock().unwrap();
+        if matches!(
+            state.status,
+            ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
+        ) {
+            if state.latest.is_some() || state.surface_dirty {
+                state.metrics.frames_dropped = state.metrics.frames_dropped.saturating_add(1);
+            }
+            let now = Instant::now();
+            state.metrics.frames_decoded = state.metrics.frames_decoded.saturating_add(1);
+            if state.metrics.first_frame_ms.is_none() {
+                state.metrics.first_frame_ms = Some(
+                    now.saturating_duration_since(state.started_at)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64,
+                );
+            }
+            state.last_decoded_at = Some(frame.decoded_at);
+            state.pts_window.push_back(frame.pts_us);
+            while state.pts_window.len() > 30 {
+                state.pts_window.pop_front();
+            }
+            if let (Some(first), Some(last)) = (state.pts_window.front(), state.pts_window.back())
+                && last > first
+            {
+                state.metrics.source_fps = Some(
+                    (state.pts_window.len().saturating_sub(1) as f64) * 1_000_000.0
+                        / (*last - *first) as f64,
+                );
+            }
+            if let Some(metadata) = &mut state.metadata {
+                metadata.width = frame.width;
+                metadata.height = frame.height;
+            }
+            state.status = ScrcpySessionStatus::Ready;
+            if let Some(image) = frame.surface.clone() {
+                state.surface = Some(ReadySurfaceFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    image,
+                });
+                state.surface_dirty = true;
+            }
+            state.latest = Some(frame);
+            state.frame_wakers.retain(|tx| tx.try_send(()).is_ok());
+            self.0.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn subscribe_frames(&self) -> async_channel::Receiver<()> {
+        let (tx, rx) = async_channel::bounded(1);
+        let mut state = self.0.state.lock().unwrap();
+        if state.surface_dirty {
+            let _ = tx.try_send(());
+        }
+        state.frame_wakers.push(tx);
+        rx
+    }
+
+    pub(crate) fn wait_surface_frame(&self, timeout: Duration) -> bool {
+        let state = self.0.state.lock().unwrap();
+        let (state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                !state.surface_dirty
+                    && matches!(
+                        state.status,
+                        ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
+                    )
+            })
+            .unwrap();
+        state.surface_dirty
+    }
+
+    pub(crate) fn current_surface(&self) -> Option<ReadySurfaceFrame> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.surface_dirty {
+            state.surface_dirty = false;
+            state.metrics.frames_handed_to_ui = state.metrics.frames_handed_to_ui.saturating_add(1);
+            state.metrics.frames_presented = Some(
+                state.metrics.frames_presented.unwrap_or(0).saturating_add(1),
+            );
+        }
+        state.surface.clone()
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn send_keycode(
+        &self,
+        action: KeyAction,
+        keycode: u32,
+        repeat: u32,
+        metastate: u32,
+    ) -> Result<(), String> {
+        self.write_control(&serialize_keycode(action, keycode, repeat, metastate))
+    }
+
+    pub(crate) fn send_text(&self, text: &str) -> Result<(), String> {
+        if text.is_ascii() {
+            self.write_control(&serialize_text(text))
+        } else {
+            self.set_clipboard_paste(text, true)
+        }
+    }
+
+    pub(crate) fn set_clipboard_paste(&self, text: &str, paste: bool) -> Result<(), String> {
+        let seq = {
+            let mut state = self.0.state.lock().unwrap();
+            let seq = state.clipboard_seq;
+            state.clipboard_seq = state.clipboard_seq.wrapping_add(1);
+            seq
+        };
+        self.write_control(&serialize_set_clipboard(seq, text, paste))
+    }
+
+    pub(crate) fn send_scroll(
+        &self,
+        x: u32,
+        y: u32,
+        hscroll: i16,
+        vscroll: i16,
+    ) -> Result<(), String> {
+        let metadata = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .metadata
+            .ok_or_else(|| "Android video session has no screen metadata".to_owned())?;
+        if x >= metadata.width || y >= metadata.height {
+            return Err("scroll coordinates are outside the Android screen".to_owned());
+        }
+        self.write_control(&serialize_scroll(
+            x,
+            y,
+            metadata.width,
+            metadata.height,
+            hscroll,
+            vscroll,
+        ))
+    }
+
+    pub(crate) fn rotate_device(&self) -> Result<(), String> {
+        self.write_control(&[11]) // SC_CONTROL_MSG_TYPE_ROTATE_DEVICE
+    }
+
+    fn write_control(&self, message: &[u8]) -> Result<(), String> {
+        let mut control = self.0.control.lock().unwrap();
+        let control = control
+            .as_mut()
+            .ok_or_else(|| "Android control socket is not connected".to_owned())?;
+        control
+            .write_all(message)
+            .map_err(|_| "sending Android control event failed".to_owned())
+    }
+
+    pub(crate) fn take_latest_frame(&self) -> Option<DecodedVideoFrame> {
+        let mut state = self.0.state.lock().unwrap();
+        let frame = state.latest.take();
+        if frame.is_some() {
+            state.metrics.frames_handed_to_ui = state.metrics.frames_handed_to_ui.saturating_add(1);
+        }
+        frame
+    }
+
+    pub(crate) fn wait_frame(&self, timeout: Duration) -> Option<DecodedVideoFrame> {
+        let state = self.0.state.lock().unwrap();
+        let (mut state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.latest.is_none()
+                    && matches!(
+                        state.status,
+                        ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
+                    )
+            })
+            .unwrap();
+        let frame = state.latest.take();
+        if frame.is_some() {
+            state.metrics.frames_handed_to_ui = state.metrics.frames_handed_to_ui.saturating_add(1);
+        }
+        frame
+    }
+
+    pub(crate) fn disconnect(&self, error: String) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.status != ScrcpySessionStatus::Stopped {
+            state.status = ScrcpySessionStatus::Disconnected;
+            state.error = Some(error);
+            state.latest = None;
+            self.0.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.0.stopping.store(true, Ordering::Release);
+        self.0.adb_cancellation.cancel();
+        if let Some(control) = self.0.control.lock().unwrap().take() {
+            let _ = control.shutdown(Shutdown::Both);
+        }
+        let mut state = self.0.state.lock().unwrap();
+        state.status = ScrcpySessionStatus::Stopped;
+        state.latest = None;
+        self.0.changed.notify_all();
+    }
+
+    pub(crate) fn send_touch(&self, action: TouchAction, x: u32, y: u32) -> Result<(), String> {
+        let result = self.send_touch_inner(action, x, y);
+        let mut state = self.0.state.lock().unwrap();
+        state.metrics.touch_attempts = state.metrics.touch_attempts.saturating_add(1);
+        if result.is_ok() {
+            state.metrics.touch_events_sent = state.metrics.touch_events_sent.saturating_add(1);
+        } else {
+            state.metrics.touch_errors = state.metrics.touch_errors.saturating_add(1);
+        }
+        result
+    }
+
+    fn send_touch_inner(&self, action: TouchAction, x: u32, y: u32) -> Result<(), String> {
+        let metadata = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .metadata
+            .ok_or_else(|| "Android video session has no screen metadata".to_owned())?;
+        if x >= metadata.width || y >= metadata.height {
+            return Err("touch coordinates are outside the Android screen".to_owned());
+        }
+        let message = serialize_touch(action, x, y, metadata.width, metadata.height);
+        let mut control = self.0.control.lock().unwrap();
+        let control = control
+            .as_mut()
+            .ok_or_else(|| "Android control socket is not connected".to_owned())?;
+        control
+            .write_all(&message)
+            .map_err(|_| "sending Android touch event failed".to_owned())
+    }
+}
+
+static SCRCPY_SESSIONS: std::sync::OnceLock<ScrcpySessionRegistry> = std::sync::OnceLock::new();
+
+pub(crate) fn start_scrcpy_session(serial: &str) -> Result<(ScrcpySession, bool), String> {
+    let registry = SCRCPY_SESSIONS.get_or_init(ScrcpySessionRegistry::default);
+    let (session, started) = registry.reserve(serial).map_err(str::to_owned)?;
+    if !started {
+        return Ok((session, false));
+    }
+    let thread_session = session.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("scrcpy-{}", session.id()))
+        .spawn(move || run_scrcpy_session(thread_session))
+    {
+        session.stop();
+        return Err(format!("starting Android video session failed: {error}"));
+    }
+    Ok((session, true))
+}
+
+fn run_scrcpy_session(session: ScrcpySession) {
+    if let Err(error) = run_scrcpy_session_inner(&session) {
+        session.disconnect(error);
+    }
+}
+
+fn run_scrcpy_session_inner(session: &ScrcpySession) -> Result<(), String> {
+    let adb = resolve_adb_executable(
+        std::env::var_os("ANDROID_HOME").as_deref(),
+        std::env::var_os("ANDROID_SDK_ROOT").as_deref(),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )?;
+    let (worker, frames) =
+        DecoderWorker::start_for_session(Some(session.clone()))
+            .map_err(|_| "starting H.264 decoder failed")?;
+    let probe_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match worker.capabilities() {
+            DecoderCapabilities::Hardware(kind) => {
+                session.set_decoder(match kind {
+                    HardwareDecoder::Cuda => "cuda",
+                    HardwareDecoder::Vaapi => "vaapi",
+                    HardwareDecoder::Software => "software",
+                });
+                break;
+            }
+            DecoderCapabilities::Unavailable(reason) => {
+                session.set_decoder(match reason {
+                    DecoderUnavailable::UnsupportedPlatform => "unsupported",
+                    DecoderUnavailable::BuildDisabled => "build-disabled",
+                    DecoderUnavailable::NoWorkingHardware => "unavailable",
+                });
+                return Err("no working hardware H.264 decoder is available".to_owned());
+            }
+            DecoderCapabilities::Probing if Instant::now() < probe_deadline => {
+                if session.0.stopping.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            DecoderCapabilities::Probing => return Err("H.264 decoder probe timed out".to_owned()),
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|_| "opening the local scrcpy socket failed".to_owned())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| "configuring the local scrcpy socket failed".to_owned())?;
+    let port = listener
+        .local_addr()
+        .map_err(|_| "reading the local scrcpy port failed".to_owned())?
+        .port();
+    let scid = session.id() as u32 & 0x7fff_ffff;
+    let artifact = materialize_scrcpy_server(session.id())?;
+    run_adb(
+        &adb,
+        &adb_push_arguments(&session.0.serial, artifact.path_string()?),
+        session.0.adb_cancellation.clone(),
+    )?;
+    drop(artifact);
+    run_adb(
+        &adb,
+        &adb_reverse_arguments(&session.0.serial, scid, port),
+        session.0.adb_cancellation.clone(),
+    )?;
+    if session.0.stopping.load(Ordering::Acquire) {
+        let _ = run_adb(
+            &adb,
+            &adb_remove_reverse_arguments(&session.0.serial, scid),
+            crate::process::Cancellation::new(),
+        );
+        return Ok(());
+    }
+
+    let mut server = match Command::new(&adb)
+        .args(adb_server_arguments(&session.0.serial, scid))
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(server) => server,
+        Err(_) => {
+            let _ = run_adb(
+                &adb,
+                &adb_remove_reverse_arguments(&session.0.serial, scid),
+                crate::process::Cancellation::new(),
+            );
+            return Err("launching scrcpy on the selected device failed".to_owned());
+        }
+    };
+    let result = serve_scrcpy_stream(session, &listener, &mut server, &worker, &frames);
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = run_adb(
+        &adb,
+        &adb_remove_reverse_arguments(&session.0.serial, scid),
+        crate::process::Cancellation::new(),
+    );
+    result
+}
+
+struct TempServerArtifact(PathBuf);
+
+impl TempServerArtifact {
+    fn path_string(&self) -> Result<&str, String> {
+        self.0
+            .to_str()
+            .ok_or_else(|| "temporary scrcpy artifact path is not UTF-8".to_owned())
+    }
+}
+
+impl Drop for TempServerArtifact {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn materialize_scrcpy_server(session_id: u64) -> Result<TempServerArtifact, String> {
+    let path = std::env::temp_dir().join(format!(
+        "herdr-scrcpy-server-{}-{session_id}.jar",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|_| "creating the temporary scrcpy server file failed".to_owned())?;
+    if let Err(error) = file.write_all(SCRCPY_SERVER_24).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("writing the scrcpy server file failed: {error}"));
+    }
+    Ok(TempServerArtifact(path))
+}
+
+fn run_adb(
+    adb: &PathBuf,
+    arguments: &[String],
+    cancellation: crate::process::Cancellation,
+) -> Result<(), String> {
+    let command = adb
+        .to_str()
+        .ok_or_else(|| "ADB executable path is not UTF-8".to_owned())?;
+    let output = crate::process::run_bounded(
+        command,
+        arguments,
+        crate::process::Limits::default(),
+        cancellation,
+    )?;
+    if output.code == 0 {
+        Ok(())
+    } else {
+        Err("ADB operation failed for the selected serial".to_owned())
+    }
+}
+
+fn accept_scrcpy_socket(
+    listener: &TcpListener,
+    session: &ScrcpySession,
+    server: &mut Child,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    loop {
+        if session.0.stopping.load(Ordering::Acquire) {
+            return Err("session stopped during scrcpy startup".to_owned());
+        }
+        if server
+            .try_wait()
+            .map_err(|_| "checking scrcpy startup failed".to_owned())?
+            .is_some()
+        {
+            return Err("scrcpy server exited before connecting".to_owned());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .map_err(|_| "configuring scrcpy socket reads failed".to_owned())?;
+                stream
+                    .set_nodelay(true)
+                    .map_err(|_| "configuring scrcpy socket latency failed".to_owned())?;
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(250)))
+                    .map_err(|_| "configuring scrcpy control writes failed".to_owned())?;
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return Err("accepting scrcpy socket failed".to_owned()),
+        }
+        if Instant::now() >= deadline {
+            return Err("scrcpy server connection timed out".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn read_scrcpy_exact(
+    stream: &mut TcpStream,
+    bytes: &mut [u8],
+    session: &ScrcpySession,
+    server: &mut Child,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if session.0.stopping.load(Ordering::Acquire) {
+            return Err("session stopped during scrcpy handshake".to_owned());
+        }
+        if server
+            .try_wait()
+            .map_err(|_| "checking scrcpy startup failed".to_owned())?
+            .is_some()
+        {
+            return Err("scrcpy server exited during handshake".to_owned());
+        }
+        match stream.read(&mut bytes[offset..]) {
+            Ok(0) => return Err("scrcpy socket closed during handshake".to_owned()),
+            Ok(read) => offset += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return Err("reading scrcpy handshake failed".to_owned()),
+        }
+        if Instant::now() >= deadline {
+            return Err("scrcpy handshake timed out".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn serve_scrcpy_stream(
+    session: &ScrcpySession,
+    listener: &TcpListener,
+    server: &mut Child,
+    worker: &DecoderWorker,
+    frames: &NewestFrameReceiver,
+) -> Result<(), String> {
+    let startup_deadline = Instant::now() + Duration::from_secs(15);
+    let mut video = accept_scrcpy_socket(listener, session, server, startup_deadline)?;
+    let mut device_name = [0; 64];
+    read_scrcpy_exact(
+        &mut video,
+        &mut device_name,
+        session,
+        server,
+        startup_deadline,
+    )?;
+    let mut metadata = [0; CODEC_META_BYTES];
+    read_scrcpy_exact(&mut video, &mut metadata, session, server, startup_deadline)?;
+    let metadata = ScrcpyVideoMeta::parse(&metadata)
+        .map_err(|_| "scrcpy server sent invalid H.264 metadata".to_owned())?;
+    session.set_metadata(metadata);
+
+    let control = accept_scrcpy_socket(listener, session, server, startup_deadline)?;
+    *session.0.control.lock().unwrap() = Some(control);
+
+    let mut parser = ScrcpyPacketParser::default();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        if session.0.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if server
+            .try_wait()
+            .map_err(|_| "checking scrcpy session failed".to_owned())?
+            .is_some()
+        {
+            return Err("scrcpy server disconnected".to_owned());
+        }
+        match video.read(&mut buffer) {
+            Ok(0) => return Err("scrcpy video socket disconnected".to_owned()),
+            Ok(read) => {
+                let packets = parser
+                    .push(&buffer[..read])
+                    .map_err(|_| "scrcpy video packet was malformed".to_owned())?;
+                for packet in packets {
+                    session.note_packet(packet.kind);
+                    if worker.submit(packet) == SubmitResult::Overloaded {
+                        session.note_resync();
+                    }
+                    if let Some(frame) = frames.take_latest() {
+                        session.publish_frame(frame);
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return Err("reading scrcpy video stream failed".to_owned()),
+        }
+        if let Some(frame) = frames.take_latest() {
+            session.publish_frame(frame);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HardwareDecoder {
     Cuda,
     Vaapi,
+    Software,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,11 +1318,18 @@ trait VideoDecoder {
 
 impl DecoderWorker {
     pub(crate) fn start() -> io::Result<(Self, NewestFrameReceiver)> {
+        Self::start_for_session(None)
+    }
+
+    pub(crate) fn start_for_session(
+        session: Option<ScrcpySession>,
+    ) -> io::Result<(Self, NewestFrameReceiver)> {
         #[cfg(all(target_os = "linux", feature = "android-video-ffmpeg"))]
-        return Self::spawn(ffmpeg::probe);
+        return Self::spawn_with_session(ffmpeg::probe, session);
 
         #[cfg(not(all(target_os = "linux", feature = "android-video-ffmpeg")))]
         {
+            let _ = session;
             let shared = Arc::new(DecoderShared::default());
             let reason = if cfg!(target_os = "linux") {
                 DecoderUnavailable::BuildDisabled
@@ -307,6 +1346,13 @@ impl DecoderWorker {
 
     fn spawn<D: VideoDecoder>(
         probe: impl FnOnce() -> Result<(HardwareDecoder, D), DecoderUnavailable> + Send + 'static,
+    ) -> io::Result<(Self, NewestFrameReceiver)> {
+        Self::spawn_with_session(probe, None)
+    }
+
+    fn spawn_with_session<D: VideoDecoder>(
+        probe: impl FnOnce() -> Result<(HardwareDecoder, D), DecoderUnavailable> + Send + 'static,
+        session: Option<ScrcpySession>,
     ) -> io::Result<(Self, NewestFrameReceiver)> {
         let shared = Arc::new(DecoderShared::default());
         let thread_shared = shared.clone();
@@ -355,9 +1401,13 @@ impl DecoderWorker {
                     }
                     if decoder
                         .decode(config.take().as_deref(), &packet, &mut |frame| {
-                            let mut state = thread_shared.state.lock().unwrap();
-                            if state.generation == generation {
-                                state.latest = Some(frame);
+                            if let Some(session) = &session {
+                                session.publish_frame(frame);
+                            } else {
+                                let mut state = thread_shared.state.lock().unwrap();
+                                if state.generation == generation {
+                                    state.latest = Some(frame);
+                                }
                             }
                         })
                         .is_err()
@@ -468,10 +1518,25 @@ mod ffmpeg {
                 return Ok((hardware, decoder));
             }
         }
+        // Fallback to low-delay multi-threaded software H.264 decode so devices
+        // without working VA-API / CUDA still stream cleanly.
+        if let Ok(mut decoder) = FfmpegDecoder::open(HardwareDecoder::Software, "") {
+            let mut verified = false;
+            if decoder
+                .decode(Some(PROBE_CONFIG), &packet, &mut |frame| {
+                    verified = (frame.width, frame.height, frame.pts_us) == (64, 48, 17);
+                })
+                .is_ok()
+                && verified
+            {
+                return Ok((HardwareDecoder::Software, decoder));
+            }
+        }
         Err(DecoderUnavailable::NoWorkingHardware)
     }
 
     pub(super) struct FfmpegDecoder {
+        hardware: HardwareDecoder,
         device: *mut av::AVBufferRef,
         codec: *mut av::AVCodecContext,
         packet: *mut av::AVPacket,
@@ -483,15 +1548,16 @@ mod ffmpeg {
 
     impl FfmpegDecoder {
         fn open(hardware: HardwareDecoder, device: &str) -> Result<Self, ()> {
-            let device = CString::new(device).map_err(|_| ())?;
             let device_type = match hardware {
-                HardwareDecoder::Cuda => av::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-                HardwareDecoder::Vaapi => av::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                HardwareDecoder::Cuda => Some(av::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA),
+                HardwareDecoder::Vaapi => Some(av::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI),
+                HardwareDecoder::Software => None,
             };
             // SAFETY: allocations and frees use matching FFmpeg APIs. The
             // struct owns all returned pointers, including on partial failure.
             unsafe {
                 let mut decoder = Self {
+                    hardware,
                     device: ptr::null_mut(),
                     codec: ptr::null_mut(),
                     packet: av::av_packet_alloc(),
@@ -505,23 +1571,29 @@ mod ffmpeg {
                     || decoder.downloaded.is_null()
                     || decoder.scaled.is_null()
                     || decoder.scaler.is_null()
-                    || av::av_hwdevice_ctx_create(
+                {
+                    return Err(());
+                }
+                if let Some(device_type) = device_type {
+                    let device = CString::new(device).map_err(|_| ())?;
+                    if av::av_hwdevice_ctx_create(
                         &mut decoder.device,
                         device_type,
                         device.as_ptr(),
                         ptr::null_mut(),
                         0,
                     ) < 0
-                {
-                    return Err(());
+                    {
+                        return Err(());
+                    }
                 }
                 Ok(decoder)
             }
         }
 
         fn reset_codec(&mut self) -> Result<(), ()> {
-            // SAFETY: `device` is a valid hardware-device reference. The
-            // context takes its own reference; all use stays on this worker.
+            // SAFETY: `device` is a valid hardware-device reference when hardware
+            // decoding is active. All use stays exclusively on this worker.
             unsafe {
                 av::avcodec_free_context(&mut self.codec);
                 let codec = av::avcodec_find_decoder(av::AVCodecID::AV_CODEC_ID_H264);
@@ -533,12 +1605,19 @@ mod ffmpeg {
                     return Err(());
                 }
                 let ctx = &mut *self.codec;
-                ctx.hw_device_ctx = av::av_buffer_ref(self.device);
-                if ctx.hw_device_ctx.is_null() {
-                    return Err(());
+                if self.hardware != HardwareDecoder::Software {
+                    ctx.hw_device_ctx = av::av_buffer_ref(self.device);
+                    if ctx.hw_device_ctx.is_null() {
+                        return Err(());
+                    }
+                    ctx.get_format = Some(hardware_only);
+                    ctx.thread_count = 1;
+                } else {
+                    ctx.thread_count = 2;
+                    ctx.thread_type = av::FF_THREAD_SLICE as i32;
                 }
-                ctx.get_format = Some(hardware_only);
-                ctx.thread_count = 1;
+                ctx.flags |= av::AV_CODEC_FLAG_LOW_DELAY as i32;
+                ctx.flags2 |= av::AV_CODEC_FLAG2_FAST as i32;
                 ctx.max_pixels = (MAX_RGBA_BYTES / 4) as i64;
                 ctx.err_recognition = av::AV_EF_EXPLODE;
                 ctx.pkt_timebase = av::AVRational {
@@ -557,7 +1636,8 @@ mod ffmpeg {
             // surface remains referenced until download and conversion end.
             unsafe {
                 let hw = &*self.hardware_frame;
-                if hw.hw_frames_ctx.is_null()
+                let is_hw = self.hardware != HardwareDecoder::Software;
+                if (is_hw && hw.hw_frames_ctx.is_null())
                     || hw.pts < 0
                     || hw.decode_error_flags != 0
                     || hw.flags & av::AV_FRAME_FLAG_CORRUPT != 0
@@ -580,17 +1660,22 @@ mod ffmpeg {
                 }
                 av::av_frame_unref(self.downloaded);
                 av::av_frame_unref(self.scaled);
-                if av::av_hwframe_transfer_data(self.downloaded, self.hardware_frame, 0) < 0
-                    || av::av_frame_copy_props(self.downloaded, self.hardware_frame) < 0
-                {
-                    return Err(());
-                }
-                (*self.scaled).format = av::AVPixelFormat::AV_PIX_FMT_RGBA as i32;
+                let src_frame = if is_hw {
+                    if av::av_hwframe_transfer_data(self.downloaded, self.hardware_frame, 0) < 0
+                        || av::av_frame_copy_props(self.downloaded, self.hardware_frame) < 0
+                    {
+                        return Err(());
+                    }
+                    self.downloaded
+                } else {
+                    self.hardware_frame
+                };
+                (*self.scaled).format = av::AVPixelFormat::AV_PIX_FMT_BGRA as i32;
                 (*self.scaled).width = hw.width;
                 (*self.scaled).height = hw.height;
                 (*self.scaled).colorspace = av::AVColorSpace::AVCOL_SPC_RGB;
                 (*self.scaled).color_range = av::AVColorRange::AVCOL_RANGE_JPEG;
-                if av::sws_scale_frame(self.scaler, self.scaled, self.downloaded) < 0 {
+                if av::sws_scale_frame(self.scaler, self.scaled, src_frame) < 0 {
                     return Err(());
                 }
                 let scaled = &*self.scaled;
@@ -598,18 +1683,20 @@ mod ffmpeg {
                 if scaled.data[0].is_null() || stride < row_bytes {
                     return Err(());
                 }
-                let mut rgba = Vec::with_capacity(len);
+                let mut bgra = Vec::with_capacity(len);
                 for y in 0..height as usize {
                     // The scaler allocates `height` rows of `stride` bytes.
-                    rgba.extend_from_slice(slice::from_raw_parts(
+                    bgra.extend_from_slice(slice::from_raw_parts(
                         scaled.data[0].add(y * stride),
                         row_bytes,
                     ));
                 }
+                let surface = bgra_to_render_image(width, height, bgra.clone());
                 Ok(DecodedVideoFrame {
                     width,
                     height,
-                    rgba,
+                    rgba: bgra,
+                    surface,
                     pts_us: hw.pts as u64,
                     decoded_at: Instant::now(),
                 })
@@ -741,6 +1828,7 @@ mod tests {
                 width: u32::from(*width),
                 height: u32::from(*height),
                 rgba: vec![0; usize::from(*width) * usize::from(*height) * 4],
+                surface: None,
                 pts_us: packet.pts_us,
                 decoded_at: Instant::now(),
             });
@@ -776,6 +1864,376 @@ mod tests {
             assert!(Instant::now() < deadline, "decoder worker timed out");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn scrcpy_sessions_reuse_only_the_same_serial_owner() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (first, started) = sessions.reserve("emulator-5554").unwrap();
+        assert!(started);
+        let (reused, started) = sessions.reserve("emulator-5554").unwrap();
+        assert!(!started);
+        assert_eq!(first.id(), reused.id());
+
+        let (other, started) = sessions.reserve("emulator-5556").unwrap();
+        assert!(started);
+        assert_ne!(first.id(), other.id());
+        assert_eq!(other.snapshot().serial, "emulator-5556");
+    }
+
+    #[test]
+    fn scrcpy_session_stops_when_its_last_handle_owner_releases_it() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        let (shared, started) = sessions.reserve("emulator-5554").unwrap();
+        assert!(!started);
+        session.retain_owner();
+        shared.retain_owner();
+
+        session.release_owner();
+        assert_eq!(shared.snapshot().status, ScrcpySessionStatus::Starting);
+        shared.release_owner();
+        assert_eq!(shared.snapshot().status, ScrcpySessionStatus::Stopped);
+    }
+
+    #[test]
+    fn cancelling_one_ready_wait_does_not_stop_a_reused_session() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (first, _) = sessions.reserve("emulator-5554").unwrap();
+        let (second, started) = sessions.reserve("emulator-5554").unwrap();
+        assert!(!started);
+        first.retain_owner();
+        second.retain_owner();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        first.cancel_ready_wait(&cancelled);
+        assert!(
+            first
+                .wait_ready_cancellable(Duration::ZERO, &cancelled)
+                .is_err()
+        );
+        assert_eq!(second.snapshot().status, ScrcpySessionStatus::Starting);
+
+        second.publish_frame(DecodedVideoFrame {
+            width: 64,
+            height: 48,
+            rgba: vec![0; 64 * 48 * 4],
+            surface: None,
+            pts_us: 123,
+            decoded_at: Instant::now(),
+        });
+        assert!(
+            second
+                .wait_ready_cancellable(Duration::ZERO, &AtomicBool::new(false),)
+                .unwrap()
+        );
+        assert_eq!(second.snapshot().status, ScrcpySessionStatus::Ready);
+    }
+
+    #[test]
+    fn scrcpy_session_readiness_requires_a_decoded_frame_and_disconnect_is_final() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        let metadata = ScrcpyVideoMeta {
+            codec_id: *b"h264",
+            width: 64,
+            height: 48,
+        };
+        session.set_metadata(metadata);
+        assert_eq!(session.snapshot().status, ScrcpySessionStatus::Starting);
+        assert!(!session.wait_ready(Duration::ZERO));
+
+        session.publish_frame(DecodedVideoFrame {
+            width: 64,
+            height: 48,
+            rgba: vec![0; 64 * 48 * 4],
+            surface: None,
+            pts_us: 123,
+            decoded_at: Instant::now(),
+        });
+        assert_eq!(session.snapshot().status, ScrcpySessionStatus::Ready);
+        assert!(session.wait_ready(Duration::ZERO));
+        assert_eq!(session.snapshot().metadata, Some(metadata));
+        session.set_metadata(ScrcpyVideoMeta {
+            width: 48,
+            height: 64,
+            ..metadata
+        });
+        assert_eq!(session.snapshot().status, ScrcpySessionStatus::Starting);
+        assert!(session.take_latest_frame().is_none());
+        session.publish_frame(DecodedVideoFrame {
+            width: 48,
+            height: 64,
+            rgba: vec![0; 48 * 64 * 4],
+            surface: None,
+            pts_us: 456,
+            decoded_at: Instant::now(),
+        });
+        assert_eq!(
+            (
+                session.snapshot().metadata.unwrap().width,
+                session.snapshot().metadata.unwrap().height
+            ),
+            (48, 64)
+        );
+
+        session.disconnect("test disconnect".to_owned());
+        assert_eq!(session.snapshot().status, ScrcpySessionStatus::Disconnected);
+        assert_eq!(session.snapshot().error.as_deref(), Some("test disconnect"));
+        session.stop();
+        assert_eq!(session.snapshot().status, ScrcpySessionStatus::Stopped);
+    }
+
+    #[test]
+    fn session_metrics_are_bounded_monotonic_and_never_claim_compositor_presentation() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        session.note_packet(PacketKind::Delta);
+        session.note_packet(PacketKind::KeyFrame);
+        session.note_resync();
+        let before_frame = session.metrics();
+        assert_eq!(before_frame.packets_received, 2);
+        assert_eq!(before_frame.resyncs, 1);
+        assert_eq!(before_frame.frames_decoded, 0);
+        assert_eq!(before_frame.frames_handed_to_ui, 0);
+        assert_eq!(before_frame.frames_presented, None);
+
+        session.publish_frame(DecodedVideoFrame {
+            width: 64,
+            height: 48,
+            rgba: vec![0; 64 * 48 * 4],
+            surface: None,
+            pts_us: 1_000_000,
+            decoded_at: Instant::now(),
+        });
+        let _ = session.take_latest_frame();
+        let after_frame = session.metrics();
+        assert_eq!(after_frame.frames_decoded, 1);
+        assert_eq!(after_frame.frames_handed_to_ui, 1);
+        assert_eq!(after_frame.frames_presented, None);
+        assert!(after_frame.first_frame_ms.is_some());
+        assert!(after_frame.frame_age_ms.is_some());
+        assert!(after_frame.packets_received >= before_frame.packets_received);
+        assert!(after_frame.resyncs >= before_frame.resyncs);
+    }
+
+    #[test]
+    fn session_metrics_reset_with_a_new_serial_owned_session() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (first, _) = sessions.reserve("emulator-5554").unwrap();
+        first.note_packet(PacketKind::KeyFrame);
+        first.note_resync();
+        first.stop();
+
+        let (next, started) = sessions.reserve("emulator-5554").unwrap();
+        assert!(started);
+        assert_ne!(first.id(), next.id());
+        assert_eq!(next.metrics().packets_received, 0);
+        assert_eq!(next.metrics().resyncs, 0);
+    }
+
+    #[test]
+    fn touch_metrics_count_attempts_and_failures_without_claiming_device_ack() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        assert!(session.send_touch(TouchAction::Down, 0, 0).is_err());
+        let metrics = session.metrics();
+        assert_eq!(metrics.touch_attempts, 1);
+        assert_eq!(metrics.touch_events_sent, 0);
+        assert_eq!(metrics.touch_errors, 1);
+        assert_eq!(metrics.touch_acknowledged, None);
+    }
+
+    #[test]
+    fn session_metrics_track_source_cadence_and_overwritten_frames() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        for pts_us in [1_000_000, 1_040_000] {
+            session.publish_frame(DecodedVideoFrame {
+                width: 64,
+                height: 48,
+                rgba: vec![0; 64 * 48 * 4],
+                surface: None,
+                pts_us,
+                decoded_at: Instant::now(),
+            });
+        }
+        let metrics = session.metrics();
+        assert_eq!(metrics.frames_decoded, 2);
+        assert_eq!(metrics.frames_dropped, 1);
+        assert_eq!(metrics.source_fps, Some(25.0));
+    }
+
+    #[test]
+    fn scrcpy_session_writes_only_valid_screen_coordinates_to_its_control_socket() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (session, _) = sessions.reserve("emulator-5554").unwrap();
+        session.set_metadata(ScrcpyVideoMeta {
+            codec_id: *b"h264",
+            width: 1080,
+            height: 1920,
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (control, _) = listener.accept().unwrap();
+        *session.0.control.lock().unwrap() = Some(control);
+
+        assert!(session.send_touch(TouchAction::Down, 1080, 100).is_err());
+        session.send_touch(TouchAction::Down, 1079, 1919).unwrap();
+        let mut message = [0; 32];
+        (&client).read_exact(&mut message).unwrap();
+        assert_eq!(
+            message,
+            serialize_touch(TouchAction::Down, 1079, 1919, 1080, 1920)
+        );
+    }
+
+    #[test]
+    fn scrcpy_session_rejects_invalid_serials_before_launch() {
+        let sessions = ScrcpySessionRegistry::default();
+        for serial in ["", " emulator-5554", "emulator-5554\n", "device\0arg"] {
+            assert!(sessions.reserve(serial).is_err(), "accepted {serial:?}");
+        }
+    }
+
+    #[test]
+    fn scrcpy_server_profile_is_version_pinned_and_uncapped() {
+        let args = scrcpy_server_arguments(1234);
+        assert_eq!(args[0], "2.4");
+        assert!(args.contains(&"max_size=1280".to_owned()));
+        assert!(args.contains(&"video_bit_rate=8000000".to_owned()));
+        assert!(args.contains(&"video_codec=h264".to_owned()));
+        assert!(args.contains(&"audio=false".to_owned()));
+        assert!(args.contains(&"control=true".to_owned()));
+        assert!(args.contains(&"scid=000004d2".to_owned()));
+        assert!(!args.iter().any(|arg| arg.starts_with("max_fps=")));
+    }
+
+    #[test]
+    fn adb_commands_are_always_scoped_to_the_requested_serial() {
+        let push = adb_push_arguments("emulator-5554", "/tmp/server.jar");
+        assert_eq!(
+            push,
+            [
+                "-s",
+                "emulator-5554",
+                "push",
+                "/tmp/server.jar",
+                "/data/local/tmp/herdr-scrcpy-server-2.4.jar"
+            ]
+        );
+        let reverse = adb_reverse_arguments("emulator-5554", 1234, 27183);
+        assert_eq!(
+            reverse,
+            [
+                "-s",
+                "emulator-5554",
+                "reverse",
+                "localabstract:scrcpy_000004d2",
+                "tcp:27183"
+            ]
+        );
+        let remove = adb_remove_reverse_arguments("emulator-5554", 1234);
+        assert_eq!(
+            remove,
+            [
+                "-s",
+                "emulator-5554",
+                "reverse",
+                "--remove",
+                "localabstract:scrcpy_000004d2"
+            ]
+        );
+        let server = adb_server_arguments("emulator-5554", 1234);
+        assert_eq!(
+            &server[..7],
+            [
+                "-s",
+                "emulator-5554",
+                "shell",
+                "CLASSPATH=/data/local/tmp/herdr-scrcpy-server-2.4.jar",
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server"
+            ]
+        );
+        assert_eq!(server[7], "2.4");
+    }
+
+    #[test]
+    fn scrcpy_touch_message_matches_the_pinned_v24_protocol() {
+        let message = serialize_touch(TouchAction::Down, 100, 200, 1080, 1920);
+        assert_eq!(
+            message,
+            [
+                2, // touch event
+                0, // down
+                255, 255, 255, 255, 255, 255, 255, 254, // generic finger
+                0, 0, 0, 100, // x
+                0, 0, 0, 200, // y
+                4, 56, // width
+                7, 128, // height
+                255, 255, // full pressure
+                0, 0, 0, 0, // action button
+                0, 0, 0, 0, // buttons
+            ]
+        );
+        let up = serialize_touch(TouchAction::Up, 100, 200, 1080, 1920);
+        assert_eq!(&up[1..2], &[1]);
+        assert_eq!(&up[22..24], &[0, 0]);
+    }
+
+    #[test]
+    fn scrcpy_touch_serialization_preserves_each_action_and_closes_pressure() {
+        for (action, expected, pressure) in [
+            (TouchAction::Down, 0, [255, 255]),
+            (TouchAction::Up, 1, [0, 0]),
+            (TouchAction::Move, 2, [255, 255]),
+            (TouchAction::Cancel, 3, [0, 0]),
+        ] {
+            let message = serialize_touch(action, 0, 0, 64, 48);
+            assert_eq!(message[1], expected);
+            assert_eq!(&message[22..24], &pressure);
+        }
+    }
+
+    #[test]
+    fn adb_discovery_prefers_sdk_tools_then_searches_path() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-adb-discovery-{}-{}",
+            std::process::id(),
+            NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let sdk_adb = root.join("sdk/platform-tools/adb");
+        let path_adb = root
+            .join("path")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        std::fs::create_dir_all(sdk_adb.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path_adb.parent().unwrap()).unwrap();
+        std::fs::write(&sdk_adb, []).unwrap();
+        std::fs::write(&path_adb, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let search_path = std::env::join_paths([path_adb.parent().unwrap()]).unwrap();
+
+        assert_eq!(
+            resolve_adb_executable(
+                Some(root.join("sdk").as_os_str()),
+                None,
+                None,
+                Some(&search_path),
+            )
+            .unwrap(),
+            sdk_adb
+        );
+        assert_eq!(
+            resolve_adb_executable(None, None, None, Some(&search_path)).unwrap(),
+            path_adb
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

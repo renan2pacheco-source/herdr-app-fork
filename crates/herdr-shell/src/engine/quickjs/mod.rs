@@ -1125,6 +1125,8 @@ pub(crate) mod exports {
         "image",
         "imageData",
         "videoFrame",
+        "videoSurface",
+        "shmSurface",
         // GPUI's own lazy lists. Base's virtual lists live in `gpui-base`;
         // these are GPUI's, and are exported where `div` is.
         "list",
@@ -7162,6 +7164,8 @@ globalThis.__gpui = (() => {
     image: (path) => element(__image(String(path))),
     imageData: (bytes) => element(__image_data(bytes)),
     videoFrame: (width, height, rgba) => element(__video_frame(width, height, rgba)),
+    videoSurface: (session) => element(__video_surface(session)),
+    shmSurface: (path) => element(__shm_surface(String(path))),
     PathBuilder: {
       fill: () => pathBuilder(true, 0),
       stroke: (width) => pathBuilder(false, finitePositive(width, "stroke width")),
@@ -7639,6 +7643,21 @@ impl ShellRuntime {
                 "__video_frame",
                 Func::from(move |ctx, width, height, rgba| {
                     video_frame_constructor(&video_frame_runtime, ctx, width, height, rgba)
+                }),
+            )?;
+            let video_surface_runtime = runtime.clone();
+            globals.set(
+                "__video_surface",
+                Func::from(move |ctx, session| {
+                    video_surface_constructor(&video_surface_runtime, ctx, session)
+                }),
+            )?;
+            let shm_surface_runtime = runtime.clone();
+            globals.set(
+                "__shm_surface",
+                Func::from(move |ctx: Ctx<'_>, path: String| -> JsResult<SpecId> {
+                    let runtime = upgrade(&shm_surface_runtime, &ctx)?;
+                    Ok(runtime.push_node(Component::ShmSurface(path)))
                 }),
             )?;
             text_constructor(
@@ -9297,6 +9316,29 @@ fn video_frame_constructor<'js>(
     let frame = crate::spec::VideoFrameSpec::new(width, height, bytes)
         .ok_or_else(|| Exception::throw_range(&ctx, "videoFrame conversion queue is full"))?;
     Ok(runtime.push_node(Component::VideoFrame(Rc::new(frame))))
+}
+
+fn video_surface_constructor<'js>(
+    runtime: &Weak<ShellRuntime>,
+    ctx: Ctx<'js>,
+    session: Value<'js>,
+) -> JsResult<SpecId> {
+    let obj = session
+        .as_object()
+        .ok_or_else(|| Exception::throw_type(&ctx, "videoSurface expects an android/video Session"))?;
+    let id_val: Value<'js> = obj
+        .get("__sessionId")
+        .map_err(|_| Exception::throw_type(&ctx, "videoSurface expects an android/video Session"))?;
+    let id = id_val
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(&ctx, "videoSurface expects a valid Session id"))?;
+    if !(1.0..=f64::from(u32::MAX) * f64::from(u32::MAX)).contains(&id) || id.fract() != 0.0 {
+        return Err(Exception::throw_type(&ctx, "videoSurface received invalid Session id"));
+    }
+    let session = crate::android_video::lookup_scrcpy_session(id as u64)
+        .ok_or_else(|| Exception::throw_reference(&ctx, "videoSurface session is no longer active"))?;
+    let runtime = upgrade(runtime, &ctx)?;
+    Ok(runtime.push_node(Component::VideoSurface(crate::spec::VideoSurfaceSpec(session))))
 }
 
 /// A constructor whose second argument is a one-based accessibility index.
