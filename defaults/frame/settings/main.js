@@ -10,6 +10,7 @@ const SECTIONS = [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
   { id: "machines", title: "Machines", icon: "server" },
+  { id: "integrations", title: "Integrações", icon: "plug" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -57,11 +58,19 @@ export default class Settings extends View {
     this.machineNotice = null;
     this.wslDistros = [];
     this.wslListError = null;
+    this.gh = { status: "checking", user: null, detail: null, brokenShim: false };
+    this.ghLoading = false;
+    this.ghConnecting = false;
+    this.ghConnectingSince = null;
+    this.ghDisconnecting = false;
+    this.ghDisconnectingSince = null;
+    this.ghNotice = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
+      if (this.section === "integrations") await this.loadIntegrations();
       cx.notify();
     });
     // After "Check now": follow the look (the answer comes from the app), then
@@ -73,11 +82,34 @@ export default class Settings extends View {
       cx.notify();
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines") return;
-      cx.spawn(async (cx) => {
-        await this.loadMachines();
-        cx.notify();
-      });
+      if (this.section === "machines") {
+        cx.spawn(async (cx) => {
+          await this.loadMachines();
+          cx.notify();
+        });
+      } else if (this.section === "integrations" && (this.ghConnecting || this.ghDisconnecting)) {
+        cx.spawn(async (cx) => {
+          await this.loadIntegrations();
+          if (this.ghConnecting && this.gh.status === "connected") {
+            this.ghConnecting = false;
+            this.ghConnectingSince = null;
+            this.ghNotice = null;
+          } else if (this.ghConnecting && Date.now() - this.ghConnectingSince > 300_000) {
+            this.ghConnecting = false;
+            this.ghConnectingSince = null;
+            this.ghNotice = "Login não concluído. Use Verificar após autenticar no terminal.";
+          } else if (this.ghDisconnecting && this.gh.status === "not-authenticated") {
+            this.ghDisconnecting = false;
+            this.ghDisconnectingSince = null;
+            this.ghNotice = "Sessão do GitHub desconectada.";
+          } else if (this.ghDisconnecting && Date.now() - this.ghDisconnectingSince > 300_000) {
+            this.ghDisconnecting = false;
+            this.ghDisconnectingSince = null;
+            this.ghNotice = "Logout não confirmado. Use Verificar para conferir o estado.";
+          }
+          cx.notify();
+        });
+      }
     });
   }
 
@@ -959,6 +991,260 @@ export default class Settings extends View {
     return this.group(t, "Machines", [...rows, footer], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
   }
 
+  // Integrações ----------------------------------------------------------
+
+  openExternalUrl(url) {
+    const plat = window()?.platform;
+    const cmd = plat === "macos" ? "open" : plat === "windows" ? "cmd" : "xdg-open";
+    const args = plat === "windows" ? ["/c", "start", "", url] : [url];
+    exec(cmd, args).catch(() => null);
+  }
+
+  async loadIntegrations() {
+    if (this.ghLoading) return;
+    this.ghLoading = true;
+    try {
+      const ver = await exec("gh", ["--version"]);
+      if (ver.code !== 0) {
+        const err = `${ver.stderr ?? ""}\n${ver.stdout ?? ""}`.trim();
+        const brokenShim = /mise/i.test(err);
+        this.gh = {
+          status: "not-installed",
+          user: null,
+          detail: brokenShim ? "Shim do gh no mise sem binário instalado." : null,
+          brokenShim,
+        };
+        return;
+      }
+      const auth = await exec("gh", ["auth", "status", "-h", "github.com"]);
+      if (auth.code === 0) {
+        const api = await exec("gh", ["api", "user", "--jq", ".login"]);
+        const user = api.code === 0 ? api.stdout?.trim() : "";
+        if (user) {
+          this.gh = { status: "connected", user, detail: null, brokenShim: false };
+        } else {
+          this.gh = {
+            status: "error",
+            user: null,
+            detail: "Não foi possível confirmar a sessão pela API do GitHub. Verifique a conexão e tente novamente.",
+            brokenShim: false,
+          };
+        }
+      } else {
+        const output = `${auth.stdout ?? ""}\n${auth.stderr ?? ""}`;
+        const loggedOut = /not logged (?:in|into)|not authenticated|no valid auth/i.test(output);
+        this.gh = loggedOut
+          ? { status: "not-authenticated", user: null, detail: null, brokenShim: false }
+          : { status: "error", user: null, detail: "A GitHub CLI não conseguiu verificar a sessão.", brokenShim: false };
+      }
+    } catch {
+      this.gh = { status: "not-installed", user: null, detail: null, brokenShim: false };
+    } finally {
+      this.ghLoading = false;
+    }
+  }
+
+  connectGitHub(cx) {
+    this.ghConnecting = true;
+    this.ghConnectingSince = Date.now();
+    this.ghNotice = "Abrindo terminal para autenticar no GitHub...";
+    cx.notify();
+    run("tab.new", { name: "GitHub Login", argv: ["gh", "auth", "login", "--web"], focus: true });
+  }
+
+  installGitHubCli(cx) {
+    if (window()?.platform === "windows") {
+      this.openExternalUrl("https://cli.github.com");
+      return;
+    }
+    this.ghNotice = "O terminal vai alterar a configuração global do mise. Depois, verifique e conecte.";
+    cx.notify();
+    run("tab.new", { name: "Install GitHub CLI", argv: ["mise", "use", "-g", "gh"], focus: true });
+  }
+
+  disconnectGitHub(cx) {
+    if (this.ghDisconnecting) return;
+    this.ghDisconnecting = true;
+    this.ghDisconnectingSince = Date.now();
+    this.ghNotice = "Confirme a desconexão no terminal. A tela será atualizada quando o estado mudar.";
+    cx.notify();
+    try {
+      run("tab.new", {
+        name: "GitHub Logout",
+        argv: ["gh", "auth", "logout", "-h", "github.com"],
+        focus: true,
+      });
+    } catch (err) {
+      this.ghDisconnecting = false;
+      this.ghDisconnectingSince = null;
+      this.ghNotice = String(err);
+    }
+  }
+
+  accentButton(t, id, label, onClick) {
+    return div()
+      .id(id)
+      .px(12)
+      .py(5)
+      .rounded(7)
+      .bg(t.accent)
+      .cursor_pointer()
+      .text_size(13)
+      .font_medium()
+      .text_color(t.accent_foreground)
+      .hover((s) => s.opacity(0.9))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  integrations(t) {
+    const g = this.gh;
+    const connected = g.status === "connected";
+    const checking = g.status === "checking";
+    const statusText = checking
+      ? "Verificando\u2026"
+      : connected
+        ? (g.user ? `Conectado · @${g.user}` : "Conectado")
+        : g.status === "error"
+          ? "Não foi possível verificar"
+        : g.status === "not-installed"
+          ? "Não instalado"
+          : "Não autenticado";
+    const statusColor = connected ? t.ansi2 : checking ? t.muted : t.dim;
+
+    const actions = h_flex().gap(8).items_center().flex_wrap();
+    if (connected) {
+      actions
+        .child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+          cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+        }))
+        .child(this.button(t, "st-gh-disconnect", this.ghDisconnecting ? "Saindo\u2026" : "Desconectar", (_e, cx) => this.disconnectGitHub(cx)));
+    } else if (g.status === "not-installed") {
+      if (g.brokenShim) {
+        actions.child(this.accentButton(t, "st-gh-connect", "Instalar gh globalmente", (_e, cx) => this.installGitHubCli(cx)));
+      } else {
+        actions.child(this.accentButton(t, "st-gh-install", "Instalar GitHub CLI", () => this.openExternalUrl("https://cli.github.com")));
+      }
+      actions.child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+      }));
+    } else if (g.status === "error") {
+      actions.child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+      }));
+    } else if (!checking) {
+      actions
+        .child(this.accentButton(t, "st-gh-connect", "Conectar ao GitHub", (_e, cx) => this.connectGitHub(cx)))
+        .child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+          cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+        }));
+    }
+
+    const header = h_flex()
+      .w_full()
+      .px(16)
+      .py(14)
+      .gap(12)
+      .items_center()
+      .flex_wrap()
+      .child(
+        h_flex()
+          .flex_grow(1)
+          .flex_basis(180)
+          .min_w(0)
+          .gap(12)
+          .items_center()
+          .child(
+            div()
+              .w(34)
+              .h(34)
+              .rounded(8)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .flex()
+              .items_center()
+              .justify_center()
+              .flex_none()
+              .child(svg(I("github")).size(17).text_color(t.foreground)),
+          )
+          .child(
+            v_flex()
+              .min_w(0)
+              .gap(3)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .flex_wrap()
+                  .child(div().text_size(13.5).font_medium().text_color(t.foreground).child("GitHub"))
+                  .child(
+                    div()
+                      .px(7)
+                      .py(2)
+                      .rounded(5)
+                      .bg(t.raised)
+                      .border_1()
+                      .border_color(connected ? t.ansi2 : t.border)
+                      .text_size(11)
+                      .text_color(statusColor)
+                      .child(statusText),
+                  ),
+              )
+              .child(div().text_size(12).line_height("17px").text_color(t.muted).child("Pull requests, issues e checks via CLI gh.")),
+          ),
+      )
+      .child(div().flex_none().max_w_full().child(actions));
+
+    const details = (!checking && !connected)
+      ? v_flex()
+          .px(16)
+          .py(12)
+          .gap(8)
+          .child(
+            div()
+              .text_size(12)
+              .line_height("17px")
+              .text_color(t.muted)
+              .child(
+                g.status === "not-installed"
+                  ? (g.detail
+                      ? `${g.detail} Instale via configuração global do mise (todos os projetos que usam essa configuração); depois clique em Verificar e Conectar.`
+                      : "Instale a GitHub CLI (gh) para habilitar pull requests, issues e checks.")
+                  : (g.detail || "A GitHub CLI está instalada, mas sem autenticação. Clique em \"Conectar ao GitHub\" ou execute no terminal:"),
+              ),
+          )
+          .when(g.status === "not-authenticated", (el) =>
+            el.child(
+              div()
+                .px(10)
+                .py(7)
+                .rounded(7)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(12)
+                .text_color(t.foreground)
+                .child("gh auth login"),
+            ),
+          )
+          .when(Boolean(this.ghNotice), (el) =>
+            el.child(div().text_size(12).text_color(t.accent).child(this.ghNotice)),
+          )
+      : null;
+
+    const rows = details ? [header, details] : [header];
+    if (!details && this.ghNotice) {
+      rows.push(v_flex().px(16).py(8).child(div().text_size(12).text_color(t.muted).child(this.ghNotice)));
+    }
+    return this.group(
+      t,
+      "Provedores de revisão",
+      rows,
+      "Conecte hosts de código para pull requests, issues e verificações usados em Tarefas e pelos agentes.",
+    );
+  }
+
   // Alerts ---------------------------------------------------------------
 
   alerts(t) {
@@ -1130,6 +1416,7 @@ export default class Settings extends View {
               this.machineEdit = null;
               this.handle.focus();
               if (s.id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
+              if (s.id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
               cx.notify();
             })
             .child(svg(I(s.icon)).size(15).text_color(on ? t.accent : t.dim))
@@ -1206,6 +1493,8 @@ export default class Settings extends View {
                         ? this.keyboard(t)
                       : this.section === "machines"
                         ? this.machines(t)
+                      : this.section === "integrations"
+                        ? this.integrations(t)
                       : this.section === "alerts"
                         ? this.alerts(t)
                         : this.section === "privacy"
