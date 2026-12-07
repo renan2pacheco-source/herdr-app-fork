@@ -423,22 +423,24 @@ export default class Palette extends View {
       const on = i === this.at;
       const k = keyOf(r.e, bound);
       const destructive = DESTRUCTIVE.has(r.e.name);
+      const opensSub = r.e.title.endsWith("…") || r.e.title.endsWith("...");
       list.push(
         place(h_flex(), row, row + ROW_H)
           .id(`pl-${i}`)
-          .mx(8)
+          .mx(10)
           .px(10)
           .gap(10)
           .items_center()
           .rounded(8)
           .cursor_pointer()
           .text_size(12.8)
-          .when(on, (el) => el.border_1().border_color(t.accent).bg(t.selected))
+          .when(on, (el) => el.border_1().border_color(t.accent).bg(t.accent + "1a"))
           .hover((s) => s.bg(t.hover))
           .on_click(() => this.go(r.e))
           .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on, destructive)))
           .when(Boolean(this.query), (el) => el.child(div().text_size(11).text_color(t.dim).child(r.e.group)))
-          .when(Boolean(k), (el) => el.child(keyBadges(t, formatShortcut(k, mac), mac))),
+          .when(Boolean(k), (el) => el.child(keyBadges(t, formatShortcut(k, mac), mac)))
+          .when(opensSub, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child("›"))),
       );
     });
     return v_flex()
@@ -461,13 +463,18 @@ export default class Palette extends View {
       })
       .child(
         h_flex()
-          .h(44)
+          .h(36)
           .flex_none()
-          .px(14)
+          .mx(12)
+          .mt(12)
+          .mb(4)
+          .px(10)
           .gap(10)
           .items_center()
-          .border_b(1)
+          .rounded(8)
+          .border_1()
           .border_color(t.border)
+          .bg(t.surface)
           .child(svg(win()?.platform === "macos" ? "frame/palette/command.svg" : "mods/workspace-chrome/search.svg").size(15).text_color(t.dim))
           .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
           .child(div().px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.hover).text_size(11).text_color(t.muted).child("Esc")),
@@ -496,9 +503,8 @@ export default class Palette extends View {
           h_flex()
             .flex_none()
             .px(14)
-            .py(8)
-            .border_t(1)
-            .border_color(t.border)
+            .pb(10)
+            .pt(2)
             .text_size(11)
             .text_color(t.dim)
             .child(`More below: ${hiddenGroups.join(" · ")}`),
