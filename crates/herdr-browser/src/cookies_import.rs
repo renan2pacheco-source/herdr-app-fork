@@ -160,4 +160,31 @@ mod tests {
         bad.path = "relative".into();
         assert!(!validate_cookie(&bad));
     }
+
+    #[test]
+    fn reads_firefox_cookies_from_sqlite_with_domain_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cookies.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO moz_cookies VALUES \
+                 ('.example.com', 'session', 'abc', '/', 0, 1, 0), \
+                 ('example.com', 'old', 'xyz', '/', 1000, 0, 1), \
+                 ('other.org', 'tok', 'q', '/', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let all = read_firefox_cookies(&db, None).unwrap();
+        assert_eq!(all.len(), 3);
+        let filtered = read_firefox_cookies(&db, Some("example.com")).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().any(|c| c.name == "session" && c.expires_unix == 0 && c.secure));
+        assert!(filtered.iter().any(|c| c.name == "old" && c.http_only));
+    }
 }

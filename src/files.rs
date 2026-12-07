@@ -607,7 +607,14 @@ mod tests {
 
     #[gpui::test]
     fn a_wait_ends_with_an_error_when_its_watcher_stops(cx: &mut gpui::TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("herdr-watch-stop-{}", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-watch-stop-{}-{unique}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let result = std::sync::Arc::new(std::sync::Mutex::new(None));
         let received = result.clone();

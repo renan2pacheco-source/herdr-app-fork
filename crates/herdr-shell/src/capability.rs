@@ -666,6 +666,19 @@ mod tests {
         assert!(capabilities.may_run("git"));
         assert!(!capabilities.may_run("curl"));
     }
+
+    #[test]
+    fn browser_grants_are_denied_by_default_and_tiered() {
+        assert!(!Capabilities::new().may_use_browser());
+        assert!(!Capabilities::new().may_use_browser_credentials());
+        let browser_only = Capabilities::new().browser(true);
+        assert!(browser_only.may_use_browser());
+        assert!(!browser_only.may_use_browser_credentials());
+        let credentials_without_browser = Capabilities::new().browser_credentials(true);
+        assert!(!credentials_without_browser.may_use_browser_credentials());
+        let both = Capabilities::new().browser(true).browser_credentials(true);
+        assert!(both.may_use_browser_credentials());
+    }
 }
 
 /// Unix-only, and the tests say why rather than the module: creating a symlink

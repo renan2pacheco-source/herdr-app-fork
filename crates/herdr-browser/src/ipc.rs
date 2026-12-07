@@ -167,3 +167,41 @@ fn spawn_daemon() -> Result<()> {
     cmd.spawn().context("spawning herdr-browser daemon")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    // One fn for all cases: they share the XDG_RUNTIME_DIR mutation, so they
+    // must not run in parallel with each other.
+    #[test]
+    fn bind_listener_modes_and_stale_reclaim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: only this test mutates XDG_RUNTIME_DIR in this test binary,
+        // and all socket cases run sequentially inside this fn.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+        let sock = socket_path();
+
+        // A regular file at the socket path is refused, never unlinked.
+        std::fs::write(&sock, b"not a socket").expect("plant regular file");
+        assert!(bind_listener().is_err());
+        assert!(sock.exists());
+        std::fs::remove_file(&sock).unwrap();
+
+        let listener = bind_listener().expect("bind private socket");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sock).expect("socket meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (a, _b) = UnixStream::pair().expect("pair");
+        assert!(peer_is_same_user(&a), "own process must pass peer check");
+        assert!(bind_listener().is_err(), "second bind must bail while live");
+        drop(listener);
+
+        // Dead socket file left behind: next bind reclaims it.
+        let _listener2 = bind_listener().expect("reclaim stale socket");
+    }
+}

@@ -186,11 +186,16 @@ impl BrowserStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>> {
-        let pattern = format!("%{}%", query.trim());
+        let escaped = query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, profile_id, url, title, visited_at
              FROM history
-             WHERE profile_id = ?1 AND (url LIKE ?2 OR title LIKE ?2)
+             WHERE profile_id = ?1 AND (url LIKE ?2 ESCAPE '\\' OR title LIKE ?2 ESCAPE '\\')
              ORDER BY visited_at DESC
              LIMIT ?3",
         )?;
@@ -366,5 +371,44 @@ mod tests {
         scoped.matches = vec!["https://example.com/*".into()];
         store.upsert_extension(&scoped).unwrap();
         assert_eq!(store.list_extensions("default").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn history_search_treats_wildcards_literally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BrowserStore::open(tmp.path()).unwrap();
+        store.record_history("work", "https://example.com/100%_x", "pct").unwrap();
+        store.record_history("work", "https://example.com/1000x", "other").unwrap();
+        let found = store.search_history("work", "100%_", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].url.contains("100%_x"));
+    }
+
+    #[test]
+    fn delete_profile_cascades_rows_and_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BrowserStore::open(tmp.path()).unwrap();
+        store.create_profile("gone", "Gone").unwrap();
+        store.record_history("gone", "https://example.com/", "gone").unwrap();
+        store.conn.execute(
+            "INSERT INTO extensions (id, profile_id, name, version, description, enabled, script_path, run_at, matches_json) VALUES ('e1', 'gone', 'x', '1', '', 1, '/tmp/x.js', 'document_end', '[]')",
+            [],
+        ).unwrap();
+        let dir = store.profile_data_dir("gone");
+        assert!(dir.is_dir());
+        store.delete_profile("gone").unwrap();
+        assert!(!store.profile_exists("gone").unwrap());
+        assert!(store.search_history("gone", "example", 10).unwrap().is_empty());
+        assert_eq!(store.list_extensions("gone").unwrap().len(), 0);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn create_profile_rejects_traversal_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BrowserStore::open(tmp.path()).unwrap();
+        assert!(store.create_profile("../evil", "Evil").is_err());
+        assert!(store.create_profile("a/b", "Slash").is_err());
+        assert!(store.create_profile("", "Empty").is_err());
     }
 }

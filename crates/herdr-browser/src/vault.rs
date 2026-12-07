@@ -11,6 +11,8 @@ pub struct SavedCredential {
 
 /// Store a credential in the Linux Secret Service (`org.freedesktop.secrets`) via `oo7`.
 pub fn save_credential(origin: &str, username: &str, password: &str) -> Result<()> {
+    anyhow::ensure!(!origin.trim().is_empty(), "origin required");
+    anyhow::ensure!(!password.is_empty(), "password required");
     futures_lite::future::block_on(async {
         let keyring = oo7::Keyring::new().await?;
         let mut attrs = HashMap::new();
@@ -25,6 +27,7 @@ pub fn save_credential(origin: &str, username: &str, password: &str) -> Result<(
 
 /// Look up saved credentials for a given origin.
 pub fn find_credentials(origin: &str) -> Result<Vec<SavedCredential>> {
+    anyhow::ensure!(!origin.trim().is_empty(), "origin required");
     futures_lite::future::block_on(async {
         let keyring = oo7::Keyring::new().await?;
         let mut attrs = HashMap::new();
@@ -48,4 +51,38 @@ pub fn find_credentials(origin: &str) -> Result<Vec<SavedCredential>> {
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Validation must fail before any Secret Service access, so these run
+    // without a keyring.
+    #[test]
+    fn save_rejects_empty_origin_or_password() {
+        assert!(save_credential("", "user", "secret").is_err());
+        assert!(save_credential("  ", "user", "secret").is_err());
+        assert!(save_credential("https://example.com", "user", "").is_err());
+    }
+
+    #[test]
+    fn find_rejects_empty_origin() {
+        assert!(find_credentials("").is_err());
+        assert!(find_credentials("   ").is_err());
+    }
+
+    #[test]
+    fn saved_credential_roundtrips_through_json() {
+        let cred = SavedCredential {
+            origin: "https://example.com".into(),
+            username: "user@example.com".into(),
+            password: "päss\nword".into(),
+        };
+        let json = serde_json::to_string(&cred).unwrap();
+        let back: SavedCredential = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.origin, cred.origin);
+        assert_eq!(back.username, cred.username);
+        assert_eq!(back.password, cred.password);
+    }
 }
