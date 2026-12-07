@@ -612,7 +612,7 @@ export default class HerdrSim extends View {
       .child(div().absolute().right(buttonInset).top(shellHeight * 0.24).w(sideButtonThickness)
         .h(powerHeight).rounded_r_sm().bg("#000000"));
 
-    return v_flex().id("herdr-sim").relative().size_full().bg("#0c0c0c").p(PAD).gap(PAD)
+    return v_flex().id("herdr-sim").relative().size_full().bg(t.background).p(PAD).gap(PAD)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .on_mouse_down("left", (_e, cx) => {
         if (this.picking) {
