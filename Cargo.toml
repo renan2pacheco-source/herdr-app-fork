@@ -15,6 +15,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Android simulator video (herdr-sim mod): needs system FFmpeg dev libraries on Linux.
+android-video = ["herdr-shell/android-video-ffmpeg"]
+
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["render-to-image"] }
@@ -57,7 +61,7 @@ tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", features = ["render-to-image"] }
-herdr-shell = { path = "crates/herdr-shell", features = ["android-video-ffmpeg"] }
+herdr-shell = { path = "crates/herdr-shell" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
