@@ -131,9 +131,13 @@ impl WebKitEngine {
     pub fn new(base_dir: &Path) -> Result<Self> {
         // OffscreenWindow's GDK backend has no OpenGL support; disable WebKit's
         // GL/DMA-BUF compositor before GTK/WebKit initializes so it renders via Cairo.
+        // Force GDK_SCALE=1 / GDK_DPI_SCALE=1 so host DPI scaling never skews
+        // innerWidth/devicePixelRatio against our explicit HiDPI viewport scale.
         unsafe {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            std::env::set_var("GDK_SCALE", "1");
+            std::env::set_var("GDK_DPI_SCALE", "1");
         }
         gtk::init().context("initializing GTK for WebKitGTK")?;
         secure_private_dir(base_dir)?;
