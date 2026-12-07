@@ -14,12 +14,6 @@ pub struct ImportedCookie {
     pub http_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CookieDomainSummary {
-    pub domain: String,
-    pub count: usize,
-}
-
 /// Discover Firefox profiles on Linux (`~/.mozilla/firefox/*/cookies.sqlite`).
 pub fn find_firefox_cookie_dbs() -> Vec<(String, PathBuf)> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {

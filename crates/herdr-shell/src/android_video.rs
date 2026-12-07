@@ -462,7 +462,6 @@ struct ScrcpySessionState {
     last_decoded_at: Option<Instant>,
     pts_window: VecDeque<u64>,
     clipboard_seq: u64,
-    frame_wakers: Vec<async_channel::Sender<()>>,
 }
 
 impl ScrcpySessionRegistry {
@@ -506,7 +505,6 @@ impl ScrcpySessionRegistry {
                 last_decoded_at: None,
                 pts_window: VecDeque::with_capacity(30),
                 clipboard_seq: 1,
-                frame_wakers: Vec::new(),
             }),
             changed: Condvar::new(),
         });
@@ -690,19 +688,8 @@ impl ScrcpySession {
                 state.surface_dirty = true;
             }
             state.latest = Some(frame);
-            state.frame_wakers.retain(|tx| tx.try_send(()).is_ok());
             self.0.changed.notify_all();
         }
-    }
-
-    pub(crate) fn subscribe_frames(&self) -> async_channel::Receiver<()> {
-        let (tx, rx) = async_channel::bounded(1);
-        let mut state = self.0.state.lock().unwrap();
-        if state.surface_dirty {
-            let _ = tx.try_send(());
-        }
-        state.frame_wakers.push(tx);
-        rx
     }
 
     pub(crate) fn wait_surface_frame(&self, timeout: Duration) -> bool {

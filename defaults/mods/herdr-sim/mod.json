@@ -1,4 +1,12 @@
 {
   "place": "none",
-  "size": 420
+  "size": 420,
+  "palette": [
+    {
+      "title": "Android simulator",
+      "command": "mod.open",
+      "args": { "name": "herdr-sim" },
+      "words": "android emulator scrcpy phone sim"
+    }
+  ]
 }

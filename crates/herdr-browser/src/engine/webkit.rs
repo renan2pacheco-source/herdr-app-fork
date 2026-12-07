@@ -1043,6 +1043,12 @@ impl BrowserEngine for WebKitEngine {
         self.pending_selects
             .borrow_mut()
             .retain(|s| s.get("tab_id").and_then(|v| v.as_str()) != Some(tab_id));
+        self.pending_picks
+            .borrow_mut()
+            .retain(|v| v.get("tab_id").and_then(|x| x.as_str()) != Some(tab_id));
+        self.pending_passwords
+            .borrow_mut()
+            .retain(|v| v.get("tab_id").and_then(|x| x.as_str()) != Some(tab_id));
         self.tab_order.retain(|id| id != tab_id);
         if let Some(tab) = self.tabs.remove(tab_id) {
             let _ = std::fs::remove_file(&tab.shm_path);

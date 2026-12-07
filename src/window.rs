@@ -757,28 +757,16 @@ impl AppWindow {
         }));
         if let Some(events) = w.file_events.clone() {
             w._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                'events: while let Ok(changed) = events.changes.recv().await {
-                    let (frames, mut changed) = crate::files::split_live_frame_changes(changed);
-                    if !frames.is_empty()
-                        && this.update_in(cx, |this, window, cx| this.files_changed(frames, window, cx)).is_err()
-                    {
-                        break;
-                    }
+                'events: while let Ok(mut changed) = events.changes.recv().await {
                     if changed.is_empty() {
                         continue;
                     }
 
-                    // An editor's save is several events; stream frame assets
-                    // above bypass this quiet period and invalidate immediately.
+                    // An editor's save is several events: wait out a short
+                    // quiet period so one save batches into one reload.
                     cx.background_executor().timer(Duration::from_millis(80)).await;
                     while let Ok(more) = events.changes.try_recv() {
-                        let (frames, ordinary) = crate::files::split_live_frame_changes(more);
-                        if !frames.is_empty()
-                            && this.update_in(cx, |this, window, cx| this.files_changed(frames, window, cx)).is_err()
-                        {
-                            break 'events;
-                        }
-                        changed.extend(ordinary);
+                        changed.extend(more);
                     }
                     if !changed.is_empty()
                         && this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err()
@@ -4726,7 +4714,6 @@ impl AppWindow {
             crate::macos::refresh_menus(cx);
         }
         let changed_mods: BTreeSet<String> = changed.iter()
-            .filter(|path| !crate::files::is_live_frame_asset(path))
             .filter_map(|p| crate::files::mod_of(p))
             .collect();
         let edited: BTreeSet<String> = changed_mods.into_iter().filter(|name| {

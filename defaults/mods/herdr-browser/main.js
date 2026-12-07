@@ -75,7 +75,6 @@ export default class HerdrBrowser extends View {
     this.modal = null;   // "cookies" | "profiles" | "extensions" | "history" | "settings" | null
     this.findOpen = false;
     this.drawMode = false;
-    this.drawTool = "free"; // "free" | "rect"
     this.strokes = [];
     this.activeStroke = null;
     this.pendingPassword = null;
@@ -755,7 +754,7 @@ export default class HerdrBrowser extends View {
   takeScreenshot(cx, strokes = []) {
     const tab = this.activeTab();
     if (!tab) return;
-    const path = `/tmp/herdr-browser-${Date.now()}.png`;
+    const path = `/tmp/herdr-browser-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
     this.error = null;
     const normStrokes = this.normalizeStrokes(strokes, tab);
     cx.spawn(async (cx) => {

@@ -10,7 +10,6 @@ publish = false
 [features]
 default = ["webkit"]
 webkit = ["dep:webkit2gtk", "dep:gtk", "dep:gdk", "dep:gdk-pixbuf", "dep:gio", "dep:soup"]
-browser-servo = []
 
 [dependencies]
 anyhow = "1"

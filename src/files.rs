@@ -131,17 +131,6 @@ fn watched(rel: &Path) -> bool {
     }
 }
 
-/// Live simulator frames are assets, not mod source, and cannot wait for an
-/// editor-style change batch before their image cache is invalidated.
-pub(crate) fn is_live_frame_asset(path: &Path) -> bool {
-    path.parent() == Some(Path::new("mods/herdr-sim-screen"))
-        && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("jpg"))
-}
-
-pub(crate) fn split_live_frame_changes(changes: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    changes.into_iter().partition(|path| is_live_frame_asset(path))
-}
-
 /// A change inside `mods/` that should reload a mod. The runtime writes its
 /// typings and jsconfig into each mod on load, and editors drop hidden and
 /// backup files: none of those are the mod's code.
@@ -667,28 +656,6 @@ mod tests {
         assert!(!watched(Path::new("shared.json")));
         assert!(!watched(Path::new("data/x")));
         assert_eq!(mod_of(Path::new("mods/agents/main.js")).as_deref(), Some("agents"));
-    }
-
-    #[test]
-    fn live_simulator_frames_are_separated_from_batched_changes() {
-        let changes = vec![
-            PathBuf::from("mods/herdr-sim-screen/panel-4.jpg"),
-            PathBuf::from("mods/herdr-sim/main.js"),
-            PathBuf::from("mods/herdr-sim-screen/.panel-4.tmp"),
-            PathBuf::from("mods/herdr-sim-screen/nested/panel-4.jpg"),
-        ];
-
-        let (frames, ordinary) = split_live_frame_changes(changes);
-
-        assert_eq!(frames, [PathBuf::from("mods/herdr-sim-screen/panel-4.jpg")]);
-        assert_eq!(
-            ordinary,
-            [
-                PathBuf::from("mods/herdr-sim/main.js"),
-                PathBuf::from("mods/herdr-sim-screen/.panel-4.tmp"),
-                PathBuf::from("mods/herdr-sim-screen/nested/panel-4.jpg"),
-            ]
-        );
     }
 
     #[test]

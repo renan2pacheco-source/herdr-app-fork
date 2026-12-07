@@ -53,27 +53,6 @@ pub struct DialogInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SnapshotOptions {
-    pub interactive: bool,
-    pub delta: bool,
-    pub full: bool,
-    pub selector: Option<String>,
-    pub depth: Option<usize>,
-    pub compact: bool,
-    pub urls: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SnapshotResult {
-    pub url: String,
-    pub title: String,
-    pub delta: bool,
-    pub unchanged: bool,
-    pub content: String,
-    pub refs_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindStatus {
     pub query: String,
     pub active_match: u32,

@@ -38,9 +38,6 @@ pub struct BrowserSettings {
     pub home_page: String,
     pub default_profile: String,
     pub appearance: String, // "system" | "light" | "dark"
-    pub default_agent: String,
-    pub download_dir: String,
-    pub engine: String, // "webkit" | "servo"
 }
 
 impl Default for BrowserSettings {
@@ -49,9 +46,6 @@ impl Default for BrowserSettings {
             home_page: "https://www.google.com".to_owned(),
             default_profile: "default".to_owned(),
             appearance: "system".to_owned(),
-            default_agent: String::new(),
-            download_dir: String::new(),
-            engine: "webkit".to_owned(),
         }
     }
 }
@@ -62,11 +56,6 @@ pub struct BrowserStore {
 }
 
 impl BrowserStore {
-    pub fn open_default() -> Result<Self> {
-        let base_dir = default_state_dir();
-        Self::open(&base_dir)
-    }
-
     pub fn open(base_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(base_dir)?;
         let db_path = base_dir.join("browser.sqlite3");
@@ -169,6 +158,14 @@ impl BrowserStore {
         anyhow::ensure!(id != "default", "cannot delete default profile");
         self.conn
             .execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM history WHERE profile_id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM extensions WHERE profile_id = ?1", params![id])?;
+        let dir = self.profile_data_dir(id);
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
         Ok(())
     }
 
