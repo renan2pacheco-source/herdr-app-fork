@@ -70,6 +70,21 @@ fn separator_line(row: bool, width: f32, color: Hsla, top: f32) -> Div {
         .when(!row, |d| d.h(px(width)).w_full())
 }
 
+/// Width of the separator for borderless terminal panes: a single hairline
+/// (at least 1 px, otherwise the configured gap) in the theme border color.
+/// Bordered pane frames already draw their own outline, and an explicit
+/// container divider always wins.
+fn minimal_pane_separator_width(frame: Option<&PaneFrame>, divider: &Option<Divider>, gap: f32) -> Option<f32> {
+    if divider.is_some() {
+        return None;
+    }
+    let frame = frame?;
+    if frame.border.as_ref().is_some_and(|line| line.width > 0.0) {
+        return None;
+    }
+    Some(gap.max(1.0))
+}
+
 fn c(name: &str) -> Hsla {
     settings::color_or_literal(name)
 }
@@ -3566,14 +3581,19 @@ impl AppWindow {
                     let id = c.id.clone();
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
-                let addr = self.model.address_of(&pane);
-                self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
+                if !self.motion.exit_pane(&pane) {
+                    let addr = self.model.address_of(&pane);
+                    self.model.remove_pane(&pane);
+                    self.close_terminals(addr.into_iter().collect(), cx);
+                }
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
-                    let from = self.motion.zoom_transition().map_or(0.0, |(_, p)| p);
                     let was_zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
+                    let from = self
+                        .motion
+                        .zoom_transition()
+                        .map_or(if was_zoomed.is_some() { 1.0 } else { 0.0 }, |(_, p)| p);
                     self.model.toggle_zoom(&pane);
                     let zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
                     let target = zoomed.clone().or(was_zoomed).unwrap_or_else(|| pane.clone());
@@ -5125,6 +5145,7 @@ impl AppWindow {
                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
                 let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden || self.motion.is_exiting_node(&c.id)).collect();
                 let gap = pane_size::gap(n, frame.map(|f| f.style));
+                let minimal_separator = minimal_pane_separator_width(frame.map(|f| f.style), &n.divider, gap);
                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
                 let zoom = self.motion.zoom_transition();
                 let base: Vec<f32> = shown
@@ -5137,24 +5158,18 @@ impl AppWindow {
                         }
                     })
                     .collect();
-                let base_total: f32 = base.iter().copied().sum::<f32>().max(f32::EPSILON);
-                let zoomed_weight = zoom.and_then(|(target, _)| shown.iter().position(|c| c.id == target))
-                    .map(|i| base[i])
-                    .unwrap_or(0.0);
-                let shares: Vec<f32> = base
-                    .into_iter()
-                    .map(|weight| match zoom {
-                        Some((_, progress)) if progress > 0.0 && weight > 0.0 => {
-                            let others = (base_total - zoomed_weight - weight).max(0.0);
-                            weight + others * progress
-                        }
-                        _ => weight,
-                    })
-                    .collect();
+                let (zoom_target, zoom_progress) = match zoom {
+                    Some((target, progress)) => (
+                        shown.iter().position(|c| c.find(target).is_some()),
+                        progress,
+                    ),
+                    None => (None, 0.0),
+                };
+                let shares = zoom_shares(&base, zoom_target, zoom_progress);
                 let total: f32 = shares.iter().sum::<f32>().max(f32::EPSILON);
                 for (i, child) in shown.iter().enumerate() {
                     if i > 0 {
-                        el = el.child(self.separator(n, axis, gap, i - 1, rendered_dividers, cx));
+                        el = el.child(self.separator(n, axis, gap, minimal_separator, i - 1, rendered_dividers, cx));
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
@@ -5266,9 +5281,10 @@ impl AppWindow {
                             _ => scope,
                         };
                         let motion_zoom = self.motion.zoom_transition();
-                        let shown = motion_zoom
-                            .and_then(|(target, _)| tab.root.find(target))
-                            .unwrap_or_else(|| tab.shown());
+                        let shown = match motion_zoom {
+                            Some((target, _)) if tab.root.find(target).is_some() => &tab.root,
+                            _ => tab.shown(),
+                        };
                         self.render_node(shown, focused, frame, tab_scope, rendered_dividers, cx)
                     }
                     None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
@@ -5375,7 +5391,7 @@ impl AppWindow {
         row.into_any_element()
     }
 
-    fn separator(&self, n: &Node, axis: Axis, gap: f32, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn separator(&self, n: &Node, axis: Axis, gap: f32, minimal_width: Option<f32>, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
         let resizable = self.resizable_divider(n, index).is_some();
@@ -5384,8 +5400,15 @@ impl AppWindow {
         let hovered = self.divider_window_hovered && self.drag.is_none()
             && hover_key.as_ref().is_some_and(|key| self.divider_hover.contains(key));
         let dragging = resizable && self.drag.as_ref().is_some_and(|d| d.container == n.id && d.index == index && d.axis == axis);
-        let line = n.divider.as_ref().map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))));
-        let width = pane_size::separator_width(n, gap) * zoom;
+        let line = n
+            .divider
+            .as_ref()
+            .map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))))
+            .or_else(|| minimal_width.map(|_| (zoom, c("border"))));
+        let width = match minimal_width {
+            Some(width) if n.divider.is_none() => width * zoom,
+            _ => pane_size::separator_width(n, gap) * zoom,
+        };
         let mut sep = div().flex_none().relative().flex().items_center().justify_center();
         sep = if row { sep.w(px(width)).h_full() } else { sep.h(px(width)).w_full() };
         if let Some((w, color)) = line {
@@ -6118,6 +6141,34 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     *root = wrapper;
 }
 
+/// Weighted shares during a zoom transition: the target absorbs the other
+/// weighted siblings proportionally (fixed-pixel siblings have weight 0 and
+/// stay put), so the group's total weight is preserved at every progress.
+fn zoom_shares(weights: &[f32], target: Option<usize>, progress: f32) -> Vec<f32> {
+    let progress = progress.clamp(0.0, 1.0);
+    let Some(target) = target.filter(|_| progress > 0.0) else {
+        return weights.to_vec();
+    };
+    if weights.get(target).is_none_or(|weight| *weight <= 0.0) {
+        return weights.to_vec();
+    }
+    let target_weight = weights[target];
+    let total: f32 = weights.iter().copied().filter(|weight| *weight > 0.0).sum();
+    weights
+        .iter()
+        .enumerate()
+        .map(|(index, weight)| {
+            if *weight <= 0.0 {
+                *weight
+            } else if index == target {
+                weight + (total - target_weight) * progress
+            } else {
+                weight * (1.0 - progress)
+            }
+        })
+        .collect()
+}
+
 fn sized_with_weight(slot: Div, n: &Node, axis: Axis, total_weight: f32, weight: f32) -> Div {
     let mut slot = sized(slot, n, axis, total_weight.min(f32::MAX));
     match n.size {
@@ -6492,6 +6543,38 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_shares_expand_only_the_target_and_preserve_total_weight() {
+        let weights = [1.0, 2.0, 3.0];
+
+        assert_eq!(super::zoom_shares(&weights, Some(1), 0.0), vec![1.0, 2.0, 3.0]);
+        assert_eq!(super::zoom_shares(&weights, Some(1), 0.5), vec![0.5, 4.0, 1.5]);
+        assert_eq!(super::zoom_shares(&weights, Some(1), 1.0), vec![0.0, 6.0, 0.0]);
+        assert_eq!(super::zoom_shares(&weights, None, 1.0), weights);
+        assert_eq!(super::zoom_shares(&[0.0, 2.0, 1.0], Some(1), 1.0), vec![0.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn minimal_pane_divider_only_for_borderless_terminal_panes() {
+        use crate::layout::{Divider, Line, PaneFrame};
+
+        let borderless = PaneFrame {
+            border: Some(Line { width: 0.0, color: "border".into() }),
+            ..Default::default()
+        };
+        let bordered = PaneFrame {
+            border: Some(Line { width: 1.0, color: "border".into() }),
+            ..Default::default()
+        };
+        let divider = Divider { width: 2.0, color: "border".into(), hover: None, active: None };
+
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &None, 0.0), Some(1.0));
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &None, 6.0), Some(6.0));
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &Some(divider.clone()), 0.0), None);
+        assert_eq!(super::minimal_pane_separator_width(Some(&bordered), &None, 0.0), None);
+        assert_eq!(super::minimal_pane_separator_width(None, &None, 0.0), None);
+    }
+
     #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;
