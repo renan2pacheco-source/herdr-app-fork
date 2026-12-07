@@ -755,6 +755,7 @@ export default class Settings extends View {
                 .items_center()
                 .rounded(5)
                 .cursor_pointer()
+                .tooltip(item.label)
                 .border_1()
                 .border_color(on ? t.accent : t.background)
                 .when(on, (e) => e.bg(t.selected))

@@ -1166,8 +1166,9 @@ fn theme_tiles_show_the_full_name_on_hover(cx: &mut TestAppContext) {
     let mut settings = values["settings"].clone();
     settings["theme_dark"] = json!(long);
     values.insert("settings".into(), settings);
-    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
-    let tile = tree.lines().find(|l| l.contains(&format!("st-t-{long}"))).unwrap();
+    let tree = describe_with_values(cx, &staged, "frame/settings", values,
+        Some("this.themePicking.dark = true; this.themeMatches = [\"catppuccin-macchiato\"];")).unwrap();
+    let tile = tree.lines().find(|l| l.contains(&format!("st-ti-dark-{long}"))).unwrap();
     assert!(tile.contains(":tooltip[Str(\"Catppuccin Macchiato\")]"), "the tooltip should show the full title-cased theme name: {tile}");
 }
 
