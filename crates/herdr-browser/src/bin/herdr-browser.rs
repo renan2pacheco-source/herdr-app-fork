@@ -258,6 +258,8 @@ enum Cmd {
         width: u32,
         height: u32,
         #[arg(long)]
+        scale: Option<f64>,
+        #[arg(long)]
         mobile: bool,
         #[arg(long)]
         tab: Option<String>,
@@ -592,8 +594,12 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Viewport { width, height, mobile, tab } => {
-            let res = send_rpc("tab.viewport", json!({ "tab_id": tab, "width": width, "height": height, "mobile": mobile }))?;
+        Cmd::Viewport { width, height, scale, mobile, tab } => {
+            let mut params = json!({ "tab_id": tab, "width": width, "height": height, "mobile": mobile });
+            if let Some(s) = scale {
+                params["scale"] = json!(s);
+            }
+            let res = send_rpc("tab.viewport", params)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -895,6 +901,7 @@ fn run_daemon() -> Result<()> {
     let _ = engine.set_appearance(&settings.appearance);
 
     let mut last_capture = Instant::now();
+    let mut last_activity_at = Instant::now();
     loop {
         engine.pump_events();
         flush_history(&engine, &store);
@@ -926,12 +933,25 @@ fn run_daemon() -> Result<()> {
             }
         }
         if handled {
+            last_activity_at = Instant::now();
             engine.pump_events();
             flush_history(&engine, &store);
         }
-        if last_capture.elapsed() >= Duration::from_millis(33) && !engine.list_tabs().is_empty() {
-            engine.capture_frames();
-            last_capture = Instant::now();
+        let tabs = engine.list_tabs();
+        if !tabs.is_empty() {
+            let any_loading = tabs.iter().any(|t| t.is_loading);
+            if any_loading {
+                last_activity_at = Instant::now();
+            }
+            let capture_interval = if any_loading || last_activity_at.elapsed() < Duration::from_millis(2500) {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(50)
+            };
+            if last_capture.elapsed() >= capture_interval {
+                engine.capture_frames();
+                last_capture = Instant::now();
+            }
         }
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -1038,9 +1058,16 @@ fn dispatch_rpc(
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             let width = p.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
             let height = p.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+            let scale = p.get("scale").and_then(|v| v.as_f64()).unwrap_or(2.0);
             let mobile = p.get("mobile").and_then(|v| v.as_bool()).unwrap_or(false);
-            engine.set_viewport(&tab_id, ViewportSpec { width, height, scale: 1.0, mobile })?;
-            Ok(json!({ "width": width, "height": height, "mobile": mobile }))
+            engine.set_viewport(&tab_id, ViewportSpec { width, height, scale, mobile })?;
+            let actual_scale = engine
+                .list_tabs()
+                .into_iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.scale)
+                .unwrap_or(scale);
+            Ok(json!({ "width": width, "height": height, "scale": actual_scale, "mobile": mobile }))
         }
         "tab.devtools" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
@@ -1304,7 +1331,20 @@ fn dispatch_rpc(
             "passwords": engine.take_pending_passwords(),
             "picks": engine.take_pending_picks(),
             "dialogs": engine.pending_dialogs(),
+            "selects": engine.take_pending_selects(),
         })),
+        "page.select_option" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            let select_id = p.get("select_id").and_then(|v| v.as_str()).context("select_id required")?;
+            let index = p.get("index").and_then(|v| v.as_i64()).context("index required")?;
+            engine.select_option(&tab_id, select_id, index)?;
+            Ok(json!({ "ok": true }))
+        }
+        "page.dismiss_select" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            engine.dismiss_select(&tab_id)?;
+            Ok(json!({ "ok": true }))
+        }
         "passwords.save_from_tab" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             let expected_origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
@@ -1494,7 +1534,7 @@ fn print_agent_help() {
          \x20 select <@eN|css> <value> | check <@eN|css> | uncheck <@eN|css> | hover <@eN|css> | focus <@eN|css>\n\
          \x20 dialog accept [--text <v>] | dialog dismiss\n\
          \x20 eval <js> | console [--clear] | network [--clear] | screenshot <path.png> | find <query> [--prev]\n\
-         \x20 zoom <level> | viewport <w> <h> [--mobile] | devtools | pick | events\n\
+         \x20 zoom <level> | viewport <w> <h> [--scale <s>] [--mobile] | devtools | pick | events\n\
          \x20 Note: page actions support --tab <id> and --expect-url <substr>."
     );
 }

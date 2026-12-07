@@ -5,6 +5,10 @@ use std::collections::HashMap;
 #[cfg(feature = "webkit")]
 pub mod webkit;
 
+fn default_scale() -> f64 {
+    2.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: String,
@@ -19,6 +23,8 @@ pub struct TabInfo {
     pub zoom: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
     pub shm_path: String,
     pub frame_seq: u64,
 }
@@ -74,6 +80,7 @@ pub struct FindStatus {
 pub struct ViewportSpec {
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_scale")]
     pub scale: f64,
     pub mobile: bool,
 }

@@ -91,9 +91,12 @@ export default class HerdrBrowser extends View {
     this.viewportFocus = cx.focus_handle();
     this.pickingElement = false;
     this.lastMouseMoveAt = 0;
+    this.lastMousePt = null;
     this.pointerDownInViewport = false;
     this.pointerDownPt = null;
     this.pointerDragged = false;
+    this.hidpi = true;
+    this.selectMenu = null;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
     this.urlInput.on("focus", () => { this.urlEditing = true; });
@@ -339,24 +342,23 @@ export default class HerdrBrowser extends View {
   }
 
   startPolling(cx) {
-    cx.timer.every(33, (cx) => {
+    cx.timer.every(16, (cx) => {
       if (this.closed) return;
       this.pollTick++;
-      const tabIdle = !this.activeTab()?.is_loading && !this.drawMode && !this.pickingElement;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
-      if (this.activeTab()?.shm_path && !overlayOpen && (!tabIdle || this.pollTick % 2 === 0)) {
+      if (this.activeTab()?.shm_path && !overlayOpen) {
         cx.notify();
       }
-      if (this.pollBusy || (!this.pickingElement && this.pollTick % 14 !== 0)) return;
+      const checkTabs = this.pollTick % 25 === 0;
+      const checkEvents = this.pickingElement || Boolean(this.selectMenu) || this.pollTick % 6 === 0;
+      if (this.pollBusy || (!checkTabs && !checkEvents)) return;
       this.pollBusy = true;
-      const checkTabs = this.pollTick % 14 === 0;
-      const checkEvents = this.pickingElement || this.pollTick % 28 === 0;
       cx.spawn(async (cx) => {
         try {
           if (checkTabs) {
             const list = await this.fastRpc("tab.list", {}, ["tabs"]);
             if (Array.isArray(list)) {
-              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.zoom}`).join(";");
+              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`).join(";");
               if (sig !== this.lastTabsSig) {
                 this.lastTabsSig = sig;
                 this.tabs = list;
@@ -365,6 +367,9 @@ export default class HerdrBrowser extends View {
                 if (tabChanged) {
                   this.lastServerActiveId = serverActive;
                   this.activeTabId = serverActive;
+                  if (this.selectMenu && this.selectMenu.tab_id !== serverActive) {
+                    this.selectMenu = null;
+                  }
                 } else if (this.activeTabId && !list.some((t) => t.id === this.activeTabId)) {
                   this.activeTabId = serverActive || list[list.length - 1]?.id || null;
                 }
@@ -402,6 +407,13 @@ export default class HerdrBrowser extends View {
                 this.statusMsg = `Seletor copiado: ${pick.selector}`;
               }
               cx.notify();
+            }
+            if (ev?.selects?.length > 0) {
+              const tabSelects = ev.selects.filter((s) => s.tab_id === tab?.id);
+              if (tabSelects.length > 0) {
+                this.selectMenu = tabSelects[tabSelects.length - 1];
+                cx.notify();
+              }
             }
           }
         } catch {
@@ -517,6 +529,8 @@ export default class HerdrBrowser extends View {
         } else if (cmd === "zoom") {
           await this.fastRpc("tab.zoom", { tab_id: tab.id, zoom: Number(extraArgs[0]) || 1.0 }, cliArgs);
         } else if (cmd === "viewport") {
+          const scaleIdx = extraArgs.indexOf("--scale");
+          const scale = scaleIdx >= 0 ? (Number(extraArgs[scaleIdx + 1]) || (this.hidpi ? 2.0 : 1.0)) : (this.hidpi ? 2.0 : 1.0);
           await this.fastRpc(
             "tab.viewport",
             {
@@ -524,6 +538,7 @@ export default class HerdrBrowser extends View {
               width: Number(extraArgs[0]) || 1280,
               height: Number(extraArgs[1]) || 800,
               mobile: extraArgs.includes("--mobile"),
+              scale,
             },
             cliArgs,
           );
@@ -562,7 +577,8 @@ export default class HerdrBrowser extends View {
     this.submenu = null;
     const w = preset.id === "desktop" && this.viewSize.width > 200 ? Math.round(this.viewSize.width) : preset.w;
     const h = preset.id === "desktop" && this.viewSize.height > 200 ? Math.round(this.viewSize.height) : preset.h;
-    const args = [String(w), String(h)];
+    const scale = this.hidpi ? 2.0 : 1.0;
+    const args = [String(w), String(h), "--scale", String(scale)];
     if (preset.mobile) args.push("--mobile");
     this.tabAction("viewport", args, cx);
   }
@@ -573,15 +589,43 @@ export default class HerdrBrowser extends View {
     if (!tab) return;
     const w = Math.max(320, Math.round(size.width));
     const h = Math.max(240, Math.round(size.height));
-    const key = `${tab.id}:${w}x${h}`;
-    if (key === this.lastViewportSync || (Math.abs((tab.width || 0) - w) < 4 && Math.abs((tab.height || 0) - h) < 4)) {
+    const scale = this.hidpi ? 2.0 : 1.0;
+    const key = `${tab.id}:${w}x${h}@${scale}`;
+    if (
+      key === this.lastViewportSync
+      || (Math.abs((tab.width || 0) - w) < 4 && Math.abs((tab.height || 0) - h) < 4 && Math.abs((tab.scale || 1.0) - scale) < 0.05)
+    ) {
       return;
     }
     this.lastViewportSync = key;
     this.fastRpc(
       "tab.viewport",
-      { tab_id: tab.id, width: w, height: h, mobile: false },
-      ["viewport", String(w), String(h), "--tab", tab.id],
+      { tab_id: tab.id, width: w, height: h, mobile: false, scale },
+      ["viewport", String(w), String(h), "--scale", String(scale), "--tab", tab.id],
+    ).catch(() => {});
+  }
+
+  selectOption(opt, cx) {
+    const menu = this.selectMenu;
+    if (!menu || opt?.disabled) return;
+    this.selectMenu = null;
+    cx.notify();
+    this.fastRpc(
+      "page.select_option",
+      { tab_id: menu.tab_id, select_id: menu.select_id, index: opt.index },
+      ["select", String(opt.index), "--tab", menu.tab_id],
+    ).catch(() => {});
+  }
+
+  dismissSelect(cx) {
+    const menu = this.selectMenu;
+    if (!menu) return;
+    this.selectMenu = null;
+    cx.notify();
+    this.fastRpc(
+      "page.dismiss_select",
+      { tab_id: menu.tab_id },
+      ["dismiss-select", "--tab", menu.tab_id],
     ).catch(() => {});
   }
 
@@ -964,6 +1008,7 @@ export default class HerdrBrowser extends View {
       return true;
     }
     if (key === "escape") {
+      if (this.selectMenu) { this.dismissSelect(cx); cx.stop_propagation?.(); return true; }
       if (this.menuOpen) { this.menuOpen = false; this.submenu = null; cx.stop_propagation?.(); cx.notify(); return true; }
       if (this.modal) { this.modal = null; cx.stop_propagation?.(); cx.notify(); return true; }
       if (this.findOpen) { this.clearFind(cx); cx.stop_propagation?.(); return true; }
@@ -980,12 +1025,12 @@ export default class HerdrBrowser extends View {
       (ctrlOrCmd && ["l", "t", "w", "r", "f", "h"].includes(key))
       || (ctrlOrCmd && mod.shift && key === "c")
       || (mod.alt && (key === "left" || key === "right"))
-      || (key === "escape" && (this.menuOpen || this.modal || this.findOpen || this.drawMode))
+      || (key === "escape" && (this.selectMenu || this.menuOpen || this.modal || this.findOpen || this.drawMode))
     ) {
       return;
     }
     const tab = this.activeTab();
-    if (!tab || this.modal || this.menuOpen || this.drawMode) return;
+    if (!tab || this.modal || this.menuOpen || this.drawMode || this.selectMenu) return;
     if (!ctrlOrCmd && !mod.alt && event.key_char) {
       this.sendKey("text", event.key_char, tab.id);
       return;
@@ -1145,7 +1190,7 @@ export default class HerdrBrowser extends View {
         })
         .on_key_down((event, cx) => this.handleViewportKey(event, cx))
         .on_scroll_wheel((event, cx) => {
-          if (this.drawMode || this.menuOpen || this.modal || !tab) return;
+          if (this.drawMode || this.menuOpen || this.modal || this.selectMenu || !tab) return;
           const pt = this.mapPointer(event) || {
             x: Math.round((tab.width || 1280) / 2),
             y: Math.round((tab.height || 800) / 2),
@@ -1164,6 +1209,10 @@ export default class HerdrBrowser extends View {
           }
         })
         .on_mouse_down("left", (event, cx) => {
+          if (this.selectMenu) {
+            this.dismissSelect(cx);
+            return;
+          }
           if (this.menuOpen) {
             this.menuOpen = false;
             this.submenu = null;
@@ -1188,7 +1237,7 @@ export default class HerdrBrowser extends View {
           }
         })
         .on_mouse_down("right", (event, _cx) => {
-          if (this.menuOpen || this.drawMode) return;
+          if (this.menuOpen || this.drawMode || this.selectMenu) return;
           this.viewportFocus.focus();
           const pt = this.mapPointer(event);
           if (pt && tab) {
@@ -1201,25 +1250,25 @@ export default class HerdrBrowser extends View {
             cx.notify();
             return;
           }
-          if (!this.drawMode && !this.menuOpen && !this.modal && tab) {
+          if (!this.drawMode && !this.menuOpen && !this.modal && !this.selectMenu && tab && event.local_position) {
             if (this.pointerDownInViewport && this.pointerDownPt && !this.pointerDragged && !this.pickingElement) {
               const pt = this.mapPointer(event);
               if (pt && Math.hypot(pt.x - this.pointerDownPt.x, pt.y - this.pointerDownPt.y) >= 8) {
                 this.pointerDragged = true;
                 this.lastMouseMoveAt = Date.now();
+                this.lastMousePt = pt;
                 this.sendMouse("down", this.pointerDownPt, 0, tab.id);
                 this.sendMouseMove(pt, tab.id);
               }
               return;
             }
-            if (this.pickingElement || (this.pointerDownInViewport && this.pointerDragged)) {
-              const now = Date.now();
-              if (now - this.lastMouseMoveAt >= 80) {
-                const pt = this.mapPointer(event);
-                if (pt) {
-                  this.lastMouseMoveAt = now;
-                  this.sendMouseMove(pt, tab.id);
-                }
+            const now = Date.now();
+            if (now - this.lastMouseMoveAt >= 28) {
+              const pt = this.mapPointer(event);
+              if (pt && (!this.lastMousePt || Math.abs(pt.x - this.lastMousePt.x) >= 1 || Math.abs(pt.y - this.lastMousePt.y) >= 1)) {
+                this.lastMouseMoveAt = now;
+                this.lastMousePt = pt;
+                this.sendMouseMove(pt, tab.id);
               }
             }
           }
@@ -1324,7 +1373,45 @@ export default class HerdrBrowser extends View {
               div().text_size(10.5).text_color(t.muted).truncate()
                 .child(`color: ${this.pickedElement.styles.color || ""} | bg: ${this.pickedElement.styles.background || ""}`)
             ))
-        )))
+        ))
+        .when(Boolean(this.selectMenu && this.selectMenu.tab_id === tab?.id), (el) => {
+          const sm = this.selectMenu;
+          const rect = sm.rect || { x: 0, y: 0, w: 180, h: 28 };
+          const box = this.viewSize || { width: 1280, height: 800 };
+          const tabW = tab?.width || 1280;
+          const tabH = tab?.height || 800;
+          const scale = Math.min(box.width / tabW, box.height / tabH) || 1;
+          const leftOffset = (box.width - tabW * scale) / 2;
+          const topOffset = (box.height - tabH * scale) / 2;
+          const options = Array.isArray(sm.options) ? sm.options : [];
+          const menuW = Math.max(180, Math.min(320, Math.round((rect.w || 180) * scale)));
+          const estH = Math.min(260, Math.max(40, options.length * 28 + 12));
+          const rawX = Math.round(leftOffset + (rect.x || 0) * scale);
+          const belowY = Math.round(topOffset + ((rect.y || 0) + (rect.h || 28)) * scale + 2);
+          const aboveY = Math.round(topOffset + (rect.y || 0) * scale - estH - 2);
+          const rawY = belowY + estH <= box.height - 4 || aboveY < 4 ? belowY : aboveY;
+          const menuLeft = Math.max(4, Math.min(Math.max(4, box.width - menuW - 4), rawX));
+          const menuTop = Math.max(4, Math.min(Math.max(4, box.height - estH - 4), rawY));
+          return el.child(
+            v_flex().id("select-menu").absolute().left(menuLeft).top(menuTop).w(menuW).max_h(260).min_h(0).overflow_y_scroll()
+              .p(4).gap(2).rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+              .children(options.map((opt) => {
+                const isSelected = Boolean(opt.selected || opt.index === sm.selected_index);
+                const isDisabled = Boolean(opt.disabled);
+                return Button.new(`sel-opt-${opt.index}`)
+                  .w_full().min_h(26).px(8).py(4).rounded(5)
+                  .bg(isSelected ? t.raised : t.surface)
+                  .disabled(isDisabled)
+                  .opacity(isDisabled ? 0.45 : 1)
+                  .flex().items_center().gap(6)
+                  .on_click((_e, cx) => this.selectOption(opt, cx))
+                  .child(div().w(14).text_size(11).text_color(t.working).child(isSelected ? "✓" : ""))
+                  .child(div().flex_1().text_size(12).text_color(t.foreground).truncate().child(String(opt.label ?? opt.value ?? "")));
+              }))
+          );
+        }))
 
       // Dropdown menu matching screenshots
       .when(this.menuOpen, (el) => el.child(
@@ -1358,6 +1445,12 @@ export default class HerdrBrowser extends View {
           }, t))
           .child(this.menuRow("m-appearance", "sun-moon", "Aparência", `${this.appearance === "system" ? "Sistema" : this.appearance === "light" ? "Claro" : "Escuro"} ›`, (_e, cx) => {
             this.submenu = this.submenu === "appearance" ? null : "appearance";
+            cx.notify();
+          }, t))
+          .child(this.menuRow("m-hidpi", "monitor", "Resolução HiDPI (2x)", this.hidpi ? "✓" : "", (_e, cx) => {
+            this.hidpi = !this.hidpi;
+            this.lastViewportSync = "";
+            this.syncViewportToPane(this.viewSize);
             cx.notify();
           }, t))
           .when(this.submenu === "viewport", (sub) => sub.child(

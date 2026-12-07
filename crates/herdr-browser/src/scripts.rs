@@ -464,6 +464,112 @@ pub const ELEMENT_PICKER_START_JS: &str = r#"
 })();
 "#;
 
+pub const SELECT_HOOK_JS: &str = r#"
+(() => {
+  if (window.__herdrSelectHookInstalled) return;
+  window.__herdrSelectHookInstalled = true;
+  if (!window.__herdrSelectMap) window.__herdrSelectMap = new Map();
+  let seq = 0;
+  let lastPosted = null;
+
+  const getSelectId = (sel) => {
+    for (const [id, el] of window.__herdrSelectMap.entries()) {
+      if (el === sel) return id;
+    }
+    seq += 1;
+    const id = 'sel-' + Date.now() + '-' + seq;
+    window.__herdrSelectMap.set(id, sel);
+    return id;
+  };
+
+  const computeTopRect = (sel) => {
+    const r = sel.getBoundingClientRect();
+    let x = r.left;
+    let y = r.top;
+    let curWin = sel.ownerDocument?.defaultView || window;
+    while (curWin && curWin !== window.top) {
+      try {
+        const frame = curWin.frameElement;
+        if (!frame) break;
+        const fr = frame.getBoundingClientRect();
+        x += fr.left + (frame.clientLeft || 0);
+        y += fr.top + (frame.clientTop || 0);
+        curWin = curWin.parent;
+      } catch (_) {
+        break;
+      }
+    }
+    return { x, y, w: r.width, h: r.height };
+  };
+
+  const onSelectEvent = (e) => {
+    const rawTarget = e.target;
+    if (!rawTarget || typeof rawTarget.closest !== 'function') return;
+    const sel = rawTarget.closest('select');
+    if (!sel || sel.multiple || sel.size > 1 || sel.disabled) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (lastPosted && lastPosted.el === sel && now - lastPosted.ts < 150) {
+      return;
+    }
+    lastPosted = { el: sel, ts: now };
+    const select_id = getSelectId(sel);
+    const rect = computeTopRect(sel);
+    const options = Array.from(sel.options).map((opt, index) => ({
+      index,
+      label: opt.label || opt.textContent || '',
+      value: opt.value ?? '',
+      disabled: !!opt.disabled,
+      selected: !!opt.selected,
+    }));
+    window.webkit?.messageHandlers?.herdrSelect?.postMessage(
+      JSON.stringify({
+        select_id,
+        rect,
+        selected_index: sel.selectedIndex,
+        options,
+      })
+    );
+  };
+
+  document.addEventListener('mousedown', onSelectEvent, true);
+  document.addEventListener('click', onSelectEvent, true);
+})();
+"#;
+
+pub fn select_option_by_id_js(select_id: &str, index: i64) -> anyhow::Result<String> {
+    let escaped_id = serde_json::to_string(select_id)?;
+    Ok(format!(
+        "(() => {{ \
+            const findSelect = (win, id) => {{ \
+                if (!win) return null; \
+                const hit = win.__herdrSelectMap?.get(id); \
+                if (hit && hit.isConnected) return {{ win, sel: hit, map: win.__herdrSelectMap }}; \
+                const doc = win.document; \
+                if (!doc) return null; \
+                const frames = doc.querySelectorAll('iframe, frame'); \
+                for (const f of frames) {{ \
+                    try {{ \
+                        const sub = findSelect(f.contentWindow, id); \
+                        if (sub) return sub; \
+                    }} catch (_) {{}} \
+                }} \
+                return null; \
+            }}; \
+            const found = findSelect(window, {escaped_id}); \
+            if (!found) return false; \
+            const {{ win, sel, map }} = found; \
+            if ({index} < 0 || {index} >= sel.options.length) return false; \
+            sel.selectedIndex = {index}; \
+            const Ev = win.Event || Event; \
+            sel.dispatchEvent(new Ev('input', {{ bubbles: true, composed: true }})); \
+            sel.dispatchEvent(new Ev('change', {{ bubbles: true, composed: true }})); \
+            map.delete({escaped_id}); \
+            return true; \
+        }})()"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +602,18 @@ mod tests {
         assert!(fill_js.contains("HTMLTextAreaElement.prototype"));
         assert!(fill_js.contains("isContentEditable"));
         assert!(fill_js.contains("_valueTracker"));
+    }
+
+    #[test]
+    fn select_hook_intercepts_single_select_and_computes_iframe_rect() {
+        assert!(SELECT_HOOK_JS.contains("herdrSelect"));
+        assert!(SELECT_HOOK_JS.contains("sel.multiple || sel.size > 1"));
+        assert!(SELECT_HOOK_JS.contains("e.preventDefault()"));
+        assert!(SELECT_HOOK_JS.contains("curWin.frameElement"));
+        let apply_js = select_option_by_id_js("sel-1", 2).unwrap();
+        assert!(apply_js.contains("sel.selectedIndex = 2"));
+        assert!(apply_js.contains("'input'"));
+        assert!(apply_js.contains("'change'"));
+        assert!(apply_js.contains("bubbles: true"));
     }
 }

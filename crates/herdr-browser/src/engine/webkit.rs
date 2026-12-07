@@ -1,6 +1,9 @@
 use super::{BrowserEngine, DialogInfo, FindStatus, LoadState, TabInfo, ViewportSpec};
 use crate::cookies_import::{ImportedCookie, validate_cookie};
-use crate::scripts::{CONSOLE_NETWORK_HOOK, ELEMENT_PICKER_START_JS, PASSWORD_DETECTOR};
+use crate::scripts::{
+    CONSOLE_NETWORK_HOOK, ELEMENT_PICKER_START_JS, PASSWORD_DETECTOR, SELECT_HOOK_JS,
+    select_option_by_id_js,
+};
 use crate::storage::UserExtension;
 use anyhow::{Context, Result, bail};
 use gtk::prelude::*;
@@ -71,8 +74,12 @@ struct WebKitTab {
     webview: WebView,
     ucm: UserContentManager,
     state: Rc<RefCell<TabRuntimeState>>,
-    width: u32,
-    height: u32,
+    logical_width: u32,
+    logical_height: u32,
+    phys_width: u32,
+    phys_height: u32,
+    scale: f64,
+    user_zoom: f64,
     mobile: bool,
     shm_path: PathBuf,
     frame_seq: u64,
@@ -81,12 +88,19 @@ struct WebKitTab {
     bgra_buf: Vec<u8>,
 }
 
+fn physical_size(logical_width: u32, logical_height: u32, scale: f64) -> (i32, i32) {
+    let pw = ((logical_width as f64) * scale).round().clamp(240.0, 3840.0) as i32;
+    let ph = ((logical_height as f64) * scale).round().clamp(240.0, 2400.0) as i32;
+    (pw, ph)
+}
+
 #[derive(Clone)]
 struct SignalCtx {
     shm_dir: PathBuf,
     next_id: Rc<Cell<u64>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
+    pending_selects: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_dialogs: Rc<RefCell<Vec<PendingScriptDialog>>>,
     pending_new_tabs: Rc<RefCell<Vec<WebKitTab>>>,
     pending_history: Rc<RefCell<Vec<(String, String, String)>>>,
@@ -103,6 +117,7 @@ pub struct WebKitEngine {
     appearance: String,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
+    pending_selects: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_dialogs: Rc<RefCell<Vec<PendingScriptDialog>>>,
     pending_new_tabs: Rc<RefCell<Vec<WebKitTab>>>,
     pending_history: Rc<RefCell<Vec<(String, String, String)>>>,
@@ -130,6 +145,7 @@ impl WebKitEngine {
             appearance: "system".to_owned(),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
             pending_picks: Rc::new(RefCell::new(Vec::new())),
+            pending_selects: Rc::new(RefCell::new(Vec::new())),
             pending_dialogs: Rc::new(RefCell::new(Vec::new())),
             pending_new_tabs: Rc::new(RefCell::new(Vec::new())),
             pending_history: Rc::new(RefCell::new(Vec::new())),
@@ -142,6 +158,7 @@ impl WebKitEngine {
             next_id: self.next_id.clone(),
             pending_passwords: self.pending_passwords.clone(),
             pending_picks: self.pending_picks.clone(),
+            pending_selects: self.pending_selects.clone(),
             pending_dialogs: self.pending_dialogs.clone(),
             pending_new_tabs: self.pending_new_tabs.clone(),
             pending_history: self.pending_history.clone(),
@@ -238,6 +255,49 @@ impl WebKitEngine {
         std::mem::take(&mut *self.pending_picks.borrow_mut())
     }
 
+    pub fn take_pending_selects(&self) -> Vec<serde_json::Value> {
+        let mut items = std::mem::take(&mut *self.pending_selects.borrow_mut());
+        for item in &mut items {
+            let zoom = item
+                .get("tab_id")
+                .and_then(|v| v.as_str())
+                .and_then(|tid| self.tabs.get(tid))
+                .map(|t| t.user_zoom.max(0.1))
+                .unwrap_or(1.0);
+            if (zoom - 1.0).abs() > f64::EPSILON
+                && let Some(rect) = item.get_mut("rect").and_then(|v| v.as_object_mut())
+            {
+                for k in ["x", "y", "w", "h"] {
+                    if let Some(val) = rect.get(k).and_then(|v| v.as_f64()) {
+                        rect.insert(k.to_owned(), serde_json::json!(val * zoom));
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    pub fn select_option(&mut self, tab_id: &str, select_id: &str, index: i64) -> Result<()> {
+        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        let js = select_option_by_id_js(select_id, index)?;
+        tab.webview
+            .evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
+        self.pending_selects
+            .borrow_mut()
+            .retain(|s| s.get("tab_id").and_then(|v| v.as_str()) != Some(tab_id));
+        Ok(())
+    }
+
+    pub fn dismiss_select(&mut self, tab_id: &str) -> Result<()> {
+        if !self.tabs.contains_key(tab_id) {
+            bail!("tab not found: {tab_id}");
+        }
+        self.pending_selects
+            .borrow_mut()
+            .retain(|s| s.get("tab_id").and_then(|v| v.as_str()) != Some(tab_id));
+        Ok(())
+    }
+
     pub fn take_pending_passwords(&self) -> Vec<serde_json::Value> {
         self.pending_passwords.borrow().clone()
     }
@@ -329,12 +389,12 @@ impl WebKitEngine {
                 let rowstride = pixbuf.rowstride() as usize;
                 let src = unsafe { pixbuf.pixels() };
                 let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
-                let step = (src.len() / 4096).max(1);
+                let step = (src.len() / 2048).max(1) | 1;
                 for &b in src.iter().step_by(step) {
                     sig ^= b as u64;
                     sig = sig.wrapping_mul(0x100000001b3);
                 }
-                if sig == tab.last_frame_sig && w == tab.width && h == tab.height && tab.frame_seq > 0 {
+                if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                     continue;
                 }
                 let needed = (w as usize) * (h as usize) * 4;
@@ -342,18 +402,27 @@ impl WebKitEngine {
                     tab.bgra_buf.resize(needed, 0);
                 }
                 let row_bytes = w as usize * channels;
-                for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
-                    let src_row = &src[y * rowstride..y * rowstride + row_bytes];
-                    for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
-                        dst[0] = px[2];
-                        dst[1] = px[1];
-                        dst[2] = px[0];
-                        dst[3] = if channels >= 4 { px[3] } else { 255 };
+                if channels == 4 {
+                    for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
+                        let src_row = &src[y * rowstride..y * rowstride + row_bytes];
+                        for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                            dst.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+                        }
+                    }
+                } else {
+                    for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
+                        let src_row = &src[y * rowstride..y * rowstride + row_bytes];
+                        for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
+                            dst[0] = px[2];
+                            dst[1] = px[1];
+                            dst[2] = px[0];
+                            dst[3] = 255;
+                        }
                     }
                 }
                 if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
-                    tab.width = w;
-                    tab.height = h;
+                    tab.phys_width = w;
+                    tab.phys_height = h;
                     tab.last_frame_sig = sig;
                     tab.frame_seq = tab.frame_seq.wrapping_add(1);
                 }
@@ -380,7 +449,7 @@ impl WebKitEngine {
     }
 
     fn install_builtin_scripts(ucm: &UserContentManager) {
-        for source in [CONSOLE_NETWORK_HOOK, PASSWORD_DETECTOR] {
+        for source in [CONSOLE_NETWORK_HOOK, PASSWORD_DETECTOR, SELECT_HOOK_JS] {
             let script = UserScript::new(
                 source,
                 UserContentInjectedFrames::AllFrames,
@@ -429,6 +498,23 @@ impl WebKitEngine {
                 }
             }
         });
+
+        let sel_queue = ctx.pending_selects.clone();
+        let tid_sel = tab_id.to_owned();
+        ucm.register_script_message_handler("herdrSelect");
+        ucm.connect_script_message_received(Some("herdrSelect"), move |_, res| {
+            if let Some(val) = res.js_value() {
+                let s = val.to_string();
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(s.as_str()) {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("tab_id".to_owned(), serde_json::json!(tid_sel));
+                    }
+                    let mut queue = sel_queue.borrow_mut();
+                    queue.retain(|item| item.get("tab_id").and_then(|v| v.as_str()) != Some(&tid_sel));
+                    queue.push(parsed);
+                }
+            }
+        });
     }
 
     fn apply_webview_settings(webview: &WebView) {
@@ -448,19 +534,33 @@ impl WebKitEngine {
         webview: WebView,
         ucm: UserContentManager,
         initial_url: &str,
-        width: u32,
-        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f64,
         ctx: &SignalCtx,
     ) -> WebKitTab {
         Self::apply_webview_settings(&webview);
+        let scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 2.0 };
+        let user_zoom = 1.0_f64;
+        let (pw, ph) = physical_size(logical_width, logical_height, scale);
+        webview.set_zoom_level(user_zoom * scale);
 
         let window = gtk::OffscreenWindow::new();
-        window.set_default_size(width as i32, height as i32);
+        window.set_default_size(pw, ph);
         window.add(&webview);
         window.show_all();
 
         let state = Rc::new(RefCell::new(TabRuntimeState::new(initial_url)));
-        Self::wire_webview_signals(&id, &profile_id, &webview, &state, width, height, ctx);
+        Self::wire_webview_signals(
+            &id,
+            &profile_id,
+            &webview,
+            &state,
+            logical_width,
+            logical_height,
+            scale,
+            ctx,
+        );
 
         let shm_path = ctx
             .shm_dir
@@ -472,8 +572,12 @@ impl WebKitEngine {
             webview,
             ucm,
             state,
-            width,
-            height,
+            logical_width,
+            logical_height,
+            phys_width: pw as u32,
+            phys_height: ph as u32,
+            scale,
+            user_zoom,
             mobile: false,
             shm_path,
             frame_seq: 0,
@@ -488,8 +592,9 @@ impl WebKitEngine {
         profile_id: &str,
         webview: &WebView,
         state: &Rc<RefCell<TabRuntimeState>>,
-        width: u32,
-        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f64,
         ctx: &SignalCtx,
     ) {
         // Track load lifecycle, URL/title, back/forward state, and history on Finished.
@@ -567,8 +672,9 @@ impl WebKitEngine {
                 child_wv,
                 child_ucm,
                 &req_url,
-                width,
-                height,
+                logical_width,
+                logical_height,
+                scale,
                 &create_ctx,
             );
             create_ctx.pending_new_tabs.borrow_mut().push(child_tab);
@@ -650,9 +756,10 @@ impl WebKitEngine {
             can_go_forward: st.can_go_forward,
             is_loading: st.is_loading,
             active: self.active_tab_id.as_deref() == Some(tab.id.as_str()),
-            zoom: tab.webview.zoom_level(),
-            width: tab.width,
-            height: tab.height,
+            zoom: tab.user_zoom,
+            width: tab.logical_width,
+            height: tab.logical_height,
+            scale: tab.scale,
             shm_path: tab.shm_path.to_string_lossy().into_owned(),
             frame_seq: tab.frame_seq,
         }
@@ -693,6 +800,7 @@ impl BrowserEngine for WebKitEngine {
             url,
             1280,
             800,
+            2.0,
             &sig_ctx,
         );
 
@@ -720,6 +828,9 @@ impl BrowserEngine for WebKitEngine {
                 }
             }
         }
+        self.pending_selects
+            .borrow_mut()
+            .retain(|s| s.get("tab_id").and_then(|v| v.as_str()) != Some(tab_id));
         self.tab_order.retain(|id| id != tab_id);
         if let Some(tab) = self.tabs.remove(tab_id) {
             let _ = std::fs::remove_file(&tab.shm_path);
@@ -784,17 +895,25 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn set_zoom(&mut self, tab_id: &str, zoom: f64) -> Result<()> {
-        let tab = self.tabs.get(tab_id).context("tab not found")?;
-        tab.webview.set_zoom_level(zoom.clamp(0.25, 4.0));
+        let tab = self.tabs.get_mut(tab_id).context("tab not found")?;
+        tab.user_zoom = if zoom.is_finite() { zoom.clamp(0.25, 4.0) } else { 1.0 };
+        tab.webview.set_zoom_level(tab.user_zoom * tab.scale);
         Ok(())
     }
 
     fn set_viewport(&mut self, tab_id: &str, spec: ViewportSpec) -> Result<()> {
         let tab = self.tabs.get_mut(tab_id).context("tab not found")?;
-        tab.width = spec.width.clamp(240, 3840);
-        tab.height = spec.height.clamp(240, 2160);
+        tab.logical_width = spec.width.clamp(240, 3840);
+        tab.logical_height = spec.height.clamp(240, 2400);
+        tab.scale = if spec.scale.is_finite() {
+            spec.scale.clamp(1.0, 3.0)
+        } else {
+            2.0
+        };
         tab.mobile = spec.mobile;
-        tab.window.resize(tab.width as i32, tab.height as i32);
+        let (pw, ph) = physical_size(tab.logical_width, tab.logical_height, tab.scale);
+        tab.window.resize(pw, ph);
+        tab.webview.set_zoom_level(tab.user_zoom * tab.scale);
         if let Some(settings) = WebViewExt::settings(&tab.webview) {
             if spec.mobile {
                 settings.set_user_agent(Some(
@@ -989,7 +1108,7 @@ impl BrowserEngine for WebKitEngine {
     fn mouse_event(&mut self, tab_id: &str, kind: &str, x: f64, y: f64, button: u32) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
-        let Some(js) = build_mouse_event_js(kind, x, y, tab.webview.zoom_level(), button) else {
+        let Some(js) = build_mouse_event_js(kind, x, y, tab.user_zoom, button) else {
             return Ok(());
         };
         tab.webview
@@ -1000,7 +1119,7 @@ impl BrowserEngine for WebKitEngine {
     fn scroll_event(&mut self, tab_id: &str, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
-        let Some(js) = build_scroll_event_js(x, y, dx, dy, tab.webview.zoom_level()) else {
+        let Some(js) = build_scroll_event_js(x, y, dx, dy, tab.user_zoom) else {
             return Ok(());
         };
         tab.webview
@@ -1123,7 +1242,7 @@ fn build_mouse_event_js(kind: &str, x: f64, y: f64, zoom: f64, button: u32) -> O
             "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} if (window.__herdrPickerActive) {{ const pe = document.elementFromPoint({cx}, {cy}); if (pe) pe.dispatchEvent(new MouseEvent('click', {{ clientX: {cx}, clientY: {cy}, button: {button}, buttons: 0, bubbles: true, cancelable: true, composed: true, view: window }})); return; }} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const doc = hit.doc; const win = doc.defaultView || window; const hx = hit.x; const hy = hit.y; const target = hit.el.closest?.('a,button,input,select,textarea,label,summary,[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],[role=\"checkbox\"],[role=\"radio\"],[onclick]') || hit.el; const downButtons = {button} === 2 ? 2 : {button} === 1 ? 4 : 1; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hx, clientY: hy, button: {button} }}; if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerover', {{ ...common, buttons: downButtons }})); }} target.dispatchEvent(new win.MouseEvent('mouseover', {{ ...common, buttons: downButtons }})); if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerdown', {{ ...common, buttons: downButtons }})); }} const mdOk = target.dispatchEvent(new win.MouseEvent('mousedown', {{ ...common, buttons: downButtons }})); if (mdOk && doc.activeElement !== target) {{ try {{ target.focus?.({{ preventScroll: true }}); }} catch (_) {{}} }} if (target.isContentEditable && doc.caretRangeFromPoint) {{ try {{ const range = doc.caretRangeFromPoint(hx, hy); if (range) {{ const sel = win.getSelection?.(); sel?.removeAllRanges(); sel?.addRange(range); }} }} catch (_) {{}} }} if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerup', {{ ...common, buttons: 0 }})); }} target.dispatchEvent(new win.MouseEvent('mouseup', {{ ...common, buttons: 0 }})); if ({button} === 2) {{ target.dispatchEvent(new win.MouseEvent('contextmenu', {{ ...common, buttons: 0 }})); }} else if ({button} === 1) {{ target.dispatchEvent(new win.MouseEvent('auxclick', {{ ...common, buttons: 0 }})); }} else if (typeof target.click === 'function') {{ target.click(); }} else {{ target.dispatchEvent(new win.MouseEvent('click', {{ ...common, buttons: 0 }})); }} }})()"
         ),
         "move" => format!(
-            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} if (window.__herdrPickerActive) {{ const pe = document.elementFromPoint({cx}, {cy}); if (pe) pe.dispatchEvent(new MouseEvent('mousemove', {{ clientX: {cx}, clientY: {cy}, bubbles: true, cancelable: true, composed: true, view: window }})); return; }} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const win = hit.doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: 0, buttons: 0 }}; if (typeof win.PointerEvent === 'function') {{ hit.el.dispatchEvent(new win.PointerEvent('pointermove', common)); }} hit.el.dispatchEvent(new win.MouseEvent('mousemove', common)); }})()"
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} if (window.__herdrPickerActive) {{ const pe = document.elementFromPoint({cx}, {cy}); if (pe) pe.dispatchEvent(new MouseEvent('mousemove', {{ clientX: {cx}, clientY: {cy}, bubbles: true, cancelable: true, composed: true, view: window }})); return; }} const hit = deepElementFromPoint({cx}, {cy}); const prev = window.__herdrLastHoverEl; const next = hit ? hit.el : null; if (prev && prev !== next && prev.isConnected) {{ const pWin = prev.ownerDocument?.defaultView || window; const outCommon = {{ bubbles: true, cancelable: true, composed: true, view: pWin, clientX: hit ? hit.x : {cx}, clientY: hit ? hit.y : {cy}, button: 0, buttons: 0, relatedTarget: next }}; if (typeof pWin.PointerEvent === 'function') {{ prev.dispatchEvent(new pWin.PointerEvent('pointerout', outCommon)); }} prev.dispatchEvent(new pWin.MouseEvent('mouseout', outCommon)); }} window.__herdrLastHoverEl = next; if (!hit) return; const win = hit.doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: 0, buttons: 0 }}; if (prev !== next) {{ const overCommon = {{ ...common, relatedTarget: prev && prev.isConnected ? prev : null }}; if (typeof win.PointerEvent === 'function') {{ next.dispatchEvent(new win.PointerEvent('pointerover', overCommon)); }} next.dispatchEvent(new win.MouseEvent('mouseover', overCommon)); }} if (typeof win.PointerEvent === 'function') {{ next.dispatchEvent(new win.PointerEvent('pointermove', common)); }} next.dispatchEvent(new win.MouseEvent('mousemove', common)); }})()"
         ),
         "down" => format!(
             "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const doc = hit.doc; const win = doc.defaultView || window; const downButtons = {button} === 2 ? 2 : {button} === 1 ? 4 : 1; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: {button}, buttons: downButtons }}; if (typeof win.PointerEvent === 'function') {{ hit.el.dispatchEvent(new win.PointerEvent('pointerdown', common)); }} const mdOk = hit.el.dispatchEvent(new win.MouseEvent('mousedown', common)); if (mdOk) {{ const focusTarget = hit.el.closest?.('a,button,input,select,textarea,label,summary,[tabindex],[contenteditable]') || hit.el; if (doc.activeElement !== focusTarget) {{ try {{ focusTarget.focus?.({{ preventScroll: true }}); }} catch (_) {{}} }} }} if ({button} === 2) {{ hit.el.dispatchEvent(new win.MouseEvent('contextmenu', {{ ...common, buttons: 0 }})); }} }})()"
@@ -1303,7 +1422,18 @@ mod tests {
 
         let move_js = build_mouse_event_js("move", 100.0, 50.0, 2.0, 0).unwrap();
         assert!(move_js.contains("deepElementFromPoint(50, 25)"));
+        assert!(move_js.contains("__herdrLastHoverEl"));
+        assert!(move_js.contains("pointerout"));
+        assert!(move_js.contains("mouseout"));
+        assert!(move_js.contains("pointerover"));
+        assert!(move_js.contains("mouseover"));
+        assert!(move_js.contains("relatedTarget"));
         assert!(move_js.contains("pointermove"));
+
+        let (pw, ph) = physical_size(1280, 800, 2.0);
+        assert_eq!((pw, ph), (2560, 1600));
+        let (cw, ch) = physical_size(2560, 1600, 2.0);
+        assert_eq!((cw, ch), (3840, 2400));
 
         let scroll = build_scroll_event_js(200.0, 100.0, 0.0, 120.0, 2.0).unwrap();
         assert!(scroll.contains("deepElementFromPoint(100, 50)"));
