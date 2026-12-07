@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+
+pub const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
@@ -100,13 +102,20 @@ pub fn send_rpc_with_timeout(
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).or_else(|_| {
         spawn_daemon().map_err(std::io::Error::other)?;
-        for _ in 0..40 {
+        // Cold GTK/WebKit start can take seconds; retry with backoff up to the request timeout (cap 10s).
+        let deadline = std::time::Instant::now()
+            + timeout.min(Duration::from_secs(10)).max(Duration::from_millis(500));
+        let mut delay = Duration::from_millis(50);
+        loop {
             if let Ok(s) = UnixStream::connect(&path) {
                 return Ok(s);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if std::time::Instant::now() >= deadline {
+                return UnixStream::connect(&path);
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(500));
         }
-        UnixStream::connect(&path)
     })?;
     stream.set_read_timeout(Some(timeout))?;
     let req = RpcRequest {
@@ -115,11 +124,16 @@ pub fn send_rpc_with_timeout(
         params,
     };
     let line = serde_json::to_string(&req)? + "\n";
+    anyhow::ensure!(line.len() <= MAX_RPC_BYTES, "RPC request exceeds 8MiB cap");
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    reader.read_line(&mut reply)?;
+    reader
+        .by_ref()
+        .take(MAX_RPC_BYTES as u64 + 1)
+        .read_line(&mut reply)?;
+    anyhow::ensure!(reply.len() <= MAX_RPC_BYTES, "RPC reply exceeds 8MiB cap");
     let resp: RpcResponse = serde_json::from_str(&reply).context("invalid RPC reply")?;
     if resp.ok {
         Ok(resp.result.unwrap_or(serde_json::Value::Null))
@@ -130,14 +144,26 @@ pub fn send_rpc_with_timeout(
 
 fn spawn_daemon() -> Result<()> {
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .arg("daemon")
+    let state_dir = crate::storage::default_state_dir();
+    let _ = std::fs::create_dir_all(&state_dir);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state_dir.join("daemon.log"));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
         .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
         .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("spawning herdr-browser daemon")?;
+        .stdout(std::process::Stdio::null());
+    match log {
+        Ok(file) => {
+            cmd.stderr(std::process::Stdio::from(file));
+        }
+        Err(_) => {
+            cmd.stderr(std::process::Stdio::null());
+        }
+    }
+    cmd.spawn().context("spawning herdr-browser daemon")?;
     Ok(())
 }

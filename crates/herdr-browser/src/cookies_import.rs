@@ -132,6 +132,7 @@ pub fn validate_cookie(cookie: &ImportedCookie) -> bool {
         && !cookie.path.contains(['\n', '\r', '\0'])
         && !cookie.name.is_empty()
         && !cookie.name.contains(['\n', '\r', '\0', ';', '='])
+        && !cookie.value.contains(['\n', '\r', '\0', ';'])
 }
 
 #[cfg(test)]

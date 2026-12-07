@@ -15,13 +15,34 @@ use herdr_browser::storage::{BrowserSettings, BrowserStore, UserExtension, defau
 use herdr_browser::vault::{find_credentials, save_credential};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_shutdown_signal(sig: libc::c_int) {
+    SHUTDOWN_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_shutdown_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_shutdown_signal as *const () as libc::sighandler_t);
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "herdr-browser", version, about = "Native Chromium-free Rust browser for Herdr")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Ask the running daemon to shut down
+    Shutdown,
 }
 
 #[derive(Subcommand)]
@@ -43,7 +64,10 @@ enum DialogCmd {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run background WebKitGTK browser daemon (used by herdr-app & CLI)
-    Daemon,
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCmd>,
+    },
     /// Open URL in a tab (starts daemon automatically)
     Open {
         url: String,
@@ -169,6 +193,18 @@ enum Cmd {
         tab: Option<String>,
         #[arg(long)]
         expect_url: Option<String>,
+    },
+    /// Dismiss the pending select menu for a tab
+    DismissSelect {
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Choose an option by index in a pending select menu
+    SelectOption {
+        select_id: String,
+        index: usize,
+        #[arg(long)]
+        tab: Option<String>,
     },
     /// Check a checkbox, radio, or ARIA switch/checkbox
     Check {
@@ -398,18 +434,40 @@ fn read_text_arg(positional: Option<String>, flag: Option<String>, from_stdin: b
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Daemon => {
-            if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
-                let exe = std::env::current_exe()?;
-                let status = std::process::Command::new(exe)
-                    .arg("daemon")
-                    .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
-                    .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-                    .status()?;
-                std::process::exit(status.code().unwrap_or(1));
+        Cmd::Daemon { action } => match action {
+            Some(DaemonCmd::Shutdown) => {
+                let res = send_rpc("daemon.shutdown", json!({}))?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
             }
-            run_daemon()
-        }
+            None => {
+                if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+                    install_signal_handlers();
+                    let exe = std::env::current_exe()?;
+                    let mut child = std::process::Command::new(exe)
+                        .arg("daemon")
+                        .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+                        .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+                        .stdin(std::process::Stdio::null())
+                        .spawn()?;
+                    loop {
+                        if let Some(status) = child.try_wait()? {
+                            std::process::exit(status.code().unwrap_or(1));
+                        }
+                        let sig = SHUTDOWN_SIGNAL.load(Ordering::SeqCst);
+                        if sig != 0 {
+                            unsafe {
+                                libc::kill(child.id() as i32, libc::SIGTERM);
+                            }
+                            let _ = child.wait();
+                            std::process::exit(128 + sig);
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                run_daemon()
+            }
+        },
         Cmd::AgentHelp => {
             print_agent_help();
             Ok(())
@@ -529,6 +587,19 @@ fn main() -> Result<()> {
         Cmd::Select { target, value, value_flag, tab, expect_url } => {
             let val = value.or(value_flag).context("option value required")?;
             let res = send_rpc("page.select", json!({ "tab_id": tab, "target": target, "value": val, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::DismissSelect { tab } => {
+            let res = send_rpc("page.dismiss_select", json!({ "tab_id": tab }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::SelectOption { select_id, index, tab } => {
+            let res = send_rpc(
+                "page.select_option",
+                json!({ "tab_id": tab, "select_id": select_id, "index": index }),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -889,7 +960,123 @@ fn nav_summary(engine: &WebKitEngine, tab_id: &str) -> Result<serde_json::Value>
 
 fn flush_history(engine: &WebKitEngine, store: &BrowserStore) {
     for (profile_id, url, title) in engine.take_finished_history() {
-        let _ = store.record_history(&profile_id, &url, &title);
+        if let Err(e) = store.record_history(&profile_id, &url, &title) {
+            eprintln!("herdr-browser: record_history failed: {e:#}");
+        }
+    }
+}
+
+fn read_request_line(
+    stream: &UnixStream,
+    engine: &mut WebKitEngine,
+    store: &BrowserStore,
+) -> Option<String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = (herdr_browser::ipc::MAX_RPC_BYTES + 1).saturating_sub(line.len()) as u64;
+        let mut chunk = String::new();
+        match reader.by_ref().take(remaining).read_line(&mut chunk) {
+            Ok(0) => break,
+            Ok(_) => {
+                let complete = chunk.ends_with('\n');
+                line.push_str(&chunk);
+                if complete || line.len() > herdr_browser::ipc::MAX_RPC_BYTES {
+                    break;
+                }
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                engine.pump_events();
+                flush_history(engine, store);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if line.trim().is_empty() {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+fn write_resp(stream: &mut UnixStream, resp: &RpcResponse) {
+    if let Ok(out) = serde_json::to_string(resp) {
+        let _ = stream.write_all(out.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+    }
+}
+
+fn respond_to_line(
+    line: &str,
+    engine: &mut WebKitEngine,
+    store: &BrowserStore,
+    deltas: &mut DeltaTracker,
+    listener: &UnixListener,
+    pending: &mut Vec<(UnixStream, String)>,
+) -> (RpcResponse, bool, bool) {
+    match serde_json::from_str::<RpcRequest>(line) {
+        Ok(req) => {
+            let active = !matches!(
+                req.method.as_str(),
+                "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+            );
+            let is_shutdown = req.method == "daemon.shutdown";
+            (
+                handle_rpc(&req, engine, store, deltas, listener, pending),
+                active,
+                is_shutdown,
+            )
+        }
+        Err(e) => (
+            RpcResponse {
+                id: 0,
+                ok: false,
+                result: None,
+                error: Some(format!("bad json: {e}")),
+            },
+            true,
+            false,
+        ),
+    }
+}
+
+fn drain_pending_readonly(
+    listener: &UnixListener,
+    pending: &mut Vec<(UnixStream, String)>,
+    engine: &mut WebKitEngine,
+    store: &BrowserStore,
+    deltas: &mut DeltaTracker,
+) {
+    while let Ok((mut stream, _)) = listener.accept() {
+        if !herdr_browser::ipc::peer_is_same_user(&stream) {
+            continue;
+        }
+        let Some(line) = read_request_line(&stream, engine, store) else {
+            continue;
+        };
+        match serde_json::from_str::<RpcRequest>(&line) {
+            Ok(req)
+                if matches!(
+                    req.method.as_str(),
+                    "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+                ) =>
+            {
+                let resp = handle_rpc(&req, engine, store, deltas, listener, pending);
+                write_resp(&mut stream, &resp);
+            }
+            _ => pending.push((stream, line)),
+        }
     }
 }
 
@@ -899,13 +1086,30 @@ fn run_daemon() -> Result<()> {
     let store = BrowserStore::open(&base_dir)?;
     let mut deltas = DeltaTracker::new();
     let listener = bind_listener()?;
+    install_signal_handlers();
+    let mut pending: Vec<(UnixStream, String)> = Vec::new();
+    let mut shutdown = false;
 
     let settings = store.get_settings().unwrap_or_default();
-    let _ = engine.set_appearance(&settings.appearance);
+    if let Err(e) = engine.set_appearance(&settings.appearance) {
+        eprintln!("herdr-browser: set_appearance failed: {e:#}");
+    }
 
     let mut last_capture = Instant::now();
     let mut last_activity_at = Instant::now();
     loop {
+        if shutdown || SHUTDOWN_SIGNAL.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        if !pending.is_empty() {
+            let (mut stream, line) = pending.remove(0);
+            let (resp, _active, is_shutdown) =
+                respond_to_line(&line, &mut engine, &store, &mut deltas, &listener, &mut pending);
+            write_resp(&mut stream, &resp);
+            if is_shutdown {
+                shutdown = true;
+            }
+        }
         engine.pump_events();
         flush_history(&engine, &store);
         let mut handled = false;
@@ -914,36 +1118,28 @@ fn run_daemon() -> Result<()> {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
                 continue;
             }
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+            if let Some(line) = read_request_line(&stream, &mut engine, &store) {
                 handled = true;
-                let resp = match serde_json::from_str::<RpcRequest>(&line) {
-                    Ok(req) => {
-                        if !matches!(
-                            req.method.as_str(),
-                            "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
-                        ) {
-                            active_rpc = true;
-                        }
-                        handle_rpc(&req, &mut engine, &store, &mut deltas)
-                    }
-                    Err(e) => {
-                        active_rpc = true;
-                        RpcResponse {
-                            id: 0,
-                            ok: false,
-                            result: None,
-                            error: Some(format!("bad json: {e}")),
-                        }
-                    }
-                };
-                if let Ok(out) = serde_json::to_string(&resp) {
-                    let _ = stream.write_all(out.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
+                if line.len() > herdr_browser::ipc::MAX_RPC_BYTES {
+                    let resp = RpcResponse {
+                        id: 0,
+                        ok: false,
+                        result: None,
+                        error: Some("request exceeds 8MiB cap".to_owned()),
+                    };
+                    write_resp(&mut stream, &resp);
+                    active_rpc = true;
+                    continue;
+                }
+                let (resp, active, is_shutdown) =
+                    respond_to_line(&line, &mut engine, &store, &mut deltas, &listener, &mut pending);
+                if active {
+                    active_rpc = true;
+                }
+                write_resp(&mut stream, &resp);
+                if is_shutdown {
+                    shutdown = true;
+                    break;
                 }
             }
         }
@@ -972,6 +1168,8 @@ fn run_daemon() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(4));
     }
+    let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
+    Ok(())
 }
 
 fn handle_rpc(
@@ -979,8 +1177,10 @@ fn handle_rpc(
     engine: &mut WebKitEngine,
     store: &BrowserStore,
     deltas: &mut DeltaTracker,
+    listener: &UnixListener,
+    pending: &mut Vec<(UnixStream, String)>,
 ) -> RpcResponse {
-    let res = dispatch_rpc(&req.method, &req.params, engine, store, deltas);
+    let res = dispatch_rpc(&req.method, &req.params, engine, store, deltas, listener, pending);
     match res {
         Ok(val) => RpcResponse {
             id: req.id,
@@ -1003,18 +1203,33 @@ fn dispatch_rpc(
     engine: &mut WebKitEngine,
     store: &BrowserStore,
     deltas: &mut DeltaTracker,
+    listener: &UnixListener,
+    pending: &mut Vec<(UnixStream, String)>,
 ) -> Result<serde_json::Value> {
     match method {
         "tab.create" => {
             let profile = p.get("profile_id").and_then(|v| v.as_str()).unwrap_or("default");
+            anyhow::ensure!(
+                herdr_browser::storage::is_valid_profile_id(profile),
+                "invalid profile id"
+            );
+            anyhow::ensure!(store.profile_exists(profile)?, "profile not found: {profile}");
             let url = p.get("url").and_then(|v| v.as_str()).unwrap_or("https://www.google.com");
             let tab = engine.create_tab(profile, url)?;
-            if let Ok(exts) = store.list_extensions(profile) {
-                let _ = engine.apply_extensions(&tab.id, &exts);
+            let ext_error = match store.list_extensions(profile) {
+                Ok(exts) => engine.apply_extensions(&tab.id, &exts).err().map(|e| format!("{e:#}")),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(err) = &ext_error {
+                eprintln!("herdr-browser: apply_extensions failed: {err}");
             }
             engine.pump_events();
             flush_history(engine, store);
-            Ok(serde_json::to_value(tab)?)
+            let mut val = serde_json::to_value(tab)?;
+            if let Some(err) = ext_error {
+                val["extensions_error"] = json!(err);
+            }
+            Ok(val)
         }
         "tab.list" => Ok(serde_json::to_value(engine.list_tabs())?),
         "tab.activate" => {
@@ -1181,6 +1396,8 @@ fn dispatch_rpc(
                 if Instant::now() >= deadline {
                     bail!("browser_wait_timeout: timed out after {timeout_ms}ms");
                 }
+                engine.capture_frames();
+                drain_pending_readonly(listener, pending, engine, store, deltas);
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
@@ -1436,7 +1653,80 @@ fn dispatch_rpc(
             anyhow::ensure!(bytes.len() >= 8, "invalid frame buffer");
             let w = u32::from_le_bytes(bytes[0..4].try_into()?);
             let h = u32::from_le_bytes(bytes[4..8].try_into()?);
-            let bgra = &bytes[8..];
+            let expected_len = 8usize
+                .checked_add(
+                    (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .context("frame size overflow")?,
+                )
+                .context("frame size overflow")?;
+            anyhow::ensure!(
+                bytes.len() == expected_len,
+                "invalid frame buffer length {} (expected {})",
+                bytes.len(),
+                expected_len
+            );
+            let mut bgra = bytes[8..].to_vec();
+            if let Some(strokes) = p.get("strokes").and_then(|v| v.as_array()) {
+                if !strokes.is_empty() {
+                    match gtk::cairo::ImageSurface::create_for_data(
+                        bgra,
+                        gtk::cairo::Format::ARgb32,
+                        w as i32,
+                        h as i32,
+                        (w * 4) as i32,
+                    ) {
+                        Ok(surf) => {
+                            {
+                                if let Ok(cr) = gtk::cairo::Context::new(&surf) {
+                                    cr.set_source_rgb(0.937, 0.267, 0.267);
+                                    cr.set_line_width(4.0);
+                                    cr.set_line_cap(gtk::cairo::LineCap::Round);
+                                    cr.set_line_join(gtk::cairo::LineJoin::Round);
+                                    let mut total_points = 0usize;
+                                    for stroke in strokes.iter().take(500) {
+                                        let Some(pts) = stroke.as_array() else { continue };
+                                        let mut first = true;
+                                        let mut first_xy = (0.0f64, 0.0f64);
+                                        let mut stroke_points = 0usize;
+                                        for pt in pts {
+                                            if total_points >= 10000 { break; }
+                                            total_points += 1;
+                                            stroke_points += 1;
+                                            let Some(nx) = pt.get("x").and_then(|v| v.as_f64()) else { continue };
+                                            let Some(ny) = pt.get("y").and_then(|v| v.as_f64()) else { continue };
+                                            let px = nx.clamp(0.0, 1.0) * (w as f64);
+                                            let py = ny.clamp(0.0, 1.0) * (h as f64);
+                                            if first {
+                                                cr.move_to(px, py);
+                                                first_xy = (px, py);
+                                                first = false;
+                                            } else {
+                                                cr.line_to(px, py);
+                                            }
+                                        }
+                                        if !first {
+                                            if stroke_points == 1 {
+                                                cr.line_to(first_xy.0, first_xy.1);
+                                            }
+                                            let _ = cr.stroke();
+                                        }
+                                    }
+                                }
+                            }
+                            surf.flush();
+                            match surf.take_data() {
+                                Ok(d) => bgra = d.to_vec(),
+                                Err(e) => anyhow::bail!("screenshot surface data unavailable: {e:?}"),
+                            }
+                        }
+                        Err(_) => {
+                            bgra = bytes[8..].to_vec();
+                        }
+                    }
+                }
+            }
             let mut rgba = Vec::with_capacity(bgra.len());
             for px in bgra.chunks_exact(4) {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
@@ -1478,6 +1768,12 @@ fn dispatch_rpc(
         }
         "cookies.import" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            if let Some(n) = p.get("netscape").and_then(|v| v.as_str()) {
+                anyhow::ensure!(
+                    n.len() <= herdr_browser::ipc::MAX_RPC_BYTES,
+                    "cookies import exceeds 8MiB cap"
+                );
+            }
             let domain = p.get("domain").and_then(|v| v.as_str());
             let cookies = if let Some(netscape) = p.get("netscape").and_then(|v| v.as_str()) {
                 parse_netscape_cookies(netscape, domain)
@@ -1496,24 +1792,48 @@ fn dispatch_rpc(
         "extensions.upsert" => {
             let ext: UserExtension = serde_json::from_value(p.clone())?;
             store.upsert_extension(&ext)?;
-            if let Ok(exts) = store.list_extensions(&ext.profile_id) {
-                for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == ext.profile_id) {
-                    let _ = engine.apply_extensions(&tab.id, &exts);
+            let mut ext_error: Option<String> = None;
+            match store.list_extensions(&ext.profile_id) {
+                Ok(exts) => {
+                    for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == ext.profile_id) {
+                        if ext_error.is_none() {
+                            if let Err(e) = engine.apply_extensions(&tab.id, &exts) {
+                                eprintln!("herdr-browser: apply_extensions failed: {e:#}");
+                                ext_error = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("herdr-browser: list_extensions failed: {e:#}");
+                    ext_error = Some(format!("{e:#}"));
                 }
             }
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "extensions_error": ext_error }))
         }
         "extensions.toggle" => {
             let id = p.get("id").and_then(|v| v.as_str()).context("id required")?;
             let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             let profile = p.get("profile_id").and_then(|v| v.as_str()).unwrap_or("default");
             store.set_extension_enabled(id, enabled)?;
-            if let Ok(exts) = store.list_extensions(profile) {
-                for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == profile) {
-                    let _ = engine.apply_extensions(&tab.id, &exts);
+            let mut ext_error: Option<String> = None;
+            match store.list_extensions(profile) {
+                Ok(exts) => {
+                    for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == profile) {
+                        if ext_error.is_none() {
+                            if let Err(e) = engine.apply_extensions(&tab.id, &exts) {
+                                eprintln!("herdr-browser: apply_extensions failed: {e:#}");
+                                ext_error = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("herdr-browser: list_extensions failed: {e:#}");
+                    ext_error = Some(format!("{e:#}"));
                 }
             }
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "extensions_error": ext_error }))
         }
         "passwords.save" => {
             let origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
@@ -1526,6 +1846,7 @@ fn dispatch_rpc(
             let origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
             Ok(serde_json::to_value(find_credentials(origin)?)?)
         }
+        "daemon.shutdown" => Ok(json!({ "ok": true })),
         "settings.get" => Ok(serde_json::to_value(store.get_settings()?)?),
         "settings.set" => {
             let settings: BrowserSettings = serde_json::from_value(p.clone())?;

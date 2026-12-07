@@ -412,8 +412,18 @@ pub const ELEMENT_PICKER_START_JS: &str = r#"
     return parts.join(' > ');
   };
 
+  const deepEl = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+
   const onMove = (e) => {
-    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const el = deepEl(e.clientX, e.clientY);
     if (!el || el === box) return;
     const r = el.getBoundingClientRect();
     Object.assign(box.style, {
@@ -433,7 +443,7 @@ pub const ELEMENT_PICKER_START_JS: &str = r#"
   const onClick = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const el = deepEl(e.clientX, e.clientY);
     cleanup();
     if (!el) return;
     const r = el.getBoundingClientRect();

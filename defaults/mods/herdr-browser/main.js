@@ -1,6 +1,6 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { checking, exec, nextCommand, panes, props, run, spaces, theme } from "herdr";
+import { checking, exec, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -98,6 +98,9 @@ export default class HerdrBrowser extends View {
     this.hidpi = false;
     this.lastInteractionAt = Date.now();
     this.selectMenu = null;
+    this.pendingDialog = null;
+    this.lastFrameSig = "";
+    this.historySeq = 0;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
     this.urlInput.on("focus", () => { this.urlEditing = true; });
@@ -111,14 +114,26 @@ export default class HerdrBrowser extends View {
     this.findInput.on("submit", (_e, cx) => this.runFind(true, cx));
 
     this.historyQuery = InputState.new({ value: "", placeholder: "Filtrar histórico…" });
-    this.historyQuery.on("change", (_e, cx) => this.loadHistory(cx));
+    this.historyQuery.on("change", (_e, cx) => {
+      const seq = ++this.historySeq;
+      cx.timer.after(150, (cx) => {
+        if (seq === this.historySeq) this.loadHistory(cx);
+      });
+    });
+
+    this.dialogInput = InputState.new({ value: "", placeholder: "Resposta…" });
+    this.dialogInput.on("submit", (_e, cx) => this.answerDialog(true, cx));
 
     this.cookieDomain = InputState.new({ value: "", placeholder: "Domínio (ex.: github.com)" });
+    this.cookieDomain.on("submit", (_e, cx) => this.importCookies(cx));
     this.cookieFilePath = InputState.new({ value: "", placeholder: "Ou caminho Netscape cookies.txt" });
     this.profileName = InputState.new({ value: "", placeholder: "Nome do novo perfil" });
+    this.profileName.on("submit", (_e, cx) => this.createProfile(cx));
     this.extName = InputState.new({ value: "", placeholder: "Nome do script" });
     this.extPath = InputState.new({ value: "", placeholder: "/caminho/script.user.js" });
+    this.extPath.on("submit", (_e, cx) => this.addExtension(cx));
     this.homeInput = InputState.new({ value: "https://www.google.com", placeholder: "Página inicial" });
+    this.homeInput.on("submit", (_e, cx) => this.saveSettings(cx));
 
     this.viewSize = { width: 1280, height: 800 };
     this.customViewport = false;
@@ -353,19 +368,24 @@ export default class HerdrBrowser extends View {
       this.pollTick++;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
-      if (tab?.shm_path && !overlayOpen) {
-        const active = Boolean(
-          tab.is_loading
-          || this.drawMode
-          || this.pickingElement
-          || (Date.now() - this.lastInteractionAt < 1500)
-        );
-        if (active || this.pollTick % 6 === 0) {
-          cx.notify();
-        }
+      const visible = window()?.visible !== false;
+      const active = Boolean(
+        tab?.is_loading
+        || this.drawMode
+        || this.pickingElement
+        || Boolean(this.pendingDialog)
+        || (Date.now() - this.lastInteractionAt < 1500)
+      );
+      const frameSig = tab ? `${tab.id}|${tab.frame_seq ?? ""}|${tab.is_loading ? 1 : 0}` : "";
+      if (tab?.shm_path && !overlayOpen && visible && (frameSig !== this.lastFrameSig || (tab.frame_seq == null && active))) {
+        this.lastFrameSig = frameSig;
+        cx.notify();
       }
-      const checkTabs = this.pollTick % 25 === 0;
-      const checkEvents = this.pickingElement || Boolean(this.selectMenu) || this.pollTick % 6 === 0;
+      const heartbeat = this.pollTick % 63 === 0;
+      const checkTabs = visible && active ? this.pollTick % 25 === 0 : heartbeat;
+      const checkEvents = visible
+        ? (this.pickingElement || Boolean(this.selectMenu) || Boolean(this.pendingDialog) || this.pollTick % 6 === 0)
+        : heartbeat;
       if (this.pollBusy || (!checkTabs && !checkEvents)) return;
       this.pollBusy = true;
       cx.spawn(async (cx) => {
@@ -373,7 +393,7 @@ export default class HerdrBrowser extends View {
           if (checkTabs) {
             const list = await this.fastRpc("tab.list", {}, ["tabs"]);
             if (Array.isArray(list)) {
-              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`).join(";");
+              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}|${t.frame_seq ?? ""}`).join(";");
               if (sig !== this.lastTabsSig) {
                 this.lastTabsSig = sig;
                 this.tabs = list;
@@ -384,6 +404,9 @@ export default class HerdrBrowser extends View {
                   this.activeTabId = serverActive;
                   if (this.selectMenu && this.selectMenu.tab_id !== serverActive) {
                     this.selectMenu = null;
+                  }
+                  if (this.pendingDialog && this.pendingDialog.tab_id !== serverActive) {
+                    this.pendingDialog = null;
                   }
                 } else if (this.activeTabId && !list.some((t) => t.id === this.activeTabId)) {
                   this.activeTabId = serverActive || list[list.length - 1]?.id || null;
@@ -430,6 +453,22 @@ export default class HerdrBrowser extends View {
                 cx.notify();
               }
             }
+            if (Array.isArray(ev?.dialogs)) {
+              const dlg = ev.dialogs.find((d) => d.tab_id === tab?.id) || null;
+              const prev = this.pendingDialog;
+              const same = Boolean(dlg && prev && dlg.tab_id === prev.tab_id && dlg.kind === prev.kind && dlg.message === prev.message);
+              if (dlg && !same) {
+                this.pendingDialog = dlg;
+                if (dlg.kind === "prompt") {
+                  this.dialogInput.set_value(dlg.default_text || "");
+                  this.dialogInput.focus();
+                }
+                cx.notify();
+              } else if (!dlg && prev) {
+                this.pendingDialog = null;
+                cx.notify();
+              }
+            }
           }
         } catch {
           // Ignore transient poll errors
@@ -457,6 +496,10 @@ export default class HerdrBrowser extends View {
     this.activeTabId = tabId;
     this.lastServerActiveId = tabId;
     this.urlEditing = false;
+    const nextTab = this.activeTab();
+    if (nextTab && typeof nextTab.zoom === "number") {
+      this.zoom = nextTab.zoom;
+    }
     this.syncUrlFromActive(cx, true);
     this.syncViewportToPane(this.viewSize);
     cx.notify();
@@ -637,11 +680,19 @@ export default class HerdrBrowser extends View {
     if (!menu || opt?.disabled) return;
     this.selectMenu = null;
     cx.notify();
-    this.fastRpc(
-      "page.select_option",
-      { tab_id: menu.tab_id, select_id: menu.select_id, index: opt.index },
-      ["select", String(opt.index), "--tab", menu.tab_id],
-    ).catch(() => {});
+    const value = String(opt.value ?? opt.label ?? "");
+    cx.spawn(async (cx) => {
+      try {
+        await this.fastRpc(
+          "page.select_option",
+          { tab_id: menu.tab_id, select_id: menu.select_id, index: opt.index },
+          ["select", String(opt.index), value, "--tab", menu.tab_id],
+        );
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
   }
 
   dismissSelect(cx) {
@@ -649,31 +700,71 @@ export default class HerdrBrowser extends View {
     if (!menu) return;
     this.selectMenu = null;
     cx.notify();
-    this.fastRpc(
-      "page.dismiss_select",
-      { tab_id: menu.tab_id },
-      ["dismiss-select", "--tab", menu.tab_id],
-    ).catch(() => {});
+    cx.spawn(async (cx) => {
+      try {
+        await this.fastRpc(
+          "page.dismiss_select",
+          { tab_id: menu.tab_id },
+          ["dismiss-select", "--tab", menu.tab_id],
+        );
+      } catch (err) {
+        this.error = String(err);
+      }
+      cx.notify();
+    });
+  }
+
+  answerDialog(accept, cx) {
+    const dlg = this.pendingDialog;
+    if (!dlg) return;
+    this.pendingDialog = null;
+    cx.notify();
+    const isPrompt = dlg.kind === "prompt";
+    const text = isPrompt ? this.dialogInput.value() : "";
+    cx.spawn(async (cx) => {
+      try {
+        if (accept) {
+          const args = ["dialog", "accept", "--tab", dlg.tab_id];
+          if (isPrompt) args.push("--text", text);
+          await this.fastRpc("page.dialog_accept", { tab_id: dlg.tab_id, text }, args);
+        } else {
+          await this.fastRpc("page.dialog_dismiss", { tab_id: dlg.tab_id }, ["dialog", "dismiss", "--tab", dlg.tab_id]);
+        }
+      } catch (err) {
+        this.error = String(err);
+        this.pendingDialog = dlg;
+      }
+      cx.notify();
+    });
   }
 
   openExternal(cx) {
-    const url = this.activeTab()?.url;
-    if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) return;
     this.menuOpen = false;
+    const url = this.activeTab()?.url;
+    if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+      this.statusMsg = "Aba atual não possui URL http(s) pública";
+      cx.notify();
+      return;
+    }
     cx.spawn(async (cx) => {
       await exec("xdg-open", [url]).catch(() => {});
       cx.notify();
     });
   }
 
-  takeScreenshot(cx) {
+  takeScreenshot(cx, strokes = []) {
     const tab = this.activeTab();
     if (!tab) return;
     const path = `/tmp/herdr-browser-${Date.now()}.png`;
     this.error = null;
+    const normStrokes = this.normalizeStrokes(strokes, tab);
     cx.spawn(async (cx) => {
       try {
-        await this.rpc(["screenshot", path, "--tab", tab.id]);
+        if (normStrokes.length > 0) {
+          await this.fastRpc("page.screenshot", { tab_id: tab.id, path, strokes: normStrokes }, ["screenshot", path, "--tab", tab.id]);
+        } else {
+          await this.rpc(["screenshot", path, "--tab", tab.id]);
+        }
         const clip = await exec("sh", [
           "-c",
           'if command -v wl-copy >/dev/null 2>&1; then wl-copy --type image/png < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png -i "$1"; else exit 1; fi',
@@ -761,6 +852,7 @@ export default class HerdrBrowser extends View {
   }
 
   openModal(name, cx) {
+    this.error = null;
     this.menuOpen = false;
     this.submenu = null;
     this.modal = name;
@@ -908,13 +1000,16 @@ export default class HerdrBrowser extends View {
 
   loadHistory(cx) {
     const q = this.historyQuery.value().trim();
+    const seq = ++this.historySeq;
     cx.spawn(async (cx) => {
       try {
         const args = ["history", "--profile", this.profileId];
         if (q) args.push("--query", q);
         const list = await this.rpc(args);
+        if (seq !== this.historySeq) return;
         this.historyItems = Array.isArray(list) ? list : [];
       } catch (err) {
+        if (seq !== this.historySeq) return;
         this.error = String(err);
       }
       cx.notify();
@@ -1040,8 +1135,36 @@ export default class HerdrBrowser extends View {
       if (this.modal) { this.modal = null; cx.stop_propagation?.(); cx.notify(); return true; }
       if (this.findOpen) { this.clearFind(cx); cx.stop_propagation?.(); return true; }
       if (this.drawMode) { this.drawMode = false; this.strokes = []; cx.stop_propagation?.(); cx.notify(); return true; }
+      if (this.pickingElement) {
+        this.pickingElement = false;
+        this.statusMsg = "Captura cancelada";
+        const tab = this.activeTab();
+        if (tab) this.fastRpc("page.key", { tab_id: tab.id, kind: "press", key: "Escape", mods: 0 }, ["key", "press", "Escape", "--tab", tab.id]).catch(() => {});
+        cx.stop_propagation?.();
+        cx.notify();
+        return true;
+      }
     }
     return false;
+  }
+
+  normalizeStrokes(strokes, tab) {
+    if (!Array.isArray(strokes) || strokes.length === 0 || !tab) return [];
+    const bw = Math.max(1, Number(this.viewSize?.width) || 1);
+    const bh = Math.max(1, Number(this.viewSize?.height) || 1);
+    const pw = Math.max(1, tab.phys_width || tab.width || 1280);
+    const ph = Math.max(1, tab.phys_height || tab.height || 800);
+    const fitScale = Math.min(bw / pw, bh / ph);
+    const dw = Math.max(1, pw * fitScale);
+    const dh = Math.max(1, ph * fitScale);
+    const ox = (bw - dw) / 2;
+    const oy = (bh - dh) / 2;
+    return strokes
+      .filter((s) => Array.isArray(s) && s.length > 0)
+      .map((s) => s.map((pt) => ({
+        x: Math.max(0, Math.min(1, (pt.x - ox) / dw)),
+        y: Math.max(0, Math.min(1, (pt.y - oy) / dh)),
+      })));
   }
 
   handleViewportKey(event, cx) {
@@ -1052,7 +1175,7 @@ export default class HerdrBrowser extends View {
       (ctrlOrCmd && ["l", "t", "w", "r", "f", "h"].includes(key))
       || (ctrlOrCmd && mod.shift && key === "c")
       || (mod.alt && (key === "left" || key === "right"))
-      || (key === "escape" && (this.selectMenu || this.menuOpen || this.modal || this.findOpen || this.drawMode))
+      || (key === "escape" && (this.selectMenu || this.menuOpen || this.modal || this.findOpen || this.drawMode || this.pickingElement))
     ) {
       return;
     }
@@ -1418,6 +1541,7 @@ export default class HerdrBrowser extends View {
         })
         .when(this.drawMode, (el) => el.child(
           h_flex().absolute().bottom(12).left(12).p(6).gap(6).rounded(8).bg(t.surface).border_1().border_color(t.border)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(div().text_size(11).text_color(t.muted).px(4).child("Anotação ativa"))
             .child(this.iconBtn("draw-undo", "undo-2", "Desfazer", (_e, cx) => {
               this.strokes.pop();
@@ -1428,7 +1552,7 @@ export default class HerdrBrowser extends View {
               cx.notify();
             }, t))
             .child(this.iconBtn("draw-send", "camera", "Salvar PNG", (_e, cx) => {
-              this.takeScreenshot(cx);
+              this.takeScreenshot(cx, this.strokes);
               this.drawMode = false;
               this.strokes = [];
               cx.notify();
@@ -1501,10 +1625,35 @@ export default class HerdrBrowser extends View {
               }))
           );
         }))
+        .when(Boolean(this.pendingDialog && this.pendingDialog.tab_id === tab?.id), (el) => {
+          const dlg = this.pendingDialog;
+          const isPrompt = dlg.kind === "prompt";
+          return el.child(
+            v_flex().absolute().top(12).left(12).w(460).p(10).gap(8).rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(h_flex().items_center().gap(6)
+                .child(div().text_size(11).font_semibold().text_color(t.working).child(dlg.kind || "dialog"))
+                .child(div().flex_1().text_size(12).truncate().child(dlg.message || "")))
+              .when(isPrompt, (row) => row.child(
+                h_flex().h(28).px(8).rounded(6).bg(t.surface).border_1().border_color(t.input).items_center()
+                  .child(Input.new(this.dialogInput).flex_1().h_full().text_size(12).text_color(t.foreground))))
+              .child(h_flex().items_center().gap(6)
+                .child(div().flex_1())
+                .child(Button.new("dlg-dismiss").h(26).px(10).rounded(5).bg(t.raised).text_size(11)
+                  .on_click((_e, cx) => this.answerDialog(false, cx))
+                  .child("Dispensar"))
+                .child(Button.new("dlg-accept").h(26).px(10).rounded(5).bg(t.raised).text_size(11)
+                  .on_click((_e, cx) => this.answerDialog(true, cx))
+                  .child("Aceitar")))
+          );
+        })
 
       // Dropdown menu matching screenshots
       .when(this.menuOpen, (el) => el.child(
-        v_flex().absolute().top(76).right(10).w(272).p(6).gap(2).rounded(10).bg(t.surface).border_1().border_color(t.border).shadow_lg()
+        v_flex().id("browser-menu").absolute().top(76).right(10).w(272)
+          .max_h(Math.max(200, Math.round((this.viewSize?.height || 600) - 24)))
+          .min_h(0).overflow_y_scroll()
+          .p(6).gap(2).rounded(10).bg(t.surface).border_1().border_color(t.border).shadow_lg()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(this.menuRow("m-cookies", "cookie", "Importar Cookies...", "", (_e, cx) => this.openModal("cookies", cx), t))
           .child(this.menuRow("m-profile", "user", "Perfil", `${currentProfile} ›`, (_e, cx) => this.openModal("profiles", cx), t))
@@ -1519,6 +1668,7 @@ export default class HerdrBrowser extends View {
           .child(this.menuRow("m-find", "search", "Localizar na página", "Ctrl+F", (_e, cx) => {
             this.menuOpen = false;
             this.findOpen = true;
+            this.findInput.focus();
             cx.notify();
           }, t))
           .child(h_flex().h(30).px(10).gap(6).items_center()
@@ -1589,13 +1739,17 @@ export default class HerdrBrowser extends View {
               ))
               .child(this.iconBtn("modal-close", "x", "Fechar", (_e, cx) => {
                 this.modal = null;
+                this.error = null;
                 cx.notify();
               }, t)))
+            .when(Boolean(this.error), (m) => m.child(
+              div().px(8).py(5).rounded(6).bg(t.background).text_size(11).text_color(t.blocked).child(this.error)
+            ))
             .when(this.modal === "cookies", (m) => m.child(
               v_flex().gap(8)
                 .child(div().text_size(12).text_color(t.muted).child("Importe cookies de perfis Firefox locais ou arquivo Netscape para a aba ativa."))
                 .when(this.cookieSources.length > 0, (c) => c.child(
-                  v_flex().gap(4).max_h(130)
+                  v_flex().id("cookies-list").gap(4).max_h(130).min_h(0).overflow_y_scroll()
                     .children(this.cookieSources.map((src, idx) =>
                       this.menuRow(
                         `ck-src-${idx}`,
@@ -1634,7 +1788,7 @@ export default class HerdrBrowser extends View {
               v_flex().gap(8)
                 .child(div().text_size(12).text_color(t.muted).child("UserScripts (.user.js) executados via WebKitUserContentManager."))
                 .when(this.extensions.length > 0, (e) => e.child(
-                  v_flex().gap(4).max_h(160)
+                  v_flex().id("extensions-list").gap(4).max_h(160).min_h(0).overflow_y_scroll()
                     .children(this.extensions.map((ext) =>
                       h_flex().id(`ext-row-${ext.id}`).h(32).px(8).gap(8).items_center().rounded(6).bg(t.background)
                         .child(uiIcon("puzzle", t.muted, 13))
@@ -1668,7 +1822,7 @@ export default class HerdrBrowser extends View {
                   div().text_size(12).text_color(t.muted).child("Nenhum item no histórico.")
                 ))
                 .when(this.historyItems.length > 0, (h) => h.child(
-                  v_flex().gap(3).max_h(260)
+                  v_flex().id("history-list").gap(3).max_h(260).min_h(0).overflow_y_scroll()
                     .children(this.historyItems.slice(0, 20).map((item, idx) =>
                       this.menuRow(`hist-${idx}`, "globe", item.title || item.url, item.url, (_e, cx) => {
                         this.modal = null;

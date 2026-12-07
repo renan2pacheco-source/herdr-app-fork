@@ -87,6 +87,7 @@ struct WebKitTab {
     frame_seq: u64,
     last_frame_sig: u64,
     dirty: Rc<Cell<bool>>,
+    closed: Rc<Cell<bool>>,
     last_find_query: String,
     bgra_buf: Vec<u8>,
     picker_active: Rc<Cell<bool>>,
@@ -104,6 +105,7 @@ fn physical_size(logical_width: u32, logical_height: u32, scale: f64, gtk_scale:
 struct SignalCtx {
     shm_dir: PathBuf,
     next_id: Rc<Cell<u64>>,
+    appearance: Rc<RefCell<String>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_selects: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -120,7 +122,7 @@ pub struct WebKitEngine {
     active_tab_id: Option<String>,
     capture_tick: u64,
     next_id: Rc<Cell<u64>>,
-    appearance: String,
+    appearance: Rc<RefCell<String>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_selects: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -138,12 +140,14 @@ impl WebKitEngine {
         unsafe {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
             std::env::set_var("GDK_SCALE", "1");
             std::env::set_var("GDK_DPI_SCALE", "1");
         }
         gtk::init().context("initializing GTK for WebKitGTK")?;
         secure_private_dir(base_dir)?;
         let shm_dir = resolve_shm_dir(base_dir);
+        sweep_stale_frames(&shm_dir);
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             shm_dir,
@@ -152,7 +156,7 @@ impl WebKitEngine {
             active_tab_id: None,
             capture_tick: 0,
             next_id: Rc::new(Cell::new(1)),
-            appearance: "system".to_owned(),
+            appearance: Rc::new(RefCell::new("system".to_owned())),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
             pending_picks: Rc::new(RefCell::new(Vec::new())),
             pending_selects: Rc::new(RefCell::new(Vec::new())),
@@ -166,6 +170,7 @@ impl WebKitEngine {
         SignalCtx {
             shm_dir: self.shm_dir.clone(),
             next_id: self.next_id.clone(),
+            appearance: self.appearance.clone(),
             pending_passwords: self.pending_passwords.clone(),
             pending_picks: self.pending_picks.clone(),
             pending_selects: self.pending_selects.clone(),
@@ -340,22 +345,46 @@ impl WebKitEngine {
         let Some(cm) = ctx.cookie_manager() else {
             bail!("cookie manager unavailable");
         };
-        let mut count = 0usize;
-        for c in cookies {
-            anyhow::ensure!(validate_cookie(c), "invalid cookie host, path, or name");
-            let mut cookie = soup::Cookie::new(
-                &c.name,
-                &c.value,
-                &c.host,
-                &c.path,
-                if c.expires_unix > 0 { 3600 * 24 * 30 } else { -1 },
-            );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let pending: Vec<&ImportedCookie> = cookies
+            .iter()
+            .filter(|c| c.expires_unix <= 0 || c.expires_unix > now)
+            .collect();
+        anyhow::ensure!(
+            pending.iter().all(|c| validate_cookie(c)),
+            "invalid cookie host, path, or name"
+        );
+        let total = pending.len();
+        let done = Rc::new(Cell::new(0usize));
+        let ok_count = Rc::new(Cell::new(0usize));
+        for c in &pending {
+            let max_age = if c.expires_unix > 0 {
+                (c.expires_unix - now) as i32
+            } else {
+                -1
+            };
+            let mut cookie = soup::Cookie::new(&c.name, &c.value, &c.host, &c.path, max_age);
             cookie.set_secure(c.secure);
             cookie.set_http_only(c.http_only);
-            cm.add_cookie(&mut cookie, None::<&gio::Cancellable>, |_| {});
-            count += 1;
+            let done_cb = done.clone();
+            let ok_cb = ok_count.clone();
+            cm.add_cookie(&mut cookie, None::<&gio::Cancellable>, move |res| {
+                if res.is_ok() {
+                    ok_cb.set(ok_cb.get() + 1);
+                }
+                done_cb.set(done_cb.get() + 1);
+            });
         }
-        Ok(count)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let main_ctx = gtk::glib::MainContext::default();
+        while done.get() < total && std::time::Instant::now() < deadline {
+            while main_ctx.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(ok_count.get())
     }
 
     pub fn apply_extensions(&self, tab_id: &str, exts: &[UserExtension]) -> Result<()> {
@@ -363,7 +392,9 @@ impl WebKitEngine {
         tab.ucm.remove_all_scripts();
         Self::install_builtin_scripts(&tab.ucm);
         for ext in exts.iter().filter(|e| e.enabled) {
-            if let Ok(source) = std::fs::read_to_string(&ext.script_path) {
+            let source = std::fs::read_to_string(&ext.script_path)
+                .with_context(|| format!("reading extension script {}", ext.script_path))?;
+            {
                 let time = if ext.run_at == "document_start" {
                     UserScriptInjectionTime::Start
                 } else {
@@ -405,9 +436,9 @@ impl WebKitEngine {
                         if let Ok(data) = img.data() {
                             let src: &[u8] = &data;
                             let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
-                            let step = (src.len() / 2048).max(1) | 1;
-                            for &b in src.iter().step_by(step) {
-                                sig ^= b as u64;
+                            let step = (src.len() / 4096).max(1) | 1;
+                            for (i, &b) in src.iter().step_by(step).enumerate() {
+                                sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
                                 sig = sig.wrapping_mul(0x100000001b3);
                             }
                             if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
@@ -423,13 +454,16 @@ impl WebKitEngine {
                                 let src_row = &src[y * stride..y * stride + row_bytes];
                                 dst_row.copy_from_slice(src_row);
                             }
-                            if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
-                                tab.phys_width = w;
-                                tab.phys_height = h;
-                                tab.last_frame_sig = sig;
-                                tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                            match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
+                                Ok(()) => {
+                                    tab.phys_width = w;
+                                    tab.phys_height = h;
+                                    tab.last_frame_sig = sig;
+                                    tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                                    tab.dirty.set(false);
+                                }
+                                Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                             }
-                            tab.dirty.set(false);
                             captured = true;
                         }
                     }
@@ -443,9 +477,9 @@ impl WebKitEngine {
                     let rowstride = pixbuf.rowstride() as usize;
                     let src = unsafe { pixbuf.pixels() };
                     let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
-                    let step = (src.len() / 2048).max(1) | 1;
-                    for &b in src.iter().step_by(step) {
-                        sig ^= b as u64;
+                    let step = (src.len() / 4096).max(1) | 1;
+                    for (i, &b) in src.iter().step_by(step).enumerate() {
+                        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
                         sig = sig.wrapping_mul(0x100000001b3);
                     }
                     if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
@@ -475,13 +509,16 @@ impl WebKitEngine {
                             }
                         }
                     }
-                    if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
-                        tab.phys_width = w;
-                        tab.phys_height = h;
-                        tab.last_frame_sig = sig;
-                        tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                    match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
+                        Ok(()) => {
+                            tab.phys_width = w;
+                            tab.phys_height = h;
+                            tab.last_frame_sig = sig;
+                            tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                            tab.dirty.set(false);
+                        }
+                        Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                     }
-                    tab.dirty.set(false);
                 }
             }
         }
@@ -581,13 +618,22 @@ impl WebKitEngine {
         });
     }
 
+    fn system_prefers_dark() -> bool {
+        if let Some(settings) = gtk::Settings::default() {
+            return settings.is_gtk_application_prefer_dark_theme();
+        }
+        std::env::var("GTK_THEME")
+            .map(|v| v.to_lowercase().contains("dark"))
+            .unwrap_or(true)
+    }
+
     fn apply_webview_settings(webview: &WebView) {
         if let Some(settings) = WebViewExt::settings(webview) {
             settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
             settings.set_enable_developer_extras(true);
             settings.set_enable_javascript(true);
             settings.set_enable_webgl(true);
-            settings.set_enable_media_stream(true);
+            settings.set_enable_media_stream(false);
             settings.set_javascript_can_access_clipboard(true);
         }
     }
@@ -608,6 +654,7 @@ impl WebKitEngine {
         let scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 1.0 };
         let user_zoom = 1.0_f64;
         let dirty = Rc::new(Cell::new(true));
+        let closed = Rc::new(Cell::new(false));
 
         let window = gtk::OffscreenWindow::new();
         window.add(&webview);
@@ -640,6 +687,7 @@ impl WebKitEngine {
             ctx,
             &picker_active,
             &dirty,
+            &closed,
         );
 
         let shm_path = ctx
@@ -663,6 +711,7 @@ impl WebKitEngine {
             frame_seq: 0,
             last_frame_sig: 0,
             dirty,
+            closed,
             last_find_query: String::new(),
             bgra_buf: Vec::new(),
             picker_active,
@@ -681,6 +730,7 @@ impl WebKitEngine {
         ctx: &SignalCtx,
         picker_active: &Rc<Cell<bool>>,
         dirty: &Rc<Cell<bool>>,
+        closed: &Rc<Cell<bool>>,
     ) {
         // Track load lifecycle, URL/title, back/forward state, and history on Finished.
         let st_load = state.clone();
@@ -688,6 +738,10 @@ impl WebKitEngine {
         let prof_load = profile_id.to_owned();
         let picker_nav = picker_active.clone();
         let dirty_load = dirty.clone();
+        let app_load = ctx.appearance.clone();
+        let crash_attempts = Rc::new(Cell::new(0u32));
+        let crash_attempts_load = crash_attempts.clone();
+        let crash_closed = closed.clone();
         webview.connect_load_changed(move |wv, event| {
             let mut st = st_load.borrow_mut();
             st.sync_from_webview(wv);
@@ -710,7 +764,15 @@ impl WebKitEngine {
                 LoadEvent::Finished => {
                     st.load_state = LoadState::Finished;
                     st.is_loading = false;
+                    crash_attempts_load.set(0);
                     dirty_load.set(true);
+                    let scheme = match app_load.borrow().as_str() {
+                        "light" => "light",
+                        "dark" => "dark",
+                        _ => if Self::system_prefers_dark() { "dark" } else { "light" },
+                    };
+                    let js = format!("if (document.documentElement) document.documentElement.style.colorScheme = '{scheme}';");
+                    wv.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
                     let url = st.url.clone();
                     if !url.is_empty() && !url.starts_with("about:") && !url.starts_with("data:") {
                         let title = if st.title.trim().is_empty() {
@@ -735,6 +797,52 @@ impl WebKitEngine {
             st.load_state = LoadState::Failed(err.message().to_string());
             st.is_loading = false;
             false
+        });
+
+        let st_crash = state.clone();
+        let dirty_crash = dirty.clone();
+        let crash_attempts_close = crash_attempts.clone();
+        webview.connect_web_process_terminated(move |wv, reason| {
+            let last_url = {
+                let st = st_crash.borrow();
+                st.url.clone()
+            };
+            let attempt = crash_attempts_close.get();
+            let can_reload = attempt < 2 && !last_url.is_empty() && !last_url.starts_with("about:");
+            if can_reload {
+                crash_attempts_close.set(attempt + 1);
+            }
+            {
+                let mut st = st_crash.borrow_mut();
+                st.is_loading = false;
+                st.load_state = LoadState::Failed(format!("WebKitWebProcess terminated: {reason:?}"));
+                st.title = "Aba reiniciada após falha".to_owned();
+            }
+            dirty_crash.set(true);
+            let wv_rec = wv.clone();
+            let closed_crash = crash_closed.clone();
+            if can_reload {
+                let delay = if attempt == 0 {
+                    std::time::Duration::from_secs(5)
+                } else {
+                    std::time::Duration::from_secs(15)
+                };
+                gtk::glib::timeout_add_local_once(delay, move || {
+                    if !closed_crash.get() {
+                        wv_rec.load_uri(&last_url);
+                    }
+                });
+            } else {
+                let html = format!(
+                    "<!doctype html><html><body style='background:#111;color:#eee;font-family:sans-serif;padding:32px'><h2>A página falhou ({reason:?})</h2><p>URL: {}</p><button onclick='location.reload()' style='padding:8px 14px;cursor:pointer'>Recarregar</button></body></html>",
+                    last_url.replace('<', "&lt;")
+                );
+                gtk::glib::idle_add_local_once(move || {
+                    if !closed_crash.get() {
+                        wv_rec.load_html(&html, None);
+                    }
+                });
+            }
         });
 
         // Handle target="_blank" and window.open() by creating a managed related tab.
@@ -793,6 +901,9 @@ impl WebKitEngine {
                 None
             };
             let mut queue = dlg_queue.borrow_mut();
+            for old in queue.iter().filter(|d| d.info.tab_id == tid_dlg) {
+                old.dialog.close();
+            }
             queue.retain(|d| d.info.tab_id != tid_dlg);
             queue.push(PendingScriptDialog {
                 info: DialogInfo {
@@ -863,6 +974,7 @@ impl WebKitEngine {
 
 impl BrowserEngine for WebKitEngine {
     fn create_tab(&mut self, profile_id: &str, url: &str) -> Result<TabInfo> {
+        anyhow::ensure!(crate::storage::is_valid_profile_id(profile_id), "invalid profile id");
         let num = self.next_id.get();
         self.next_id.set(num + 1);
         let id = format!("tab-{num}");
@@ -913,6 +1025,9 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn close_tab(&mut self, tab_id: &str) -> Result<()> {
+        if let Some(tab) = self.tabs.get(tab_id) {
+            tab.closed.set(true);
+        }
         {
             let mut dialogs = self.pending_dialogs.borrow_mut();
             let mut i = 0;
@@ -1017,6 +1132,8 @@ impl BrowserEngine for WebKitEngine {
         tab.window.set_size_request(pw, ph);
         tab.window.resize(pw, ph);
         tab.window.queue_resize();
+        tab.phys_width = pw as u32;
+        tab.phys_height = ph as u32;
         tab.webview.set_zoom_level(tab.user_zoom * tab.scale / (gtk_scale as f64));
         tab.last_frame_sig = 0;
         tab.dirty.set(true);
@@ -1033,16 +1150,16 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn set_appearance(&mut self, appearance: &str) -> Result<()> {
-        self.appearance = appearance.to_owned();
+        *self.appearance.borrow_mut() = appearance.to_owned();
         if let Some(gtk_settings) = gtk::Settings::default() {
             let prefer_dark = match appearance {
                 "dark" => true,
                 "light" => false,
-                _ => std::env::var("GTK_THEME")
-                    .map(|v| v.to_lowercase().contains("dark"))
-                    .unwrap_or(true),
+                _ => Self::system_prefers_dark(),
             };
-            gtk_settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+            if appearance == "dark" || appearance == "light" {
+                gtk_settings.set_gtk_application_prefer_dark_theme(prefer_dark);
+            }
             let scheme = if prefer_dark { "dark" } else { "light" };
             let js = format!("if (document.documentElement) document.documentElement.style.colorScheme = '{scheme}';");
             for tab in self.tabs.values() {
@@ -1056,8 +1173,12 @@ impl BrowserEngine for WebKitEngine {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         if let Some(inspector) = tab.webview.inspector() {
             inspector.show();
-            // Host window is a gtk::OffscreenWindow; detaching opens a visible window.
+            // Host window is a gtk::OffscreenWindow; detach both immediately and on next idle tick.
             inspector.detach();
+            let insp = inspector.clone();
+            gtk::glib::idle_add_local_once(move || {
+                insp.detach();
+            });
         }
         Ok(())
     }
@@ -1680,6 +1801,30 @@ fn resolve_shm_dir(fallback_base_dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn sweep_stale_frames(shm_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(shm_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.split('-').next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid <= 0 || pid == std::process::id() as i32 {
+            continue;
+        }
+        let dead = unsafe {
+            libc::kill(pid, 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        if dead {
+            let _ = std::fs::remove_file(entry.path());
+            let tmp = entry.path().with_extension("bgra.tmp");
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
 fn resolve_shm_dir_with_root(shm_root: &Path, uid: u32, fallback_base_dir: &Path) -> PathBuf {
     if !shm_root.is_dir() {
         return fallback_base_dir.to_path_buf();

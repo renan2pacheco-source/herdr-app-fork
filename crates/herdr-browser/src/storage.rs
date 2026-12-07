@@ -84,6 +84,14 @@ impl BrowserStore {
         self.base_dir.join("profiles").join(profile_id)
     }
 
+    pub fn profile_exists(&self, id: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM profiles WHERE id = ?1")?;
+        let exists = stmt.exists(params![id])?;
+        Ok(exists)
+    }
+
     fn migrate(&self) -> Result<()> {
         self.conn.execute_batch(
             "
@@ -141,11 +149,8 @@ impl BrowserStore {
     }
 
     pub fn create_profile(&self, id: &str, name: &str) -> Result<BrowserProfile> {
-        let clean_id: String = id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        anyhow::ensure!(!clean_id.is_empty(), "invalid profile id");
+        anyhow::ensure!(is_valid_profile_id(id), "invalid profile id");
+        let clean_id = id.to_owned();
         let now = now_unix();
         self.conn.execute(
             "INSERT INTO profiles (id, name, created_at) VALUES (?1, ?2, ?3)",
@@ -160,6 +165,7 @@ impl BrowserStore {
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(is_valid_profile_id(id), "invalid profile id");
         anyhow::ensure!(id != "default", "cannot delete default profile");
         self.conn
             .execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
@@ -296,6 +302,14 @@ impl BrowserStore {
         )?;
         Ok(())
     }
+}
+
+pub fn is_valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn default_state_dir() -> PathBuf {
