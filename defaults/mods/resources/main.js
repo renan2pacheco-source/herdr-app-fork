@@ -199,7 +199,7 @@ export default class Resources extends View {
     this.notice = `Encerrando ${label} (PID ${pid})…`;
     cx.notify();
     await this.runShell(`kill ${sig} ${pid} 2>/dev/null || true`);
-    await new Promise((r) => setTimeout(r, 250));
+    await cx.sleep(250);
     await this.refresh();
     const stillAlive = this.procs.some((p) => p.pid === pid);
     this.notice = stillAlive
@@ -212,7 +212,7 @@ export default class Resources extends View {
     this.notice = `Encerrando PTY ${term.name || term.address}…`;
     cx.notify();
     await hc(["kill", term.address]).catch(() => null);
-    await new Promise((r) => setTimeout(r, 200));
+    await cx.sleep(200);
     await this.refresh();
     this.notice = `PTY ${term.name || term.address} encerrado.`;
     cx.notify();
