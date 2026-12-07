@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const PROP_PRESENCE: Prop<f32> = Prop::custom(64, PropClass::Presence);
+const PROP_SHARE: Prop<f32> = Prop::custom(65, PropClass::Presence);
 const SETTLED_EPS: f32 = 0.01;
 
 fn node_id(prefix: &str, key: &str) -> NodeId {
@@ -22,6 +23,7 @@ pub struct MotionTick {
     pub active: bool,
     pub finished_hidden_nodes: Vec<String>,
     pub finished_overlays: Vec<String>,
+    pub finished_panes: Vec<String>,
 }
 
 pub struct MotionRuntime {
@@ -31,6 +33,9 @@ pub struct MotionRuntime {
     overlay_tracks: HashMap<String, TrackId>,
     exiting_nodes: HashMap<String, f32>,
     closing_overlays: HashSet<String>,
+    closing_panes: HashSet<String>,
+    share_tracks: HashMap<String, TrackId>,
+    zoom: Option<(String, TrackId)>,
     animate_in_tests: bool,
 }
 
@@ -43,6 +48,9 @@ impl MotionRuntime {
             overlay_tracks: HashMap::new(),
             exiting_nodes: HashMap::new(),
             closing_overlays: HashSet::new(),
+            closing_panes: HashSet::new(),
+            share_tracks: HashMap::new(),
+            zoom: None,
             animate_in_tests: false,
         }
     }
@@ -114,6 +122,71 @@ impl MotionRuntime {
         } else {
             None
         }
+    }
+
+    /// Current animated share of a newly split pane: `Some` while it is
+    /// growing from zero, `None` once the spring settles to its final size.
+    /// Starts an animated pane close; returns `true` when the pane should stay
+    /// rendered until its share shrinks to 0.
+    pub fn exit_pane(&mut self, id: &str) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        if self.closing_panes.insert(id.to_owned()) {
+            self.animate_share(id, 1.0, 0.0);
+        }
+        true
+    }
+
+    pub fn split_share(&self, id: &str) -> Option<f32> {
+        let tid = *self.share_tracks.get(id)?;
+        if !self.store.is_active(tid) {
+            return None;
+        }
+        let value = self.store.get(node_id("share", id), PROP_SHARE)?;
+        Some(value.clamp(0.0, 1.0))
+    }
+
+    /// Starts (or retargets) a pane's share animation from its current value.
+    pub fn animate_share(&mut self, id: &str, from: f32, to: f32) {
+        if !self.enabled() {
+            return;
+        }
+        let nid = node_id("share", id);
+        let active = self.share_tracks.get(id).is_some_and(|&tid| self.store.is_active(tid));
+        if !active {
+            self.store.set(nid, PROP_SHARE, from);
+        }
+        let anim = Anim::from(if to < from { motion::GLIDE_EXIT } else { motion::GLIDE });
+        let anim = { let mut a = anim; a.velocity = rune_motion::Velocity::Zero; a };
+        let tid = self.store.animate(nid, PROP_SHARE, to, anim);
+        self.share_tracks.insert(id.to_owned(), tid);
+    }
+
+    /// Target and progress of an in-flight zoom transition: 0 = normal layout,
+    /// 1 = the target pane fills the tab.
+    pub fn zoom_transition(&self) -> Option<(&str, f32)> {
+        let (target, tid) = self.zoom.as_ref()?;
+        if !self.store.is_active(*tid) {
+            return None;
+        }
+        let value = self.store.get(node_id("share", "zoom"), PROP_SHARE)?;
+        Some((target, value.clamp(0.0, 1.0)))
+    }
+
+    /// Starts or retargets a zoom (progress to 1) or unzoom (progress to 0).
+    pub fn animate_zoom(&mut self, target: &str, from: f32, to: f32) {
+        if !self.enabled() {
+            return;
+        }
+        let active = self.zoom.as_ref().is_some_and(|(_, tid)| self.store.is_active(*tid));
+        if !active {
+            self.store.set(node_id("share", "zoom"), PROP_SHARE, from);
+        }
+        let anim = Anim::from(if to < from { motion::GLIDE_EXIT } else { motion::GLIDE });
+        let anim = { let mut a = anim; a.velocity = rune_motion::Velocity::Zero; a };
+        let tid = self.store.animate(node_id("share", "zoom"), PROP_SHARE, to, anim);
+        self.zoom = Some((target.to_owned(), tid));
     }
 
     pub fn enter_overlay(&mut self, id: &str, kind: OverlayKind) {
@@ -216,10 +289,28 @@ impl MotionRuntime {
                 true
             }
         });
+        let mut finished_panes = Vec::new();
+        self.closing_panes.retain(|id| {
+            let active = self
+                .share_tracks
+                .get(id)
+                .is_some_and(|&tid| self.store.is_active(tid));
+            let val = self
+                .store
+                .get(node_id("share", id), PROP_SHARE)
+                .unwrap_or(0.0);
+            if !active && val <= SETTLED_EPS {
+                finished_panes.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
         MotionTick {
             active: self.store.active_len() > 0,
             finished_hidden_nodes,
             finished_overlays,
+            finished_panes,
         }
     }
 }
@@ -227,12 +318,22 @@ impl MotionRuntime {
 impl super::AppWindow {
     pub(super) fn tick_motion(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let tick = self.motion.tick();
+        let mut needs_sync = false;
         if !tick.finished_hidden_nodes.is_empty() {
             for id in &tick.finished_hidden_nodes {
                 if let Some(n) = self.chrome_mut().find_mut(id) {
                     n.hidden = true;
                 }
             }
+            needs_sync = true;
+        }
+        for pane in &tick.finished_panes {
+            let addr = self.model.address_of(pane);
+            self.model.remove_pane(pane);
+            self.close_terminals(addr.into_iter().collect(), cx);
+            needs_sync = true;
+        }
+        if needs_sync {
             self.sync(window, cx);
         }
         for id in tick.finished_overlays {
@@ -279,6 +380,77 @@ mod tests {
     }
 
     #[test]
+    fn unsized_node_presence_can_hide_and_show() {
+        let mut m = MotionRuntime::new();
+        m.animate_in_tests = true;
+
+        assert!(m.hide_node("weighted-panel", 0.0));
+        assert!(m.is_exiting_node("weighted-panel"));
+        assert!(m.tick_at(0.10).active);
+        assert!(m.node_presence("weighted-panel").unwrap() < 1.0);
+
+        let done = m.tick_at(1.0);
+        assert_eq!(done.finished_hidden_nodes, vec!["weighted-panel"]);
+        assert_eq!(m.node_presence("weighted-panel"), None);
+
+        m.show_node("weighted-panel");
+        assert!(!m.is_exiting_node("weighted-panel"));
+        assert!(!m.tick_at(2.0).active);
+        assert!(m.node_presence("weighted-panel").is_none());
+    }
+
+    #[test]
+    fn split_pane_share_grows_from_zero_and_settles() {
+        let mut m = MotionRuntime::new();
+        m.animate_in_tests = true;
+
+        m.animate_share("pane-new", 0.0, 1.0);
+        assert_eq!(m.split_share("pane-new"), Some(0.0));
+        assert!(m.tick_at(0.10).active);
+        let mid = m.split_share("pane-new").unwrap();
+        assert!(mid > 0.0 && mid < 1.0, "expected mid-flight split share, got {mid}");
+
+        assert!(!m.tick_at(1.0).active);
+        assert_eq!(m.split_share("pane-new"), None);
+    }
+
+    #[test]
+    fn split_pane_share_retargets_from_current_value() {
+        let mut m = MotionRuntime::new();
+        m.animate_in_tests = true;
+
+        m.animate_share("pane-new", 0.0, 1.0);
+        assert!(m.tick_at(0.10).active);
+        let before = m.split_share("pane-new").unwrap();
+        m.animate_share("pane-new", before, 0.0);
+        assert!(m.tick_at(0.12).active);
+        let reversed = m.split_share("pane-new").unwrap();
+        assert!(reversed < before, "expected reversal from {before}, got {reversed}");
+        assert!(!m.tick_at(1.0).active);
+        assert_eq!(m.split_share("pane-new"), None);
+    }
+
+    #[test]
+    fn zoom_transition_retargets_both_directions() {
+        let mut m = MotionRuntime::new();
+        m.animate_in_tests = true;
+
+        m.animate_zoom("p1", 0.0, 1.0);
+        assert_eq!(m.zoom_transition().unwrap().0, "p1");
+        assert_eq!(m.zoom_transition().unwrap().1, 0.0);
+        assert!(m.tick_at(0.10).active);
+        let growing = m.zoom_transition().unwrap().1;
+        assert!(growing > 0.0 && growing < 1.0, "expected mid zoom, got {growing}");
+
+        m.animate_zoom("p1", growing, 0.0);
+        assert!(m.tick_at(0.12).active);
+        let shrinking = m.zoom_transition().unwrap().1;
+        assert!(shrinking < growing, "expected unzoom reversal, got {shrinking}");
+        assert!(!m.tick_at(1.0).active);
+        assert_eq!(m.zoom_transition(), None);
+    }
+
+    #[test]
     fn overlay_enter_and_exit_settle() {
         let mut m = MotionRuntime::new();
         m.animate_in_tests = true;
@@ -293,5 +465,22 @@ mod tests {
         let done = m.tick_at(1.0);
         assert!(!done.active);
         assert_eq!(done.finished_overlays, vec!["palette"]);
+    }
+
+    #[test]
+    fn pane_exit_settle_lifecycle() {
+        let mut m = MotionRuntime::new();
+        m.animate_in_tests = true;
+
+        assert!(m.exit_pane("p2"));
+        let mid = m.tick_at(0.10);
+        assert!(mid.active);
+        assert!(mid.finished_panes.is_empty());
+        let s = m.split_share("p2").unwrap();
+        assert!(s > 0.0 && s < 1.0, "expected shrinking share, got {s}");
+
+        let done = m.tick_at(1.0);
+        assert!(!done.active);
+        assert_eq!(done.finished_panes, vec!["p2"]);
     }
 }

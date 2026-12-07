@@ -3017,6 +3017,7 @@ impl AppWindow {
             .and_then(|_| self.initial_size(&root, &new, window));
         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
         self.model.split(&target, axis, &new, &addr);
+        self.motion.animate_share(&new, 0.0, 1.0);
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
@@ -3033,6 +3034,7 @@ impl AppWindow {
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
         self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
+        self.motion.animate_share(&new, 0.0, 1.0);
         Ok(json!({ "pane": new }))
     }
 
@@ -3570,7 +3572,13 @@ impl AppWindow {
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    let from = self.motion.zoom_transition().map_or(0.0, |(_, p)| p);
+                    let was_zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
                     self.model.toggle_zoom(&pane);
+                    let zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
+                    let target = zoomed.clone().or(was_zoomed).unwrap_or_else(|| pane.clone());
+                    let to = if zoomed.is_some() { 1.0 } else { 0.0 };
+                    self.motion.animate_zoom(&target, from, to);
                 }
             }
             "pane.focus" => {
@@ -3911,23 +3919,19 @@ impl AppWindow {
                     "layout.show" => false,
                     _ => true,
                 };
-                if let Some(target_px) = px_size {
-                    if want_hide {
-                        let was_hidden = self.chrome.find(id).is_some_and(|n| n.hidden);
-                        if !was_hidden && self.motion.hide_node(id, target_px) {
-                            cx.notify();
-                        } else if let Some(n) = self.chrome_mut().find_mut(id) {
-                            n.hidden = true;
-                        }
-                    } else {
-                        if let Some(n) = self.chrome_mut().find_mut(id) {
-                            n.hidden = false;
-                        }
-                        self.motion.show_node(id);
+                if want_hide {
+                    let was_hidden = self.chrome.find(id).is_some_and(|n| n.hidden);
+                    if !was_hidden && self.motion.hide_node(id, px_size.unwrap_or(0.0)) {
                         cx.notify();
+                    } else if let Some(n) = self.chrome_mut().find_mut(id) {
+                        n.hidden = true;
                     }
-                } else if let Some(n) = self.chrome_mut().find_mut(id) {
-                    n.hidden = want_hide;
+                } else {
+                    if let Some(n) = self.chrome_mut().find_mut(id) {
+                        n.hidden = false;
+                    }
+                    self.motion.show_node(id);
+                    cx.notify();
                 }
             }
             "layout.resize" => {
@@ -5119,14 +5123,35 @@ impl AppWindow {
             Kind::Row { children } | Kind::Column { children } => {
                 let axis = n.axis().unwrap();
                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
-                let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+                let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden || self.motion.is_exiting_node(&c.id)).collect();
                 let gap = pane_size::gap(n, frame.map(|f| f.style));
                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
-                let total: f32 = shown
+                let zoom = self.motion.zoom_transition();
+                let base: Vec<f32> = shown
                     .iter()
-                    .map(|c| pane_size::weight(c))
-                    .sum::<f32>()
-                    .max(f32::EPSILON);
+                    .map(|c| {
+                        let weight = pane_size::weight(c);
+                        match self.motion.split_share(&c.id) {
+                            Some(share) if weight > 0.0 => weight * share,
+                            _ => weight,
+                        }
+                    })
+                    .collect();
+                let base_total: f32 = base.iter().copied().sum::<f32>().max(f32::EPSILON);
+                let zoomed_weight = zoom.and_then(|(target, _)| shown.iter().position(|c| c.id == target))
+                    .map(|i| base[i])
+                    .unwrap_or(0.0);
+                let shares: Vec<f32> = base
+                    .into_iter()
+                    .map(|weight| match zoom {
+                        Some((_, progress)) if progress > 0.0 && weight > 0.0 => {
+                            let others = (base_total - zoomed_weight - weight).max(0.0);
+                            weight + others * progress
+                        }
+                        _ => weight,
+                    })
+                    .collect();
+                let total: f32 = shares.iter().sum::<f32>().max(f32::EPSILON);
                 for (i, child) in shown.iter().enumerate() {
                     if i > 0 {
                         el = el.child(self.separator(n, axis, gap, i - 1, rendered_dividers, cx));
@@ -5151,7 +5176,11 @@ impl AppWindow {
                         };
                         el = el.child(slot);
                     } else {
-                        slot = sized(slot, child, axis, total);
+                        slot = sized_with_weight(slot, child, axis, total, shares[i]);
+                        let slot = match self.motion.node_presence(&child.id) {
+                            Some(presence) => slot.opacity(presence.clamp(0.0, 1.0)),
+                            None => slot,
+                        };
                         el = el.child(slot.child(rendered));
                     }
                 }
@@ -5236,7 +5265,11 @@ impl AppWindow {
                             (Some(pane), Some(style)) if std::ptr::eq(pane, style) => scope.for_tab(n, &tab.root, style),
                             _ => scope,
                         };
-                        self.render_node(tab.shown(), focused, frame, tab_scope, rendered_dividers, cx)
+                        let motion_zoom = self.motion.zoom_transition();
+                        let shown = motion_zoom
+                            .and_then(|(target, _)| tab.root.find(target))
+                            .unwrap_or_else(|| tab.shown());
+                        self.render_node(shown, focused, frame, tab_scope, rendered_dividers, cx)
                     }
                     None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                     None => {
@@ -6083,6 +6116,17 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     wrapper.link_handlers = link_handlers;
     wrapper.divider = Some(Divider { width: 1.0, color: "border".into(), hover: None, active: None });
     *root = wrapper;
+}
+
+fn sized_with_weight(slot: Div, n: &Node, axis: Axis, total_weight: f32, weight: f32) -> Div {
+    let mut slot = sized(slot, n, axis, total_weight.min(f32::MAX));
+    match n.size {
+        Some(Span::Px { .. }) => {}
+        _ => {
+            slot.style().flex_grow = Some((weight / total_weight).max(0.0));
+        }
+    }
+    slot
 }
 
 fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
