@@ -1149,11 +1149,16 @@ impl BrowserEngine for WebKitEngine {
         };
 
         if let Some(gdk_win) = gdk_win {
-            let phys_x = x * tab.scale;
-            let phys_y = y * tab.scale;
+            let alloc = tab.webview.allocation();
+            let aw = alloc.width().max(1) as f64;
+            let ah = alloc.height().max(1) as f64;
+            let lw = tab.logical_width.max(1) as f64;
+            let lh = tab.logical_height.max(1) as f64;
+            let ev_x = (x / lw) * aw;
+            let ev_y = (y / lh) * ah;
             match kind {
                 "move" => {
-                    dispatch_gdk_motion(&tab.webview, &gdk_win, phys_x, phys_y, tab.pressed_buttons);
+                    dispatch_gdk_motion(&tab.webview, &gdk_win, ev_x, ev_y, tab.pressed_buttons);
                     return Ok(());
                 }
                 "down" => {
@@ -1162,8 +1167,8 @@ impl BrowserEngine for WebKitEngine {
                         &tab.webview,
                         &gdk_win,
                         gdk::EventType::ButtonPress,
-                        phys_x,
-                        phys_y,
+                        ev_x,
+                        ev_y,
                         gdk_btn,
                         tab.pressed_buttons,
                     );
@@ -1177,8 +1182,8 @@ impl BrowserEngine for WebKitEngine {
                         &tab.webview,
                         &gdk_win,
                         gdk::EventType::ButtonRelease,
-                        phys_x,
-                        phys_y,
+                        ev_x,
+                        ev_y,
                         gdk_btn,
                         state,
                     );
@@ -1188,13 +1193,13 @@ impl BrowserEngine for WebKitEngine {
                 "click" => {
                     let (gdk_btn, mask) = gdk_button_and_mask(button);
                     let pressed = tab.pressed_buttons;
-                    dispatch_gdk_motion(&tab.webview, &gdk_win, phys_x, phys_y, pressed);
+                    dispatch_gdk_motion(&tab.webview, &gdk_win, ev_x, ev_y, pressed);
                     dispatch_gdk_button(
                         &tab.webview,
                         &gdk_win,
                         gdk::EventType::ButtonPress,
-                        phys_x,
-                        phys_y,
+                        ev_x,
+                        ev_y,
                         gdk_btn,
                         pressed,
                     );
@@ -1205,8 +1210,8 @@ impl BrowserEngine for WebKitEngine {
                             &tab.webview,
                             &release_win,
                             gdk::EventType::ButtonRelease,
-                            phys_x,
-                            phys_y,
+                            ev_x,
+                            ev_y,
                             gdk_btn,
                             pressed | mask,
                         );

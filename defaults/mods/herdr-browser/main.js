@@ -602,7 +602,13 @@ export default class HerdrBrowser extends View {
       "tab.viewport",
       { tab_id: tab.id, width: w, height: h, mobile: false, scale },
       ["viewport", String(w), String(h), "--scale", String(scale), "--tab", tab.id],
-    ).catch(() => {});
+    ).then((updated) => {
+      if (updated && updated.id === tab.id) {
+        tab.width = updated.width || w;
+        tab.height = updated.height || h;
+        tab.scale = updated.scale || scale;
+      }
+    }).catch(() => {});
   }
 
   selectOption(opt, cx) {
