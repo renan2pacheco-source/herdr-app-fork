@@ -35,6 +35,7 @@ export default class HerdrSim extends View {
     this.devices = []; // [{ id, name, os, booted, avd }]
     this.picking = false;
     this.booting = new Set();
+    this.stopping = new Set();
     this.status = "idle"; // idle | starting | ready | disconnected
     this.error = null;
     this.metrics = null;
@@ -175,7 +176,7 @@ export default class HerdrSim extends View {
   }
 
   bootAvd(device, cx) {
-    if (!device?.avd || this.booting.has(device.id)) return;
+    if (!device?.avd || this.booting.has(device.id) || this.stopping.has(device.id)) return;
     this.serial = device.id;
     this.booting.add(device.id);
     this.error = null;
@@ -213,7 +214,7 @@ export default class HerdrSim extends View {
 
   start(cx) {
     const serial = this.serial.trim();
-    if (!serial || serial.startsWith("avd:") || this.status === "starting") return;
+    if (!serial || serial.startsWith("avd:") || this.status === "starting" || this.stopping.has(serial)) return;
     const generation = ++this.generation;
     this.status = "starting";
     this.error = null;
@@ -271,6 +272,41 @@ export default class HerdrSim extends View {
     this.status = "idle";
     this.error = null;
     cx.notify();
+  }
+
+  shutdownAvd(cx) {
+    const serial = this.serial.trim();
+    if (!serial || !serial.startsWith("emulator-") || this.stopping.has(serial)) return;
+    const avdName = this.targetDevice()?.avd ?? null;
+    this.stop(cx);
+    this.stopping.add(serial);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runAndroidCli(
+          ["stop", "--serial", serial, "--json"],
+          { timeout: 30_000 },
+        );
+        if (res.code !== 0) {
+          throw new Error(res.stderr || res.stdout || `exit ${res.code}`);
+        }
+        this.stopping.delete(serial);
+        if (this.closed) return;
+        this.devices = await this.fetchDevices();
+        if (this.closed) return;
+        if (this.serial === serial) {
+          const next = (avdName && this.devices.find((d) => !d.booted && d.avd === avdName))
+            || this.devices.find((d) => d.id === serial)
+            || this.devices[0];
+          this.serial = next ? next.id : "";
+        }
+      } catch (e) {
+        this.stopping.delete(serial);
+        if (this.closed) return;
+        this.error = `Falha ao desligar AVD: ${String(e)}`;
+      }
+      cx.notify();
+    });
   }
 
   async sendKey(keycode, cx) {
@@ -462,7 +498,9 @@ export default class HerdrSim extends View {
     const ready = this.status === "ready" && Boolean(this.session);
     const dev = this.targetDevice();
     const isBooting = this.booting.has(this.serial);
-    const canBoot = Boolean(dev && !dev.booted && dev.avd && !isBooting);
+    const isStopping = this.stopping.has(this.serial);
+    const isEmulator = this.serial.startsWith("emulator-");
+    const canBoot = Boolean(dev && !dev.booted && dev.avd && !isBooting && !isStopping);
     return h_flex().h(HEADER).flex_none().items_center().justify_end().gap(2)
       .child(this.toolBtn(t, "sim-back", "chevron-left", "Voltar (Back)", ready, (cx) => this.sendKey(ANDROID_KEY.BACK, cx)))
       .child(this.toolBtn(t, "sim-home", "home", "Início (Home)", ready, (cx) => this.sendKey(ANDROID_KEY.HOME, cx)))
@@ -472,9 +510,11 @@ export default class HerdrSim extends View {
         this.showTextBar = !this.showTextBar;
         cx.notify();
       }))
-      .child(this.toolBtn(t, "sim-power", "power", ready ? "Desconectar" : isBooting ? "Iniciando AVD…" : canBoot ? "Iniciar AVD" : "Conectar", ready || canBoot || (!isBooting && Boolean(this.serial)), (cx) => {
-        if (ready) this.stop(cx);
-        else if (canBoot) this.bootAvd(dev, cx);
+      .child(this.toolBtn(t, "sim-power", "power", ready ? (isEmulator ? "Desligar AVD" : "Desconectar") : isStopping ? "Desligando AVD…" : isBooting ? "Iniciando AVD…" : canBoot ? "Iniciar AVD" : "Conectar", ready || canBoot || (!isBooting && !isStopping && Boolean(this.serial)), (cx) => {
+        if (ready) {
+          if (isEmulator) this.shutdownAvd(cx);
+          else this.stop(cx);
+        } else if (canBoot) this.bootAvd(dev, cx);
         else this.start(cx);
       }))
       .child(this.toolBtn(t, "sim-metrics", "settings", "Telemetria H.264", Boolean(this.metrics), (cx) => {
@@ -485,6 +525,7 @@ export default class HerdrSim extends View {
 
   note() {
     if (this.error) return this.error;
+    if (this.stopping.has(this.serial)) return "Desligando emulador Android…";
     if (this.booting.has(this.serial)) return "Iniciando emulador Android…";
     switch (this.status) {
       case "ready": return null;
