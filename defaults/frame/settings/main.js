@@ -104,6 +104,15 @@ export default class Settings extends View {
     this.filter = "";
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
+    this.themePicking = { dark: false, light: false };
+    this.themeNames = [];
+    this.themeMatches = ["graphite", "ink", "moss", "paper"];
+    this.themeColors = Object.create(null);
+    this.themeFilter = "";
+    this.themeFilterInput = InputState.new({ placeholder: "Filter themes..." });
+    this.themeFilterInput.on("change", (_e, cx) => { this.themeFilter = this.themeFilterInput.value(); this.filterThemes(cx); cx.notify(); });
+    // Theme names load on first picker open, not here: listing the folder in init
+    // makes every settings render pay for it (and breaks check/test harnesses).
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
     this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
@@ -616,51 +625,153 @@ export default class Settings extends View {
       );
   }
 
-  themePicker(t, light) {
+  // A settings frame can't afford themes(): it resolves every palette into ~30 colors
+  // each, which blows the script's render budget with hundreds of installed themes.
+  // List the files once, then load only the two colors the visible rows draw.
+  async loadThemes(cx) {
+    try {
+      const listing = await exec("ls", ["-1", `${appHome()}/themes`]);
+      if (listing.code !== 0) return;
+      this.themeNames = listing.stdout.split(/\r?\n/).filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)).sort();
+      this.filterThemes(cx);
+      cx.notify();
+    } catch (_) { /* no themes folder: the built-in presets still work */ }
+  }
+
+  loadThemeColors(names, cx) {
+    const missing = names.filter((n) => !(n in this.themeColors));
+    if (!missing.length) return;
+    cx.spawn(async (cx) => {
+      for (const name of missing) {
+        try {
+          const d = JSON.parse(await readTextFile(`${appHome()}/themes/${name}.json`));
+          this.themeColors[name] = { background: d.background, accent: d.colors?.accent || d.ansi?.[4] || d.foreground };
+        } catch (_) {
+          this.themeColors[name] = null;
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  // Filtering runs here, in event handlers — never in render: scanning hundreds of
+  // installed theme names inside render blows the script's budget ("interrupted").
+  filterThemes(cx) {
+    const q = this.themeFilter.toLowerCase();
+    const excluded = layouts();
+    this.themeMatches = ["graphite", "ink", "moss", "paper", ...this.themeNames]
+      .filter((n) => (n === shared("layout") || !excluded.includes(n)) && n.toLowerCase().includes(q));
+    const s = settings();
+    this.loadThemeColors([...this.themeMatches.slice(0, 12), s.theme_light, s.theme_dark].filter(Boolean), cx);
+  }
+
+  themePicker(t, light, cx) {
     const s = settings();
     const current = light ? s.theme_light : s.theme_dark;
-    return h_flex()
-      .max_w_full()
-      .flex_wrap()
-      .gap(6)
-      .children(
-        // A theme named like a layout (themes/win98.json) is that layout's own.
-        themes()
-          .filter((x) => Boolean(x.light) === light && (x.name === shared("layout") || !layouts().includes(x.name)))
-          .map(({ name, colors: c }) => {
-          const on = name === current;
-          const label = name.replace(/[-_]+/g, " ").replace(/(^|\s)\p{L}/gu, (initial) => initial.toUpperCase());
-          const dot = (color) => div().w(6).h(6).rounded(3).bg(color);
-          return this.pickerTile(t, on)
-            .id(`st-t-${name}`)
-            .role("button")
-            .accessibility_label(label)
-            .aria_selected(on)
-            .tooltip(label)
-            .w(90)
-            .on_click((_e, cx) => {
-              run("app.theme", { name });
-              cx.notify();
-            })
-            .child(
-              v_flex()
-                .h(30)
-                .w_full()
-                .p(5)
-                .justify_end()
-                .gap(3)
-                .rounded(6)
+    const which = light ? "light" : "dark";
+    const open = this.themePicking[which];
+    const labelOf = (name) => name.replace(/[-_]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+    const matches = this.themeMatches;
+    const fallback = { background: t.background, accent: t.accent };
+    const item = (name) => ({ name, label: labelOf(name), colors: this.themeColors[name] || fallback });
+    const shown = matches.slice(0, 12).map(item);
+    const selected = current ? item(current) : null;
+    const close = (cx) => {
+      this.themePicking[which] = false;
+      this.handle.focus();
+      cx.notify();
+    };
+    const swatch = (colors) =>
+      h_flex()
+        .w(18)
+        .h(10)
+        .overflow_hidden()
+        .rounded(3)
+        .child(div().w(9).h(12).bg(colors.background))
+        .child(div().w(9).h(12).bg(colors.accent));
+    const label = selected?.label ?? current ?? "Theme";
+    const trigger = h_flex()
+      .id(`st-t-${which}`)
+      .px(7)
+      .py(3)
+      .gap(7)
+      .items_center()
+      .rounded(7)
+      .border_1()
+      .border_color(open ? t.accent : t.border)
+      .bg(t.raised)
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        this.themePicking[which] = !open;
+        this.themeFilter = "";
+        this.themeFilterInput.set_value("");
+        if (!open) {
+          this.themeFilterInput.focus();
+          if (this.themeNames.length) this.filterThemes(cx);
+          else cx.spawn(async (cx) => this.loadThemes(cx));
+        }
+        else this.handle.focus();
+        cx.notify();
+      })
+      .when(Boolean(selected), (el) => el.child(swatch(selected.colors || fallback)))
+      .child(div().text_size(13).text_color(t.foreground).child(label))
+      .child(div().w(16).h(16).rounded(8).bg(t.hover).text_center().text_size(10).text_color(t.muted).child("⇅"));
+    return Popup.new(`st-tp-${which}`, trigger).when(open, (el) => el.content(
+      v_flex()
+        .id(`st-theme-list-${which}`)
+        .w(268)
+        .on_mouse_down_out((_e, cx) => close(cx))
+        .rounded(8)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+        .child(
+          h_flex()
+            .px(12)
+            .py(1)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .border_b(1)
+            .border_color(t.border)
+            .child(svg("mods/workspace-chrome/search.svg").size(12).text_color(t.muted))
+            .child(Input.new(this.themeFilterInput).h(28).text_color(t.foreground))
+            .child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10).text_color(t.muted).child("Esc")),
+        )
+        .child(
+          div()
+            .id(`st-tl-${which}`)
+            .h(340)
+            .p(3)
+            .overflow_y_scrollbar()
+            .children(shown.map((item) => {
+              const on = item.name === current;
+              return h_flex()
+                .id(`st-ti-${which}-${item.name}`)
+                .h(35)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
                 .border_1()
-                .border_color(t.border)
-                .bg(c.background)
-                .child(div().h(3).w(36).rounded(2).bg(c.terminal_foreground))
-                .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
-            )
-            .child(
-              div().w_full().truncate().text_center().text_size(11).text_color(on ? t.foreground : t.muted).child(label),
-            );
-        }),
-      );
+                .border_color(on ? t.accent : t.background)
+                .when(on, (e) => e.bg(t.selected))
+                .when(!on, (e) => e.hover((s) => s.bg(t.hover)))
+                .on_click((_e, cx) => {
+                  run("app.theme", { name: item.name });
+                  close(cx);
+                })
+                .when(on, (e) => e.child(div().w(10).text_size(11).text_color(t.accent).child("✓")))
+                .child(swatch(item.colors))
+                .child(div().truncate().text_size(13.5).font_medium().text_color(t.foreground).child(item.label));
+            })),
+        )
+        .when(matches.length > shown.length, (e) =>
+          e.child(div().px(12).py(6).text_size(11).text_color(t.muted).child("More results below")),
+        ),
+    ));
   }
 
   // The font in use, written in itself; a click opens the list.
@@ -807,8 +918,8 @@ export default class Settings extends View {
       .child(this.layoutPicker(t, cx))
       .child(this.group(t, "Theme", [
         this.row(t, "Appearance", "Light or dark, or as your system is now.", this.appearancePicker(t, cx)),
-        this.row(t, "Dark", null, this.themePicker(t, false)),
-        this.row(t, "Light", null, this.themePicker(t, true)),
+        this.row(t, "Dark", null, this.themePicker(t, false, cx)),
+        this.row(t, "Light", null, this.themePicker(t, true, cx)),
       ], "For the layout you're in: each layout keeps its own light and dark theme."))
       .child(this.group(t, "Size and fonts", typography));
   }
@@ -1886,8 +1997,9 @@ export default class Settings extends View {
       .id("settings")
       .track_focus(this.handle)
       .bg(t.chrome)
-      .when(Boolean(this.picking), (el) => el.on_action("overlay.close", (_e, cx) => {
+      .when(Boolean(this.picking) || this.themePicking.dark || this.themePicking.light, (el) => el.on_action("overlay.close", (_e, cx) => {
         this.picking = null;
+        this.themePicking = { dark: false, light: false };
         this.handle.focus();
         cx.stop_propagation();
         cx.notify();
@@ -1908,6 +2020,7 @@ export default class Settings extends View {
         }
         if (k === "escape") {
           if (this.picking) this.picking = null;
+          else if (this.themePicking.dark || this.themePicking.light) this.themePicking = { dark: false, light: false };
           else return this.close();
           this.handle.focus();
         } else return;
