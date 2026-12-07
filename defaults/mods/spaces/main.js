@@ -231,7 +231,7 @@ export default class Spaces extends View {
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(1000, (cx) => this.checkNew(cx));
   }
 
   checkNew(cx) {
@@ -249,9 +249,11 @@ export default class Spaces extends View {
       this.lastAutoSleepCheck = now;
       this.checkAutoSleep(now, sp);
     }
-    const due = this.due(now, sp, panes());
-    if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    if (window()?.visible) {
+      const due = this.due(now, sp, panes());
+      if (due.size) this.refreshGit(due, cx);
+      if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    }
   }
 
   checkAutoSleep(now, sp) {
@@ -856,7 +858,7 @@ export default class Spaces extends View {
       .when(!collapsed && this.autoSleepMenu, (el) => el.child(this.autoSleepBar(t, cx)))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+        .on_size_change((_size, _cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
         .children([...list, ...sleepingRows]));
   }

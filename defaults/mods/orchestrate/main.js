@@ -38,7 +38,7 @@ export default class Orchestrate extends View {
     this.loadId = 0;
     this.error = "";
     if (checking()) return;
-    cx.timer.every(5000, (cx) => {
+    cx.timer.every(15000, (cx) => {
       if (window()?.visible !== false && !this.loading) this.load(cx, true);
     });
     cx.spawn(async (cx) => this.load(cx));

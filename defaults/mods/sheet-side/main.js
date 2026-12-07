@@ -5,6 +5,7 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { beginFrame, endFrame, snapAgents, snapSpaces } from "./snapshot.js";
 
 export default class SheetSide extends View {
   init(_props, cx) {
@@ -56,7 +57,7 @@ export default class SheetSide extends View {
   // "Agents 12": the window has no status row to count them. Grouped by space, no
   // "Needs you" group says how many need you, so the heading does.
   agentsTitle(t) {
-    const list = agents();
+    const list = snapAgents();
     const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
     return h_flex().gap(6).items_center().child("Agents")
       .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
@@ -99,7 +100,7 @@ export default class SheetSide extends View {
 
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
-    const allSpaces = spaces();
+    const allSpaces = snapSpaces();
     const spaceRows = this.spaces.rows(t, narrow, allSpaces);
     const active = allSpaces.find(s => s.active)?.id;
     if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
@@ -118,10 +119,9 @@ export default class SheetSide extends View {
         .child(this.button(t, "sheet-new-space", "plus", "Adicionar projeto ou workspace", () => openOverlay({ mod: "project-add", kind: "dialog", width: 520, height: 420 }))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-        .on_size_change((_size, cx) => {
+        .on_size_change((_size, _cx) => {
           if (this.spaces.activeAt < 0) return;
           this.revealSpace();
-          cx.notify();
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
         .children(spaceRows));
@@ -134,7 +134,7 @@ export default class SheetSide extends View {
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
     return v_flex().size_full().min_h(0).text_size(13)
       .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
-      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+      .when(!narrow && snapAgents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
@@ -152,11 +152,16 @@ export default class SheetSide extends View {
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
     const narrow = !expanded(width);
     if (this.part === "top") rememberWidth(root, node);
-    switch (this.part) {
-      case "top": return this.top(t, narrow, window()?.platform === "macos", width);
-      case "foot": return this.footer(t, narrow);
-      case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
-      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    beginFrame();
+    try {
+      switch (this.part) {
+        case "top": return this.top(t, narrow, window()?.platform === "macos", width);
+        case "foot": return this.footer(t, narrow);
+        case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
+        default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+      }
+    } finally {
+      endFrame();
     }
   }
 }

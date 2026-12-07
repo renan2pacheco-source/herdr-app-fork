@@ -7,6 +7,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 import { labelsFor, age, appIcon, mark } from "./agents.js";
+import { snapAgents, snapFocused, snapPanes, snapSpaces, snapTerminals } from "./snapshot.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -134,7 +135,7 @@ export class SpaceList {
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
     // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(1000, cx => { if (window()?.visible) this.checkNew(cx); });
   }
 
   save(key, value) {
@@ -361,7 +362,7 @@ export class SpaceList {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+    const { locations } = spaceLocations(sp, snapPanes());
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
@@ -457,10 +458,10 @@ export class SpaceList {
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const allAgents = collapsed ? [] : agents();
+    const allAgents = collapsed ? [] : snapAgents();
     const labels = collapsed ? new Map() : labelsFor(allAgents);
-    const focusedAddr = collapsed ? null : focused()?.agent;
-    const allTerms = collapsed ? [] : terminals();
+    const focusedAddr = collapsed ? null : snapFocused()?.agent;
+    const allTerms = collapsed ? [] : snapTerminals();
     let changed = {};
     if (!collapsed) {
       try { changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}") ?? {}; } catch { changed = {}; }
@@ -639,7 +640,7 @@ export class SpaceList {
         this.pressed = null;
         this.over = null;
         if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
+          const index = snapSpaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();

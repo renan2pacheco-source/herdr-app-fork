@@ -85,6 +85,7 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    this.pendingFile = props()?.file ?? null;
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
@@ -269,6 +270,12 @@ export default class Files extends View {
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
+    if (this.pendingFile && this.context && !this.loading) {
+      const file = this.pendingFile;
+      this.pendingFile = null;
+      const rel = this.root && file.startsWith(this.root + "/") ? file.slice(this.root.length + 1) : file;
+      this.show(rel, cx);
+    }
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
