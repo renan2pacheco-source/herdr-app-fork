@@ -239,6 +239,7 @@ export default class Tabs extends View {
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
+    const browserPane = onSheet.find(p => p.mod === "herdr-browser");
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -274,6 +275,16 @@ export default class Tabs extends View {
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
+        .child(h_flex().id("herdr-browser").size(28).flex_none().items_center().justify_center().rounded(7)
+          .accessibility_label("Browser").tooltip("Browser")
+          .when(Boolean(browserPane), el => el.bg(t.selected)).text_color(browserPane ? t.foreground : t.muted)
+          .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
+          .on_click(() => {
+            if (browserPane) run("pane.close", { pane: browserPane.pane });
+            else if (selected) run("pane.split", { direction: "right", mod: "herdr-browser" });
+            else run("tab.new", { name: "Browser", mod: "herdr-browser", focus: true });
+          })
+          .child(svg("icons/ui/globe.svg").size(14)))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

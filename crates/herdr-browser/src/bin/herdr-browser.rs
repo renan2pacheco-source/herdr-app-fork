@@ -257,8 +257,8 @@ enum Cmd {
     Viewport {
         width: u32,
         height: u32,
-        #[arg(long)]
-        scale: Option<f64>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
         #[arg(long)]
         mobile: bool,
         #[arg(long)]
@@ -595,10 +595,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Viewport { width, height, scale, mobile, tab } => {
-            let mut params = json!({ "tab_id": tab, "width": width, "height": height, "mobile": mobile });
-            if let Some(s) = scale {
-                params["scale"] = json!(s);
-            }
+            let params = json!({
+                "tab_id": tab,
+                "width": width,
+                "height": height,
+                "scale": scale,
+                "mobile": mobile,
+            });
             let res = send_rpc("tab.viewport", params)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -906,6 +909,7 @@ fn run_daemon() -> Result<()> {
         engine.pump_events();
         flush_history(&engine, &store);
         let mut handled = false;
+        let mut active_rpc = false;
         while let Ok((mut stream, _)) = listener.accept() {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
                 continue;
@@ -917,13 +921,24 @@ fn run_daemon() -> Result<()> {
             if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                 handled = true;
                 let resp = match serde_json::from_str::<RpcRequest>(&line) {
-                    Ok(req) => handle_rpc(&req, &mut engine, &store, &mut deltas),
-                    Err(e) => RpcResponse {
-                        id: 0,
-                        ok: false,
-                        result: None,
-                        error: Some(format!("bad json: {e}")),
-                    },
+                    Ok(req) => {
+                        if !matches!(
+                            req.method.as_str(),
+                            "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+                        ) {
+                            active_rpc = true;
+                        }
+                        handle_rpc(&req, &mut engine, &store, &mut deltas)
+                    }
+                    Err(e) => {
+                        active_rpc = true;
+                        RpcResponse {
+                            id: 0,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("bad json: {e}")),
+                        }
+                    }
                 };
                 if let Ok(out) = serde_json::to_string(&resp) {
                     let _ = stream.write_all(out.as_bytes());
@@ -932,8 +947,10 @@ fn run_daemon() -> Result<()> {
                 }
             }
         }
-        if handled {
+        if active_rpc {
             last_activity_at = Instant::now();
+        }
+        if handled {
             engine.pump_events();
             flush_history(&engine, &store);
         }
@@ -1058,16 +1075,15 @@ fn dispatch_rpc(
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             let width = p.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
             let height = p.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-            let scale = p.get("scale").and_then(|v| v.as_f64()).unwrap_or(2.0);
+            let scale = p.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
             let mobile = p.get("mobile").and_then(|v| v.as_bool()).unwrap_or(false);
             engine.set_viewport(&tab_id, ViewportSpec { width, height, scale, mobile })?;
-            let actual_scale = engine
+            let tab = engine
                 .list_tabs()
                 .into_iter()
                 .find(|t| t.id == tab_id)
-                .map(|t| t.scale)
-                .unwrap_or(scale);
-            Ok(json!({ "width": width, "height": height, "scale": actual_scale, "mobile": mobile }))
+                .context("tab not found")?;
+            Ok(serde_json::to_value(tab)?)
         }
         "tab.devtools" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;

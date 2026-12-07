@@ -1,6 +1,6 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { checking, exec, nextCommand, panes, props, run, theme } from "herdr";
+import { checking, exec, nextCommand, panes, props, run, spaces, theme } from "herdr";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -95,7 +95,8 @@ export default class HerdrBrowser extends View {
     this.pointerDownInViewport = false;
     this.pointerDownPt = null;
     this.pointerDragged = false;
-    this.hidpi = true;
+    this.hidpi = false;
+    this.lastInteractionAt = Date.now();
     this.selectMenu = null;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
@@ -218,6 +219,7 @@ export default class HerdrBrowser extends View {
   }
 
   sendMouse(kind, pt, button, tabId) {
+    this.lastInteractionAt = Date.now();
     const x = Math.round(pt.x);
     const y = Math.round(pt.y);
     const b = button ?? 0;
@@ -232,6 +234,7 @@ export default class HerdrBrowser extends View {
 
   async sendMouseMove(pt, tabId) {
     if (this.moveInFlight) return;
+    this.lastInteractionAt = Date.now();
     this.moveInFlight = true;
     const x = Math.round(pt.x);
     const y = Math.round(pt.y);
@@ -251,6 +254,7 @@ export default class HerdrBrowser extends View {
   }
 
   sendKey(kind, key, tabId, mods = 0) {
+    this.lastInteractionAt = Date.now();
     return this.enqueueInput(() =>
       this.fastRpc(
         "page.key",
@@ -261,6 +265,7 @@ export default class HerdrBrowser extends View {
   }
 
   queueScroll(x, y, dx, dy, tabId, cx) {
+    this.lastInteractionAt = Date.now();
     if (!this.scrollPending) {
       this.scrollPending = { x, y, dx, dy, tabId };
     } else {
@@ -334,6 +339,7 @@ export default class HerdrBrowser extends View {
           }
         }
         this.syncUrlFromActive(cx, true);
+        this.syncViewportToPane(this.viewSize);
       } catch (err) {
         this.error = `Erro ao iniciar herdr-browser: ${String(err)}`;
       }
@@ -346,8 +352,17 @@ export default class HerdrBrowser extends View {
       if (this.closed) return;
       this.pollTick++;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
-      if (this.activeTab()?.shm_path && !overlayOpen) {
-        cx.notify();
+      const tab = this.activeTab();
+      if (tab?.shm_path && !overlayOpen) {
+        const active = Boolean(
+          tab.is_loading
+          || this.drawMode
+          || this.pickingElement
+          || (Date.now() - this.lastInteractionAt < 1500)
+        );
+        if (active || this.pollTick % 6 === 0) {
+          cx.notify();
+        }
       }
       const checkTabs = this.pollTick % 25 === 0;
       const checkEvents = this.pickingElement || Boolean(this.selectMenu) || this.pollTick % 6 === 0;
@@ -443,11 +458,13 @@ export default class HerdrBrowser extends View {
     this.lastServerActiveId = tabId;
     this.urlEditing = false;
     this.syncUrlFromActive(cx, true);
+    this.syncViewportToPane(this.viewSize);
     cx.notify();
     this.fastRpc("tab.activate", { tab_id: tabId }, ["switch", tabId]).catch(() => {});
   }
 
   navigate(url, cx) {
+    this.lastInteractionAt = Date.now();
     const tab = this.activeTab();
     const target = (url || "").trim();
     if (!target) return;
@@ -493,6 +510,7 @@ export default class HerdrBrowser extends View {
           this.lastServerActiveId = created.id;
           this.urlEditing = false;
           this.syncUrlFromActive(cx, true);
+          this.syncViewportToPane(this.viewSize);
         }
       } catch (err) {
         this.error = String(err);
@@ -517,6 +535,7 @@ export default class HerdrBrowser extends View {
   }
 
   tabAction(cmd, extraArgs = [], cx) {
+    this.lastInteractionAt = Date.now();
     const tab = this.activeTab();
     if (!tab) return;
     const cliArgs = [cmd, "--tab", tab.id, ...extraArgs];
@@ -606,6 +625,8 @@ export default class HerdrBrowser extends View {
       if (updated && updated.id === tab.id) {
         tab.width = updated.width || w;
         tab.height = updated.height || h;
+        if (updated.phys_width) tab.phys_width = updated.phys_width;
+        if (updated.phys_height) tab.phys_height = updated.phys_height;
         tab.scale = updated.scale || scale;
       }
     }).catch(() => {});
@@ -1072,21 +1093,49 @@ export default class HerdrBrowser extends View {
 
   mapPointer(event) {
     const tab = this.activeTab();
-    const box = this.viewSize;
+    const box = event?.bounds || this.viewSize;
     if (!tab || !box || box.width <= 0 || box.height <= 0 || !event?.local_position) {
+      return null;
+    }
+    const srcW = tab.phys_width || tab.width || 1280;
+    const srcH = tab.phys_height || tab.height || 800;
+    const fitScale = Math.min(box.width / srcW, box.height / srcH);
+    if (!Number.isFinite(fitScale) || fitScale <= 0) return null;
+    const imgW = srcW * fitScale;
+    const imgH = srcH * fitScale;
+    const left = (box.width - imgW) / 2;
+    const top = (box.height - imgH) / 2;
+    const lx = event.local_position.x;
+    const ly = event.local_position.y;
+    if (lx < left || lx > left + imgW || ly < top || ly > top + imgH) {
       return null;
     }
     const tabW = tab.width || 1280;
     const tabH = tab.height || 800;
-    const lx = Math.max(0, Math.min(box.width, event.local_position.x));
-    const ly = Math.max(0, Math.min(box.height, event.local_position.y));
-    const scale = Math.min(box.width / tabW, box.height / tabH);
-    if (!Number.isFinite(scale) || scale <= 0) return null;
-    const left = (box.width - tabW * scale) / 2;
-    const top = (box.height - tabH * scale) / 2;
-    const x = Math.max(0, Math.min(tabW - 1, Math.round((lx - left) / scale)));
-    const y = Math.max(0, Math.min(tabH - 1, Math.round((ly - top) / scale)));
+    const x = Math.max(0, Math.min(tabW - 1, Math.round(((lx - left) / imgW) * tabW)));
+    const y = Math.max(0, Math.min(tabH - 1, Math.round(((ly - top) / imgH) * tabH)));
     return { x, y };
+  }
+
+  currentMosaicPane() {
+    try {
+      const activeSpace = spaces().find((s) => s.active);
+      const activeTab = activeSpace?.tabs?.find((t) => t.active);
+      if (!activeTab) return null;
+      const tabPanes = panes().filter((p) => p.tab === activeTab.id);
+      const my = tabPanes.find((p) => p.mod === "herdr-browser");
+      if (!my) return null;
+      const index = tabPanes.indexOf(my);
+      return {
+        pane: my.pane,
+        tab: activeTab.id,
+        count: tabPanes.length,
+        isLeftMost: index === 0,
+        zoomed: Boolean(my.zoomed),
+      };
+    } catch {
+      return null;
+    }
   }
 
   async close() {
@@ -1120,6 +1169,7 @@ export default class HerdrBrowser extends View {
     const t = theme();
     const tab = this.activeTab();
     const currentProfile = this.profiles.find((p) => p.id === this.profileId)?.name || "Padrão";
+    const myPane = this.currentMosaicPane();
 
     return v_flex().id("browser-root").size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
       .on_key_down((event, cx) => { this.handleGlobalKey(event, cx); })
@@ -1144,6 +1194,32 @@ export default class HerdrBrowser extends View {
         }))
         .child(this.iconBtn("browser-new-tab", "plus", "Nova aba (Ctrl+T)", (_e, cx) => this.newTab(cx), t))
         .child(div().flex_1())
+        .when(Boolean(myPane), (el) => el.child(
+          h_flex().items_center().gap(2)
+            .when(myPane.count > 1, (row) => row
+              .child(this.iconBtn(
+                "mosaic-swap",
+                myPane.isLeftMost ? "arrow-right" : "arrow-left",
+                "Trocar lado",
+                () => run("pane.swap", { pane: myPane.pane, direction: myPane.isLeftMost ? "right" : "left" }),
+                t,
+              ))
+              .child(this.iconBtn(
+                "mosaic-zoom",
+                "square",
+                myPane.zoomed ? "Restaurar" : "Maximizar",
+                () => run("pane.zoom", { pane: myPane.pane }),
+                t,
+                myPane.zoomed,
+              )))
+            .child(this.iconBtn(
+              "mosaic-close",
+              "x",
+              "Fechar painel",
+              () => run("pane.close", { pane: myPane.pane }),
+              t,
+            ))
+        ))
         .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(10.5).text_color(t.working).px(6).child(this.statusMsg))))
 
       // Toolbar + URL bar

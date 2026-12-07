@@ -86,15 +86,17 @@ struct WebKitTab {
     shm_path: PathBuf,
     frame_seq: u64,
     last_frame_sig: u64,
+    dirty: Rc<Cell<bool>>,
     last_find_query: String,
     bgra_buf: Vec<u8>,
     picker_active: Rc<Cell<bool>>,
     pressed_buttons: gdk::ModifierType,
 }
 
-fn physical_size(logical_width: u32, logical_height: u32, scale: f64) -> (i32, i32) {
-    let pw = ((logical_width as f64) * scale).round().clamp(240.0, 3840.0) as i32;
-    let ph = ((logical_height as f64) * scale).round().clamp(240.0, 2400.0) as i32;
+fn physical_size(logical_width: u32, logical_height: u32, scale: f64, gtk_scale: i32) -> (i32, i32) {
+    let gs = gtk_scale.max(1) as f64;
+    let pw = ((logical_width as f64) * scale / gs).round().clamp(120.0, 3840.0) as i32;
+    let ph = ((logical_height as f64) * scale / gs).round().clamp(120.0, 2400.0) as i32;
     (pw, ph)
 }
 
@@ -386,53 +388,100 @@ impl WebKitEngine {
         let tick = self.capture_tick;
         let active_id = self.active_tab_id.clone();
         for tab in self.tabs.values_mut() {
+            if !tab.dirty.get() && tab.frame_seq > 0 {
+                continue;
+            }
             let is_active = active_id.as_deref() == Some(tab.id.as_str());
             if !is_active && tab.frame_seq > 0 && tick % 25 != 0 {
                 continue;
             }
-            if let Some(pixbuf) = tab.window.pixbuf() {
-                let w = pixbuf.width().max(1) as u32;
-                let h = pixbuf.height().max(1) as u32;
-                let channels = pixbuf.n_channels() as usize;
-                let rowstride = pixbuf.rowstride() as usize;
-                let src = unsafe { pixbuf.pixels() };
-                let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
-                let step = (src.len() / 2048).max(1) | 1;
-                for &b in src.iter().step_by(step) {
-                    sig ^= b as u64;
-                    sig = sig.wrapping_mul(0x100000001b3);
-                }
-                if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
-                    continue;
-                }
-                let needed = (w as usize) * (h as usize) * 4;
-                if tab.bgra_buf.len() != needed {
-                    tab.bgra_buf.resize(needed, 0);
-                }
-                let row_bytes = w as usize * channels;
-                if channels == 4 {
-                    for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
-                        let src_row = &src[y * rowstride..y * rowstride + row_bytes];
-                        for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                            dst.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+            let mut captured = false;
+            if let Some(surface) = tab.window.surface() {
+                if let Ok(mut img) = gtk::cairo::ImageSurface::try_from(surface) {
+                    if img.format() == gtk::cairo::Format::ARgb32 {
+                        let w = img.width().max(1) as u32;
+                        let h = img.height().max(1) as u32;
+                        let stride = img.stride() as usize;
+                        if let Ok(data) = img.data() {
+                            let src: &[u8] = &data;
+                            let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
+                            let step = (src.len() / 2048).max(1) | 1;
+                            for &b in src.iter().step_by(step) {
+                                sig ^= b as u64;
+                                sig = sig.wrapping_mul(0x100000001b3);
+                            }
+                            if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
+                                tab.dirty.set(false);
+                                continue;
+                            }
+                            let row_bytes = (w as usize) * 4;
+                            let needed = row_bytes * (h as usize);
+                            if tab.bgra_buf.len() != needed {
+                                tab.bgra_buf.resize(needed, 0);
+                            }
+                            for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(row_bytes).enumerate() {
+                                let src_row = &src[y * stride..y * stride + row_bytes];
+                                dst_row.copy_from_slice(src_row);
+                            }
+                            if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
+                                tab.phys_width = w;
+                                tab.phys_height = h;
+                                tab.last_frame_sig = sig;
+                                tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                            }
+                            tab.dirty.set(false);
+                            captured = true;
                         }
                     }
-                } else {
-                    for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
-                        let src_row = &src[y * rowstride..y * rowstride + row_bytes];
-                        for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
-                            dst[0] = px[2];
-                            dst[1] = px[1];
-                            dst[2] = px[0];
-                            dst[3] = 255;
+                }
+            }
+            if !captured {
+                if let Some(pixbuf) = tab.window.pixbuf() {
+                    let w = pixbuf.width().max(1) as u32;
+                    let h = pixbuf.height().max(1) as u32;
+                    let channels = pixbuf.n_channels() as usize;
+                    let rowstride = pixbuf.rowstride() as usize;
+                    let src = unsafe { pixbuf.pixels() };
+                    let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
+                    let step = (src.len() / 2048).max(1) | 1;
+                    for &b in src.iter().step_by(step) {
+                        sig ^= b as u64;
+                        sig = sig.wrapping_mul(0x100000001b3);
+                    }
+                    if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
+                        tab.dirty.set(false);
+                        continue;
+                    }
+                    let needed = (w as usize) * (h as usize) * 4;
+                    if tab.bgra_buf.len() != needed {
+                        tab.bgra_buf.resize(needed, 0);
+                    }
+                    let row_bytes = w as usize * channels;
+                    if channels == 4 {
+                        for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
+                            let src_row = &src[y * rowstride..y * rowstride + row_bytes];
+                            for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                                dst.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+                            }
+                        }
+                    } else {
+                        for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
+                            let src_row = &src[y * rowstride..y * rowstride + row_bytes];
+                            for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
+                                dst[0] = px[2];
+                                dst[1] = px[1];
+                                dst[2] = px[0];
+                                dst[3] = 255;
+                            }
                         }
                     }
-                }
-                if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
-                    tab.phys_width = w;
-                    tab.phys_height = h;
-                    tab.last_frame_sig = sig;
-                    tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                    if write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf).is_ok() {
+                        tab.phys_width = w;
+                        tab.phys_height = h;
+                        tab.last_frame_sig = sig;
+                        tab.frame_seq = tab.frame_seq.wrapping_add(1);
+                    }
+                    tab.dirty.set(false);
                 }
             }
         }
@@ -556,15 +605,28 @@ impl WebKitEngine {
         picker_active: Rc<Cell<bool>>,
     ) -> WebKitTab {
         Self::apply_webview_settings(&webview);
-        let scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 2.0 };
+        let scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 1.0 };
         let user_zoom = 1.0_f64;
-        let (pw, ph) = physical_size(logical_width, logical_height, scale);
-        webview.set_zoom_level(user_zoom * scale);
+        let dirty = Rc::new(Cell::new(true));
 
         let window = gtk::OffscreenWindow::new();
-        window.set_default_size(pw, ph);
         window.add(&webview);
         window.show_all();
+
+        let gtk_scale = webview.scale_factor().max(1);
+        let (pw, ph) = physical_size(logical_width, logical_height, scale, gtk_scale);
+        webview.set_zoom_level(user_zoom * scale / (gtk_scale as f64));
+        webview.set_size_request(pw, ph);
+        window.set_default_size(pw, ph);
+        window.set_size_request(pw, ph);
+        window.resize(pw, ph);
+        window.queue_resize();
+
+        let dirty_draw = dirty.clone();
+        webview.connect_draw(move |_, _| {
+            dirty_draw.set(true);
+            gtk::glib::Propagation::Proceed
+        });
 
         let state = Rc::new(RefCell::new(TabRuntimeState::new(initial_url)));
         Self::wire_webview_signals(
@@ -577,6 +639,7 @@ impl WebKitEngine {
             scale,
             ctx,
             &picker_active,
+            &dirty,
         );
 
         let shm_path = ctx
@@ -591,14 +654,15 @@ impl WebKitEngine {
             state,
             logical_width,
             logical_height,
-            phys_width: pw as u32,
-            phys_height: ph as u32,
+            phys_width: (pw * gtk_scale) as u32,
+            phys_height: (ph * gtk_scale) as u32,
             scale,
             user_zoom,
             mobile: false,
             shm_path,
             frame_seq: 0,
             last_frame_sig: 0,
+            dirty,
             last_find_query: String::new(),
             bgra_buf: Vec::new(),
             picker_active,
@@ -616,12 +680,14 @@ impl WebKitEngine {
         scale: f64,
         ctx: &SignalCtx,
         picker_active: &Rc<Cell<bool>>,
+        dirty: &Rc<Cell<bool>>,
     ) {
         // Track load lifecycle, URL/title, back/forward state, and history on Finished.
         let st_load = state.clone();
         let hist_queue = ctx.pending_history.clone();
         let prof_load = profile_id.to_owned();
         let picker_nav = picker_active.clone();
+        let dirty_load = dirty.clone();
         webview.connect_load_changed(move |wv, event| {
             let mut st = st_load.borrow_mut();
             st.sync_from_webview(wv);
@@ -639,10 +705,12 @@ impl WebKitEngine {
                     st.load_state = LoadState::Committed;
                     st.is_loading = true;
                     picker_nav.set(false);
+                    dirty_load.set(true);
                 }
                 LoadEvent::Finished => {
                     st.load_state = LoadState::Finished;
                     st.is_loading = false;
+                    dirty_load.set(true);
                     let url = st.url.clone();
                     if !url.is_empty() && !url.starts_with("about:") && !url.starts_with("data:") {
                         let title = if st.title.trim().is_empty() {
@@ -784,6 +852,8 @@ impl WebKitEngine {
             zoom: tab.user_zoom,
             width: tab.logical_width,
             height: tab.logical_height,
+            phys_width: tab.phys_width,
+            phys_height: tab.phys_height,
             scale: tab.scale,
             shm_path: tab.shm_path.to_string_lossy().into_owned(),
             frame_seq: tab.frame_seq,
@@ -826,7 +896,7 @@ impl BrowserEngine for WebKitEngine {
             url,
             1280,
             800,
-            2.0,
+            1.0,
             &sig_ctx,
             picker_active,
         );
@@ -924,7 +994,9 @@ impl BrowserEngine for WebKitEngine {
     fn set_zoom(&mut self, tab_id: &str, zoom: f64) -> Result<()> {
         let tab = self.tabs.get_mut(tab_id).context("tab not found")?;
         tab.user_zoom = if zoom.is_finite() { zoom.clamp(0.25, 4.0) } else { 1.0 };
-        tab.webview.set_zoom_level(tab.user_zoom * tab.scale);
+        let gtk_scale = tab.webview.scale_factor().max(1) as f64;
+        tab.webview.set_zoom_level(tab.user_zoom * tab.scale / gtk_scale);
+        tab.dirty.set(true);
         Ok(())
     }
 
@@ -935,12 +1007,19 @@ impl BrowserEngine for WebKitEngine {
         tab.scale = if spec.scale.is_finite() {
             spec.scale.clamp(1.0, 3.0)
         } else {
-            2.0
+            1.0
         };
         tab.mobile = spec.mobile;
-        let (pw, ph) = physical_size(tab.logical_width, tab.logical_height, tab.scale);
+        let gtk_scale = tab.webview.scale_factor().max(1);
+        let (pw, ph) = physical_size(tab.logical_width, tab.logical_height, tab.scale, gtk_scale);
+        tab.webview.set_size_request(pw, ph);
+        tab.window.set_default_size(pw, ph);
+        tab.window.set_size_request(pw, ph);
         tab.window.resize(pw, ph);
-        tab.webview.set_zoom_level(tab.user_zoom * tab.scale);
+        tab.window.queue_resize();
+        tab.webview.set_zoom_level(tab.user_zoom * tab.scale / (gtk_scale as f64));
+        tab.last_frame_sig = 0;
+        tab.dirty.set(true);
         if let Some(settings) = WebViewExt::settings(&tab.webview) {
             if spec.mobile {
                 settings.set_user_agent(Some(
@@ -1673,6 +1752,31 @@ fn secure_private_dir(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn run_on_gtk_thread<F: FnOnce() + Send + 'static>(f: F) {
+        use std::sync::{OnceLock, mpsc};
+        type Job = Box<dyn FnOnce() + Send + 'static>;
+        static TX: OnceLock<mpsc::Sender<(Job, mpsc::Sender<std::thread::Result<()>>)>> =
+            OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(Job, mpsc::Sender<std::thread::Result<()>>)>();
+            std::thread::Builder::new()
+                .name("webkit-test-gtk".to_string())
+                .spawn(move || {
+                    while let Ok((job, done)) = rx.recv() {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        let _ = done.send(res);
+                    }
+                })
+                .expect("spawn gtk test thread");
+            tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send((Box::new(f), done_tx)).expect("send gtk test job");
+        if let Err(payload) = done_rx.recv().expect("recv gtk test result") {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn shm_dir_uses_private_dir_when_writable_and_falls_back_otherwise() {
@@ -1735,9 +1839,9 @@ mod tests {
         assert!(move_js.contains("relatedTarget"));
         assert!(move_js.contains("pointermove"));
 
-        let (pw, ph) = physical_size(1280, 800, 2.0);
+        let (pw, ph) = physical_size(1280, 800, 2.0, 1);
         assert_eq!((pw, ph), (2560, 1600));
-        let (cw, ch) = physical_size(2560, 1600, 2.0);
+        let (cw, ch) = physical_size(2560, 1600, 2.0, 1);
         assert_eq!((cw, ch), (3840, 2400));
 
         let scroll = build_scroll_event_js(200.0, 100.0, 0.0, 120.0, 2.0).unwrap();
@@ -1758,6 +1862,7 @@ mod tests {
 
     #[test]
     fn gdk_mouse_events_trigger_hover_click_select_and_selection() {
+        run_on_gtk_thread(|| {
         let tmp = tempfile::tempdir().unwrap();
         let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
             // Headless environment without X11/Wayland display.
@@ -1872,10 +1977,12 @@ mod tests {
             !sel_text["value"].as_str().unwrap_or("").is_empty(),
             "expected non-empty text selection, got {sel_text}"
         );
+        });
     }
 
     #[test]
     fn gdk_key_event_enter_fires_trusted_keydown_and_submits_form() {
+        run_on_gtk_thread(|| {
         let enter_js = build_key_event_js("press", "Enter").unwrap().unwrap();
         assert!(enter_js.contains("code: \"Enter\""));
         assert!(enter_js.contains("keyCode: 13"));
@@ -1954,5 +2061,69 @@ mod tests {
         assert_eq!(res["value"]["keydown"]["key"], serde_json::json!("Enter"), "res={res}");
         assert_eq!(res["value"]["keydown"]["keyCode"], serde_json::json!(13), "res={res}");
         assert_eq!(res["value"]["submitted"], serde_json::json!(true), "res={res}");
+        });
+    }
+
+    #[test]
+    fn set_viewport_resizes_offscreen_window_and_inner_width() {
+        run_on_gtk_thread(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+            // Headless environment without X11/Wayland display.
+            return;
+        };
+        let html = "<!doctype html><html><body style=\"margin:0\">ok</body></html>";
+        let data_url = format!("data:text/html;charset=utf-8,{html}");
+        let tab_info = engine.create_tab("default", &data_url).unwrap();
+        let tid = tab_info.id;
+
+        for _ in 0..200 {
+            engine.pump_events();
+            if let Some(tab) = engine.tabs.get(&tid) {
+                let st = tab.state.borrow();
+                if !st.is_loading && st.load_state == LoadState::Finished {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        engine
+            .set_viewport(
+                &tid,
+                ViewportSpec {
+                    width: 460,
+                    height: 287,
+                    mobile: false,
+                    scale: 1.0,
+                },
+            )
+            .unwrap();
+
+        for _ in 0..20 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let res = engine
+            .eval_js(&tid, "({ w: window.innerWidth, h: window.innerHeight })")
+            .unwrap();
+        let inner_w = res["value"]["w"].as_f64().unwrap_or(0.0);
+        let inner_h = res["value"]["h"].as_f64().unwrap_or(0.0);
+        assert!(
+            (400.0..=470.0).contains(&inner_w),
+            "expected window.innerWidth ~460 (not 1280/1188), got {inner_w} (res={res})"
+        );
+        assert!(
+            (250.0..=295.0).contains(&inner_h),
+            "expected window.innerHeight ~287, got {inner_h} (res={res})"
+        );
+
+        let info = engine.ensure_frame_captured(&tid).unwrap();
+        assert_eq!(info.width, 460);
+        assert_eq!(info.height, 287);
+        assert!(info.phys_width >= 458 && info.phys_width <= 462, "phys_width={}", info.phys_width);
+        assert!(info.phys_height >= 285 && info.phys_height <= 289, "phys_height={}", info.phys_height);
+        });
     }
 }

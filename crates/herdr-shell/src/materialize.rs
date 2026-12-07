@@ -4562,21 +4562,25 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
         return Some(Arc::clone(&entry.image));
     }
 
-    let mut bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 8 || bytes.len() > MAX_SHM_BYTES {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let width = u32::from_le_bytes(header[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    if width == 0 || height == 0 {
         return None;
     }
-    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
     let expected = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?
         .checked_mul(4)?;
-    if width == 0 || height == 0 || bytes.len() - 8 != expected {
+    if expected > MAX_SHM_BYTES - 8 {
         return None;
     }
-    bytes.drain(..8);
-    let image = crate::android_video::bgra_to_render_image(width, height, bytes)?;
+    let mut pixels = vec![0u8; expected];
+    file.read_exact(&mut pixels).ok()?;
+    let image = crate::android_video::bgra_to_render_image(width, height, pixels)?;
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
             path.to_owned(),

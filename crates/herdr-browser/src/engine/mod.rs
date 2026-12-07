@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub mod webkit;
 
 fn default_scale() -> f64 {
-    2.0
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,10 @@ pub struct TabInfo {
     pub zoom: f64,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub phys_width: u32,
+    #[serde(default)]
+    pub phys_height: u32,
     #[serde(default = "default_scale")]
     pub scale: f64,
     pub shm_path: String,
