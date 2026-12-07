@@ -2392,7 +2392,14 @@ impl ShellRuntime {
                     result: result.map_err(|error| format!("{error:#}")), sources,
                 });
                 if cacheable {
-                    self.code_cache.borrow_mut().entry(fingerprint).or_default().push(code.clone());
+                    let mut cache = self.code_cache.borrow_mut();
+                    let versions = cache.entry(fingerprint).or_default();
+                    versions.push(code.clone());
+                    // Bound retention to the newest few revisions; views hold
+                    // their own Rc, so dropping cache refs cannot break them.
+                    if versions.len() > 4 {
+                        versions.drain(..versions.len() - 4);
+                    }
                 }
                 code
             }

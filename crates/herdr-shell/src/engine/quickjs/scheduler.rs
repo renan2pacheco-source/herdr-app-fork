@@ -365,6 +365,9 @@ pub fn shutdown(runtime: &ShellRuntime) {
             task.policy.replace(None);
         }
         tasks.retain(|_, task| task.runtime.as_ptr() != runtime);
+        for task in &owned {
+            note_task_removed(task.runtime.as_ptr());
+        }
     });
 }
 
@@ -385,6 +388,9 @@ pub(crate) fn cancel_policy(policy: &Rc<Policy>) {
             .cloned()
             .collect();
         tasks.retain(|_, task| !owned.iter().any(|owned| owned.id == task.id));
+        for task in &owned {
+            note_task_removed(task.runtime.as_ptr());
+        }
         for task in &owned {
             task.cancelled.set(true);
             task.cancel_work();
@@ -473,6 +479,9 @@ fn cancel_where(mut predicate: impl FnMut(&TaskState) -> bool) {
             .cloned()
             .collect();
         tasks.retain(|_, task| !cancelled.iter().any(|cancelled| cancelled.id == task.id));
+        for task in &cancelled {
+            note_task_removed(task.runtime.as_ptr());
+        }
         for task in &cancelled {
             task.cancelled.set(true);
             task.cancel_work();
@@ -875,6 +884,7 @@ thread_local! {
     /// A thread-local and not a field on the runtime because the VM, GPUI's
     /// `App` and every task here are all main-thread only.
     static TASKS: RefCell<HashMap<TaskId, Rc<TaskState>>> = RefCell::new(HashMap::new());
+    static OUTSTANDING: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     static NEXT_TASK_ID: Cell<TaskId> = const { Cell::new(1) };
 }
 
@@ -1116,6 +1126,9 @@ pub(super) fn actor_deferred<'js>(
     host.foreground
         .clone()
         .spawn(async move {
+            // NOTE: poll-with-timer is deliberate — the foreground executor in
+            // tests runs on a virtual clock (advance_clock), and bare
+            // channel-recv futures never wake there. Keep the 10ms tick.
             let outcome = loop {
                 match receiver.try_recv() {
                     Ok(outcome) => break outcome,
@@ -1190,6 +1203,9 @@ where
     host.foreground
         .clone()
         .spawn(async move {
+            // Poll-with-timer, as in actor_deferred: the foreground executor
+            // in tests runs on a virtual clock that bare recv() futures
+            // never wake from.
             let outcome = loop {
                 match receiver.try_recv() {
                     Ok(outcome) => break outcome,
@@ -1473,7 +1489,7 @@ where
         .clone()
         .spawn(async move {
             loop {
-                monitor_background.timer(Duration::from_millis(25)).await;
+                monitor_background.timer(Duration::from_millis(250)).await;
                 match watching.readiness() {
                     Readiness::Ready(_) => {}
                     Readiness::OwnerGone => {
@@ -1560,13 +1576,23 @@ fn register<'js>(ctx: &Ctx<'js>, task: TaskState) -> JsResult<Rc<TaskState>> {
     try_register(task).map_err(|message| Exception::throw_range(ctx, &message))
 }
 
+fn note_task_registered(runtime: *const ShellRuntime) {
+    OUTSTANDING.with_borrow_mut(|counts| {
+        *counts.entry(runtime as usize).or_default() += 1;
+    });
+}
+
+fn note_task_removed(runtime: *const ShellRuntime) {
+    OUTSTANDING.with_borrow_mut(|counts| {
+        let entry = counts.entry(runtime as usize).or_default();
+        *entry = entry.saturating_sub(1);
+    });
+}
+
 fn try_register(task: TaskState) -> std::result::Result<Rc<TaskState>, String> {
     let runtime = task.runtime.as_ptr();
-    let outstanding = TASKS.with_borrow(|tasks| {
-        tasks
-            .values()
-            .filter(|running| running.runtime.as_ptr() == runtime)
-            .count()
+    let outstanding = OUTSTANDING.with_borrow(|counts| {
+        counts.get(&(runtime as usize)).copied().unwrap_or(0)
     });
     if outstanding >= MAX_OUTSTANDING_TASKS_PER_RUNTIME {
         return Err(format!(
@@ -1579,6 +1605,7 @@ fn try_register(task: TaskState) -> std::result::Result<Rc<TaskState>, String> {
 
 fn register_unchecked(task: TaskState) -> Rc<TaskState> {
     let task = Rc::new(task);
+    note_task_registered(task.runtime.as_ptr());
     TASKS.with_borrow_mut(|tasks| tasks.insert(task.id, task.clone()));
     task
 }
@@ -1592,7 +1619,9 @@ fn finish(task: &Rc<TaskState>) {
     task.callback.replace(None);
     task.cancellation.replace(None);
     task.policy.replace(None);
-    TASKS.with_borrow_mut(|tasks| tasks.remove(&task.id));
+    if TASKS.with_borrow_mut(|tasks| tasks.remove(&task.id)).is_some() {
+        note_task_removed(task.runtime.as_ptr());
+    }
 }
 
 /// `handle.cancel()`.
@@ -1606,6 +1635,7 @@ fn cancel(id: TaskId) {
     let Some(task) = TASKS.with_borrow_mut(|tasks| tasks.remove(&id)) else {
         return;
     };
+    note_task_removed(task.runtime.as_ptr());
     tracing::trace!("cancelled {} (task {id})", task.api);
     task.cancelled.set(true);
     task.done.set(true);

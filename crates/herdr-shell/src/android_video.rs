@@ -373,8 +373,8 @@ pub(crate) struct ReadySurfaceFrame {
     pub image: Arc<gpui::RenderImage>,
 }
 
-pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<gpui::RenderImage>> {
-    let pixels = image::RgbaImage::from_raw(width, height, bgra)?;
+pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: &[u8]) -> Option<Arc<gpui::RenderImage>> {
+    let pixels = image::RgbaImage::from_raw(width, height, bgra.to_vec())?;
     let frames = smallvec::smallvec![image::Frame::new(pixels)];
     Some(Arc::new(gpui::RenderImage::new(frames)))
 }
@@ -383,7 +383,7 @@ pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Op
 pub(crate) struct DecodedVideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
     pub surface: Option<Arc<gpui::RenderImage>>,
     pub pts_us: u64,
     pub decoded_at: Instant,
@@ -1691,11 +1691,12 @@ mod ffmpeg {
                         row_bytes,
                     ));
                 }
-                let surface = bgra_to_render_image(width, height, bgra.clone());
+                let rgba: Arc<[u8]> = Arc::from(bgra.as_slice());
+                let surface = bgra_to_render_image(width, height, &rgba);
                 Ok(DecodedVideoFrame {
                     width,
                     height,
-                    rgba: bgra,
+                    rgba,
                     surface,
                     pts_us: hw.pts as u64,
                     decoded_at: Instant::now(),
@@ -1827,7 +1828,7 @@ mod tests {
             publish(DecodedVideoFrame {
                 width: u32::from(*width),
                 height: u32::from(*height),
-                rgba: vec![0; usize::from(*width) * usize::from(*height) * 4],
+                rgba: vec![0; usize::from(*width) * usize::from(*height) * 4].into(),
                 surface: None,
                 pts_us: packet.pts_us,
                 decoded_at: Instant::now(),
@@ -1917,7 +1918,7 @@ mod tests {
         second.publish_frame(DecodedVideoFrame {
             width: 64,
             height: 48,
-            rgba: vec![0; 64 * 48 * 4],
+            rgba: vec![0; 64 * 48 * 4].into(),
             surface: None,
             pts_us: 123,
             decoded_at: Instant::now(),
@@ -1946,7 +1947,7 @@ mod tests {
         session.publish_frame(DecodedVideoFrame {
             width: 64,
             height: 48,
-            rgba: vec![0; 64 * 48 * 4],
+            rgba: vec![0; 64 * 48 * 4].into(),
             surface: None,
             pts_us: 123,
             decoded_at: Instant::now(),
@@ -1964,7 +1965,7 @@ mod tests {
         session.publish_frame(DecodedVideoFrame {
             width: 48,
             height: 64,
-            rgba: vec![0; 48 * 64 * 4],
+            rgba: vec![0; 48 * 64 * 4].into(),
             surface: None,
             pts_us: 456,
             decoded_at: Instant::now(),
@@ -2001,7 +2002,7 @@ mod tests {
         session.publish_frame(DecodedVideoFrame {
             width: 64,
             height: 48,
-            rgba: vec![0; 64 * 48 * 4],
+            rgba: vec![0; 64 * 48 * 4].into(),
             surface: None,
             pts_us: 1_000_000,
             decoded_at: Instant::now(),
@@ -2052,7 +2053,7 @@ mod tests {
             session.publish_frame(DecodedVideoFrame {
                 width: 64,
                 height: 48,
-                rgba: vec![0; 64 * 48 * 4],
+                rgba: vec![0; 64 * 48 * 4].into(),
                 surface: None,
                 pts_us,
                 decoded_at: Instant::now(),

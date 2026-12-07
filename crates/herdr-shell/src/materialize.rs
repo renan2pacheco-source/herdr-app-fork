@@ -4536,8 +4536,12 @@ struct ShmCacheEntry {
 
 fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
     const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, ShmCacheEntry>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(
+            std::collections::HashMap<String, ShmCacheEntry>,
+            std::collections::VecDeque<String>,
+        )>,
+    > = std::sync::OnceLock::new();
 
     let meta = std::fs::metadata(path).ok()?;
     let len = meta.len();
@@ -4548,9 +4552,14 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
     #[cfg(unix)]
     let ino = std::os::unix::fs::MetadataExt::ino(&meta);
 
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::collections::HashMap::new(),
+            std::collections::VecDeque::new(),
+        ))
+    });
     if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(path)
+        && let Some(entry) = guard.0.get(path)
         && entry.len == len
         && entry.modified == modified
     {
@@ -4580,9 +4589,10 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
     }
     let mut pixels = vec![0u8; expected];
     file.read_exact(&mut pixels).ok()?;
-    let image = crate::android_video::bgra_to_render_image(width, height, pixels)?;
+    let image = crate::android_video::bgra_to_render_image(width, height, &pixels)?;
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(
+        let is_new = !guard.0.contains_key(path);
+        guard.0.insert(
             path.to_owned(),
             ShmCacheEntry {
                 len,
@@ -4592,6 +4602,13 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
                 image: Arc::clone(&image),
             },
         );
+        if is_new {
+            guard.1.push_back(path.to_owned());
+            while guard.0.len() > 4 {
+                let Some(old) = guard.1.pop_front() else { break };
+                guard.0.remove(&old);
+            }
+        }
     }
     Some(image)
 }

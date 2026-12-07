@@ -307,7 +307,7 @@ impl<'js> IntoJs<'js> for FrameValue {
         object.set("ptsUs", frame.pts_us as f64)?;
         object.set(
             "rgba",
-            TypedArray::<u8>::new(ctx.clone(), frame.rgba)?.into_value(),
+            TypedArray::<u8>::new(ctx.clone(), frame.rgba.to_vec())?.into_value(),
         )?;
         Ok(object.into_value())
     }
@@ -342,7 +342,7 @@ mod tests {
             session.publish_frame(DecodedVideoFrame {
                 width: 64,
                 height: 48,
-                rgba: vec![0; 64 * 48 * 4],
+                rgba: vec![0; 64 * 48 * 4].into(),
                 surface: None,
                 pts_us: 1,
                 decoded_at: std::time::Instant::now(),
@@ -373,7 +373,7 @@ mod tests {
             session.publish_frame(DecodedVideoFrame {
                 width: 64,
                 height: 48,
-                rgba: vec![0; 64 * 48 * 4],
+                rgba: vec![0; 64 * 48 * 4].into(),
                 surface: None,
                 pts_us: 1,
                 decoded_at: std::time::Instant::now(),
