@@ -2,8 +2,8 @@ Herdr third-party notices
 =========================
 Regenerate with just notices. See licenses/README.md.
 
-Input-SHA256: 28e7cb8a6bbdb05f4e05064f283adb90598f67019d473d5414cba52b0bcab731 Cargo.lock
-Input-SHA256: 11d185994ed3e888e446d1de415eca6074a9fae1b5cdc7454d31d43bbb9520a5 Cargo.toml
+Input-SHA256: 122f46c4c071af58024e0cd8e4b79a19bae61c03dedbfbfb5e905dd21f2a72e1 Cargo.lock
+Input-SHA256: efabc39c5819377810bade2dbfdc8500fc04a66402883ff6ced4dd57c1236cca Cargo.toml
 Input-SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 LICENSE
 Input-SHA256: 9c58aef07c47e000e71a635e71e3643a8f89d7d7ed75c6a35df122a144c50ba1 about.toml
 Input-SHA256: 84a7a98c82140fb12c37fe42b93805baa16024cb3e5acc599b7ffe612c55d847 assets/fonts/LICENSE-SymbolsNerdFont.txt
@@ -33,7 +33,7 @@ Input-SHA256: f8ac2c75e7f629a87565c80d61ff9fe5aa15cdea0bda997d52a4dc13fdbd19cb l
 Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 licenses/Zig.txt
 Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 licenses/highway-BSD3.txt
 Input-SHA256: 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 licenses/highway.txt
-Input-SHA256: dd15132e1bc988260ae6936a8211d1470ae3d71846c9193e8e6212f7a69f7504 licenses/inventory.json
+Input-SHA256: 9fb28238a6a3765edb489339db9e2eb60d6bc46fe99e3192bdaddda46ca4f5db licenses/inventory.json
 Input-SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af licenses/musl.txt
 Input-SHA256: 3f5d3a6ca895504cfd50e8857d93a5e97346f7d116b9d1e7cc8a0b3a6057b616 licenses/scrcpy-server-v2.4-LICENSE.txt
 Input-SHA256: 4fe4384e2334ca1d1eb9d71fc8231992f210ef075d8534c8488bcdcddb7bbcd4 licenses/scrcpy-server-v2.4-SHA256.txt
@@ -72,6 +72,8 @@ Input-SHA256: fd0385cf550b5c8048651d2e3ffb0ac7fac307df86cdda0dfc2f81f222575e9f v
 Input-SHA256: 752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a vendor/gpui-pre/LICENSE-APACHE
 Input-SHA256: d98d4bb75c6a1f9fcd3d8db8febb95eaa15dbddf1e5ce02c06fd1bf41d33b751 vendor/quickjs-jit-runtime/Cargo.toml
 Input-SHA256: 976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70 vendor/quickjs-jit-runtime/LICENSE
+Input-SHA256: 2dc11c0bc64939e6aefd5b5193e49296d2adec948f287a251428b9cc0825bebc vendor/rune-motion/Cargo.toml
+Input-SHA256: b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021 vendor/rune-motion/LICENSE
 
 Cargo dependencies
 ==================
@@ -16893,6 +16895,33 @@ SOFTWARE.
 
 ----------------------------------------------------------------------
 MIT License (MIT)
+  rune-motion 0.1.0
+
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (MIT)
   quickjs-jit-stdlib 0.12.7 — https://github.com/longbridge/quickjs-jit
   quickjs-jit-core 0.12.11 — https://github.com/longbridge/rquickjs.git
   quickjs-jit-macro 0.12.11 — https://github.com/longbridge/rquickjs.git
@@ -19650,6 +19679,34 @@ MIT License
 
 Copyright (c) 2020 Mees Delzenne
 Copyright (c) 2025 Rquickjs Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------------------------------------
+rune-motion
+https://github.com/anomalyco/rune
+
+--- vendor/rune-motion/LICENSE ---
+MIT License
+
+Copyright (c) 2026 Anomaly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

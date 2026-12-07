@@ -7,6 +7,7 @@
 use crate::hc::Core;
 mod corners;
 mod floats;
+mod motion;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -468,6 +469,7 @@ pub struct AppWindow {
     win_drag: Option<movable::WinDrag>,
     float_anims: HashMap<String, floats::FloatAnim>,
     float_reveal: HashMap<String, floats::Reveal>,
+    motion: motion::MotionRuntime,
     float_hover: HashSet<String>,
     /// Bumped on every hover change, so a delayed leave knows it's still current.
     float_leave: HashMap<String, u64>,
@@ -608,6 +610,7 @@ impl AppWindow {
             win_drag: None,
             float_anims: HashMap::new(),
             float_reveal: HashMap::new(),
+            motion: motion::MotionRuntime::new(),
             float_hover: HashSet::new(),
             float_leave: HashMap::new(),
             divider_hover: HashSet::new(),
@@ -3895,12 +3898,37 @@ impl AppWindow {
                 if self.option_binds(id, "hidden") {
                     return self.fail(format!("{id:?} visibility is set by a layout option in Settings → Look"));
                 }
-                let Some(n) = self.chrome_mut().find_mut(id) else { return self.fail(format!("no node {id:?} in the shown layout")) };
-                n.hidden = match name {
-                    "layout.toggle" => !n.hidden,
+                let (currently_hidden, px_size) = {
+                    let Some(n) = self.chrome.find(id) else { return self.fail(format!("no node {id:?} in the shown layout")) };
+                    let px = match n.size {
+                        Some(Span::Px { px }) => Some(px),
+                        _ => None,
+                    };
+                    (n.hidden || self.motion.is_exiting_node(id), px)
+                };
+                let want_hide = match name {
+                    "layout.toggle" => !currently_hidden,
                     "layout.show" => false,
                     _ => true,
                 };
+                if let Some(target_px) = px_size {
+                    if want_hide {
+                        let was_hidden = self.chrome.find(id).is_some_and(|n| n.hidden);
+                        if !was_hidden && self.motion.hide_node(id, target_px) {
+                            cx.notify();
+                        } else if let Some(n) = self.chrome_mut().find_mut(id) {
+                            n.hidden = true;
+                        }
+                    } else {
+                        if let Some(n) = self.chrome_mut().find_mut(id) {
+                            n.hidden = false;
+                        }
+                        self.motion.show_node(id);
+                        cx.notify();
+                    }
+                } else if let Some(n) = self.chrome_mut().find_mut(id) {
+                    n.hidden = want_hide;
+                }
             }
             "layout.resize" => {
                 let id = Self::arg(a, "id").unwrap_or_default();
@@ -4358,6 +4386,7 @@ impl AppWindow {
         }
         let first_term = layout.as_ref().and_then(|l| l.visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Terminal { .. }))).map(|n| n.id.clone()));
         let has_layout = layout.is_some();
+        self.motion.enter_overlay(&id, kind);
         self.overlays.push(Overlay {
             id,
             kind,
@@ -4429,6 +4458,15 @@ impl AppWindow {
         }
         if let Some(k) = self.overlays.iter().find(|o| o.id == id).and_then(|o| o.key.clone()) {
             movable::forget(&self.layout_name, &k);
+        }
+        if let Some(kind) = self.overlays.iter().find(|o| o.id == id).map(|o| o.kind)
+            && self.motion.exit_overlay(id, kind)
+        {
+            if kind.modal_keys() {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
+            return;
         }
         self.remove_overlay(id, window, cx);
     }
@@ -5095,8 +5133,27 @@ impl AppWindow {
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
-                    slot = sized(slot, child, axis, total);
-                    el = el.child(slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx)));
+                    let rendered = self.render_node(child, focused, frame, scope, rendered_dividers, cx);
+                    if let (Some(Span::Px { px }), Some(presence)) = (child.size, self.motion.node_presence(&child.id)) {
+                        let slot = if axis == Axis::Row {
+                            slot.flex_none()
+                                .w(settings::z(px * presence))
+                                .h_full()
+                                .overflow_hidden()
+                                .when(i == 0, |s| s.justify_end())
+                                .child(div().flex_none().w(settings::z(px)).h_full().opacity(presence.clamp(0.15, 1.0)).child(rendered))
+                        } else {
+                            slot.flex_none()
+                                .h(settings::z(px * presence))
+                                .w_full()
+                                .overflow_hidden()
+                                .child(div().flex_none().h(settings::z(px)).w_full().opacity(presence.clamp(0.15, 1.0)).child(rendered))
+                        };
+                        el = el.child(slot);
+                    } else {
+                        slot = sized(slot, child, axis, total);
+                        el = el.child(slot.child(rendered));
+                    }
                 }
                 el
             }
@@ -5459,6 +5516,7 @@ impl AppWindow {
                 None => self.render_slot(&o.slot, cx),
             };
             let fit_toast = o.kind == OverlayKind::Toast && o.fit;
+            let presence = self.motion.overlay_presence(&o.id);
             let body = div()
                 .id(SharedString::from(format!("ov-{}", o.id)))
                 .track_focus(&o.focus)
@@ -5468,6 +5526,9 @@ impl AppWindow {
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
                 .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(8.0)).shadow_lg())
                 .overflow_hidden()
+                .opacity(presence)
+                .when(o.kind == OverlayKind::Dialog, |d| d.mt(settings::z((1.0 - presence) * 10.0)))
+                .when(o.kind == OverlayKind::Popup, |d| d.mt(settings::z((1.0 - presence) * 8.0)))
                 .when(o.kind == OverlayKind::Toast && !fit_toast, |d| d.flex_none())
                 .when(fit_toast, |d| {
                     d.min_h(settings::z(72.0).min(h))
@@ -5497,7 +5558,7 @@ impl AppWindow {
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.35))
+                        .bg(hsla(0.0, 0.0, 0.0, 0.35 * presence))
                         .occlude()
                         .flex()
                         .items_center()
@@ -6225,6 +6286,7 @@ impl Render for AppWindow {
         }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
+        self.tick_motion(window, cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {

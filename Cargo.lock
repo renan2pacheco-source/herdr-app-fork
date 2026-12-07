@@ -3619,6 +3619,7 @@ dependencies = [
  "png 0.17.16",
  "raw-window-handle",
  "regex",
+ "rune-motion",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3643,7 +3644,6 @@ dependencies = [
  "async-channel",
  "cap-std",
  "ffmpeg-sys-next",
- "fs2",
  "gpui-base",
  "gpui-fps",
  "gpui-pre",
@@ -7087,6 +7087,10 @@ dependencies = [
  "spki",
  "zeroize",
 ]
+
+[[package]]
+name = "rune-motion"
+version = "0.1.0"
 
 [[package]]
 name = "rustc-demangle"
