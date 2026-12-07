@@ -408,60 +408,49 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  inlineAgents(w, tree, spaceAgents, labels, focusedAddr, allTerms, changed, t) {
+  inlineAgents(_w, tree, spaceAgents, labels, focusedAddr, _allTerms, _changed, t) {
     if (!spaceAgents.length) return [];
-    const indent = tree ? 34 : 24;
-    const subIndent = tree ? 46 : 36;
-    const rows = [];
-    for (const a of spaceAgents) {
+    const indent = tree ? 34 : 30;
+    const icons = spaceAgents.map((a) => {
       const info = labels.get(a.address);
       const label = info?.detail || info?.label || a.title || a.program?.name || a.address;
       const on = a.address === focusedAddr;
-      const since = changed[a.address]?.at ?? 0;
-      const pic = appIcon(a.program, 13, t);
-      rows.push(
-        h_flex()
-          .id(`space-agent-${a.address}`)
-          .pl(indent)
-          .pr(8)
-          .h(26)
-          .flex_none()
-          .gap(7)
-          .items_center()
-          .rounded(7)
-          .cursor_pointer()
-          .when(on, (el) => el.bg(t.raised))
-          .hover((s) => s.bg(t.hover))
-          .on_click(() => run("terminal.show", { terminal: a.address }))
-          .when(Boolean(pic), (el) => el.child(pic))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(label))
-          .when(since > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age(Date.now() - since))))
-          .child(mark(t, a.status, true)),
-      );
-      const kids = allTerms.filter((k) => k.parent === a.address && k.state === "live");
-      for (const k of kids) {
-        const kpic = appIcon(k.program, 12, t);
-        const kst = k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status;
-        rows.push(
-          h_flex()
-            .id(`space-subagent-${k.address}`)
-            .pl(subIndent)
-            .pr(8)
-            .h(23)
-            .flex_none()
-            .gap(6)
-            .items_center()
-            .rounded(6)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover))
-            .on_click(() => run("terminal.peek", { terminal: k.address }))
-            .when(Boolean(kpic), (el) => el.child(kpic))
-            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(k.name || k.template || k.program?.name || k.address))
-            .child(mark(t, kst, true)),
+      const pic = appIcon(a.program, 14, t) ?? div().size(14).rounded(3).bg(t.dim);
+      const statusDot = a.status === "working"
+        ? svg("mods/workspace-chrome/spinner.svg").size(9).text_color(t.working).spin(900)
+        : a.status === "blocked"
+          ? div().size(6).rounded_full().bg(t.blocked)
+          : a.status === "done"
+            ? div().size(6).rounded_full().bg(t.done)
+            : null;
+      return h_flex()
+        .id(`space-agent-${a.address}`)
+        .relative()
+        .size(24)
+        .rounded(6)
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tooltip(`${a.program?.name ?? "Agent"}: ${label}`)
+        .when(on, (el) => el.bg(t.raised))
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); run("terminal.show", { terminal: a.address }); })
+        .child(pic)
+        .when(Boolean(statusDot), (el) =>
+          el.child(div().absolute().right(1).bottom(1).child(statusDot)),
         );
-      }
-    }
-    return rows;
+    });
+    return [
+      h_flex()
+        .pl(indent)
+        .pr(8)
+        .pt(2)
+        .pb(6)
+        .gap(6)
+        .flex_wrap()
+        .items_center()
+        .children(icons),
+    ];
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -485,12 +474,13 @@ export class SpaceList {
       if (!bySpace.has(sid)) bySpace.set(sid, []);
       bySpace.get(sid).push(a);
     }
-    const draw = r => {
+    const draw = (r, idx) => {
+      if (collapsed) return [this.compact(r, t, markFill(t, colors[r.w.id]))];
       const fill = markFill(t, colors[r.w.id]);
-      if (collapsed) return [this.compact(r, t, fill)];
       const spaceRow = this.row(r, t, fill, fromIndex, sp);
       const kids = this.inlineAgents(r.w, r.tree, bySpace.get(r.w.id) ?? [], labels, focusedAddr, allTerms, changed, t);
-      return [spaceRow, ...kids];
+      const sep = idx > 0 && !r.tree ? [div().id(`sp-div-${r.w.id}`).h(1).mx(8).my(5).bg(t.border).opacity(0.6)] : [];
+      return [...sep, spaceRow, ...kids];
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -506,10 +496,11 @@ export class SpaceList {
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       const out = [];
-      for (const r of rows) {
-        if (r.w.active && this.activeAt < 0) this.activeAt = out.length;
-        out.push(...draw(r));
-      }
+      rows.forEach((r, idx) => {
+        const chunk = draw(r, idx);
+        if (r.w.active && this.activeAt < 0) this.activeAt = out.length + (idx > 0 && !r.tree && !collapsed ? 1 : 0);
+        out.push(...chunk);
+      });
       return out;
     }
     const machineNames = [null, ...remote];
@@ -568,9 +559,9 @@ export class SpaceList {
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
       let mineOffset = 0;
-      const renderedMine = folded ? [] : mine.flatMap((r) => {
-        const chunk = draw(r);
-        if (r.w.active && this.activeAt < 0) this.activeAt = before + 1 + guidance.length + mineOffset;
+      const renderedMine = folded ? [] : mine.flatMap((r, idx) => {
+        const chunk = draw(r, idx);
+        if (r.w.active && this.activeAt < 0) this.activeAt = before + 1 + guidance.length + mineOffset + (idx > 0 && !r.tree && !collapsed ? 1 : 0);
         mineOffset += chunk.length;
         return chunk;
       });
