@@ -4,7 +4,49 @@
 
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+
+const MAX_CONTROL_LINE: usize = 1024 * 1024;
+const MAX_SERVE_THREADS: usize = 64;
+
+#[cfg(unix)]
+fn peer_is_same_user(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut len,
+            ) == 0
+        };
+        ok && unsafe { cred.assume_init().uid } == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        unsafe {
+            libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0
+                && uid == libc::geteuid()
+        }
+    }
+}
+
+struct ServePermit(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for ServePermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut active = lock.lock().unwrap();
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
@@ -28,17 +70,42 @@ pub fn listen(tx: async_channel::Sender<Request>) {
         Ok(l) => l,
         Err(e) => return tracing::warn!("cannot serve {}: {e}", path.display()),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    let permits = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
+            let permit = {
+                let (lock, _cvar) = &*permits;
+                let mut active = lock.lock().unwrap();
+                if *active >= MAX_SERVE_THREADS {
+                    continue;
+                }
+                *active += 1;
+                ServePermit(permits.clone())
+            };
             let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx));
+            std::thread::spawn(move || {
+                let _permit = permit;
+                serve(stream, tx);
+            });
         }
     });
 }
 
 fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    #[cfg(unix)]
+    if !peer_is_same_user(&stream) {
+        return;
+    }
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
+    let mut buffered = BufReader::new(&stream);
+    let mut reader = buffered.by_ref().take(MAX_CONTROL_LINE as u64 + 1);
+    if reader.read_line(&mut line).is_err() || line.len() > MAX_CONTROL_LINE {
         return;
     }
     let reply = match serde_json::from_str::<Value>(&line) {

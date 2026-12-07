@@ -34,6 +34,8 @@ pub struct Capabilities {
     clipboard_read: bool,
     clipboard_write: bool,
     exit: bool,
+    browser: bool,
+    browser_credentials: bool,
 }
 
 /// A scheme-, effective-port-, method-, and path-scoped HTTP grant for one host.
@@ -196,6 +198,30 @@ impl Capabilities {
     pub fn exit(mut self, allowed: bool) -> Self {
         self.exit = allowed;
         self
+    }
+
+    /// Whether script may drive the host's embedded browser (tabs, pages,
+    /// evaluation). Separate from `execute`: a browser grant is a reach into
+    /// live page state, not a command to run.
+    pub fn browser(mut self, allowed: bool) -> Self {
+        self.browser = allowed;
+        self
+    }
+
+    /// Whether script may touch browser-held credentials and persistent
+    /// page-injected code: saved passwords, cookie import, user extensions.
+    /// Implies nothing on its own; `browser` is still required.
+    pub fn browser_credentials(mut self, allowed: bool) -> Self {
+        self.browser_credentials = allowed;
+        self
+    }
+
+    pub fn may_use_browser(&self) -> bool {
+        self.browser
+    }
+
+    pub fn may_use_browser_credentials(&self) -> bool {
+        self.browser && self.browser_credentials
     }
 
     pub fn may_exit(&self) -> bool {

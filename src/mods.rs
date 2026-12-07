@@ -1684,6 +1684,8 @@ fn capabilities_at(home: PathBuf, app: PathBuf, read_mods: bool) -> Capabilities
         .storage(true)
         .clipboard_read(true)
         .clipboard_write(true)
+        .browser(true)
+        .browser_credentials(true)
 }
 
 /// Checks exercise shared state in memory, without reading or writing the person's

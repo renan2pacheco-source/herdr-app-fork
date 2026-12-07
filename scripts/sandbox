@@ -36,8 +36,22 @@ if [[ -f $root/display ]]; then export DISPLAY=$(cat "$root/display"); fi
 
 ours() { { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null | grep -qx "HERDR_APP_HOME=$HERDR_APP_HOME"; }
 
+ensure_root() {
+  if [ -e "$root" ]; then
+    local owner
+    owner=$(stat -c %U "$root" 2>/dev/null || stat -f %Su "$root" 2>/dev/null || echo "?")
+    if [ "$owner" != "$(id -un)" ]; then
+      echo "sandbox root $root is owned by $owner; refusing to use it" >&2
+      return 1
+    fi
+    chmod 700 "$root" 2>/dev/null || true
+  else
+    mkdir -m 700 -p "$root"
+  fi
+}
+
 start_display() {
-  mkdir -p "$root"
+  ensure_root
   if [[ -f $root/xpid ]] && kill -0 "$(cat "$root/xpid")" 2>/dev/null; then return 0; fi
   rm -f "$root/weston.log" "$root/display"
   weston --backend=headless --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \

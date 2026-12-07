@@ -6,7 +6,18 @@ use rquickjs::{
 };
 use serde::Deserialize;
 
-use super::super::scheduler;
+use super::super::{host, scheduler};
+
+/// Methods that read or write credentials, or inject persistent script into
+/// pages. These need the credentials tier on top of the browser grant.
+const CREDENTIAL_METHODS: &[&str] = &[
+    "passwords.list",
+    "passwords.save",
+    "cookies.import",
+    "extensions.upsert",
+    "extensions.toggle",
+    "extensions.list",
+];
 
 const RPC_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
@@ -27,44 +38,53 @@ fn browser_rpc<'js>(
             "__herdrBrowserRpc method must contain 1 to 128 characters",
         ));
     }
-    let params_json = parse_params(&ctx, params.0)?;
-    let request_line = serde_json::to_string(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params_json,
-    }))
-    .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))?
-        + "\n";
+    let capabilities = host::capabilities();
+    if !capabilities.may_use_browser() {
+        return Err(Exception::throw_type(
+            &ctx,
+            "__herdrBrowserRpc is not granted; declare capabilities.browser in the manifest",
+        ));
+    }
+    if CREDENTIAL_METHODS.contains(&method.as_str()) && !capabilities.may_use_browser_credentials() {
+        return Err(Exception::throw_type(
+            &ctx,
+            &format!(
+                "__herdrBrowserRpc method `{method}` needs the browser credentials capability"
+            ),
+        ));
+    }
+    let params_raw = params_raw(&ctx, params.0)?;
+    let method_json = serde_json::to_string(&method)
+        .map_err(|err| Exception::throw_type(&ctx, &err.to_string()))?;
+    let request_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":{method_json},\"params\":{params_raw}}}\n"
+    );
 
     scheduler::blocking(&ctx, "__herdrBrowserRpc(method, params)", move || {
         call_unix_rpc(&request_line)
     })
 }
 
-fn parse_params<'js>(
-    ctx: &Ctx<'js>,
-    value: Option<Value<'js>>,
-) -> Result<serde_json::Value> {
+fn params_raw<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> Result<String> {
     let Some(val) = value else {
-        return Ok(serde_json::Value::Object(Default::default()));
+        return Ok("{}".to_owned());
     };
     if val.is_null() || val.is_undefined() {
-        return Ok(serde_json::Value::Object(Default::default()));
+        return Ok("{}".to_owned());
     }
     if let Some(s) = val.as_string() {
         let raw = s.to_string()?;
-        return serde_json::from_str(&raw).map_err(|err| {
+        // Validate once here; the raw text is embedded verbatim below, so the
+        // params are parsed once instead of parse→serialize→parse.
+        serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
             Exception::throw_type(ctx, &format!("invalid JSON params for __herdrBrowserRpc: {err}"))
-        });
+        })?;
+        return Ok(raw);
     }
     let Some(json_str) = ctx.json_stringify(val)? else {
-        return Ok(serde_json::Value::Object(Default::default()));
+        return Ok("{}".to_owned());
     };
-    let raw = json_str.to_string()?;
-    serde_json::from_str(&raw).map_err(|err| {
-        Exception::throw_type(ctx, &format!("invalid params for __herdrBrowserRpc: {err}"))
-    })
+    Ok(json_str.to_string()?)
 }
 
 struct JsonReply(String);
@@ -79,7 +99,7 @@ impl<'js> IntoJs<'js> for JsonReply {
 struct RpcResponse {
     ok: bool,
     #[serde(default)]
-    result: Option<serde_json::Value>,
+    result: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -148,8 +168,10 @@ fn call_unix_rpc_at(
     let resp: RpcResponse =
         serde_json::from_str(&reply).map_err(|err| format!("invalid browser rpc reply: {err}"))?;
     if resp.ok {
-        let payload = resp.result.unwrap_or(serde_json::Value::Null);
-        let serialized = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+        let serialized = resp
+            .result
+            .map(|raw| raw.get().to_owned())
+            .unwrap_or_else(|| "null".to_owned());
         Ok(JsonReply(serialized))
     } else {
         Err(resp.error.unwrap_or_else(|| "unknown error".to_owned()))

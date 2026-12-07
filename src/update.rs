@@ -309,9 +309,9 @@ fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
 fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
     let tarball = work.join("app.tar.gz");
-    run(crate::spawn::command(system("curl")).args(["-fsSL", "--max-time", "600", "-o"]).arg(&tarball).arg(url))?;
-    let bytes = std::fs::read(&tarball).map_err(|e| e.to_string())?;
-    if sha256(&bytes) != sha.to_ascii_lowercase() {
+    run(crate::spawn::command(system("curl")).args(["-fsSL", "--proto-redir", "=https", "--max-filesize", "1073741824", "--max-time", "600", "-o"]).arg(&tarball).arg(url))?;
+    let digest = sha256_file(&tarball)?;
+    if digest != sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
     run(crate::spawn::command(system("tar")).arg("-xzf").arg(&tarball).arg("-C").arg(work))?;
@@ -340,6 +340,16 @@ fn prepare_macos_bundle(app: &Path, signature: &std::process::Output) -> Result<
 
 fn release_signature(success: bool, signature: &str) -> Result<bool, String> {
     if success && signature.lines().any(|line| line.starts_with("Authority=Developer ID Application:")) {
+        // Pin the signing team: a certificate from any other developer must
+        // not be accepted as a Herdr release (same OU core_bin pins).
+        let team = signature
+            .lines()
+            .find_map(|line| line.strip_prefix("TeamIdentifier="));
+        if team != Some("2W9652Q7QR") {
+            return Err(format!(
+                "unexpected signing team {team:?}; refusing update"
+            ));
+        }
         Ok(true)
     } else if (success && signature.lines().any(|line| line == "Signature=adhoc"))
         || (!success && signature.lines().any(|line| line.ends_with(": code object is not signed at all")))
@@ -359,13 +369,29 @@ pub fn system(name: &str) -> PathBuf {
     }
 }
 
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn curl_text(url: &str) -> Result<String, String> {
-    let out = crate::spawn::command(system("curl")).args(["-fsSL", "--max-time", "30", url]).stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
+    let out = crate::spawn::command(system("curl")).args(["-fsSL", "--proto-redir", "=https", "--max-filesize", "8388608", "--max-time", "30", url]).stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
