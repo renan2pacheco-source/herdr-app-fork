@@ -250,11 +250,11 @@ export default class HerdrBrowser extends View {
     }
   }
 
-  sendKey(kind, key, tabId) {
+  sendKey(kind, key, tabId, mods = 0) {
     return this.enqueueInput(() =>
       this.fastRpc(
         "page.key",
-        { tab_id: tabId, kind, key, mods: 0 },
+        { tab_id: tabId, kind, key, mods },
         ["key", kind, key, "--tab", tabId],
       )
     ).catch(() => {});
@@ -1031,12 +1031,9 @@ export default class HerdrBrowser extends View {
     }
     const tab = this.activeTab();
     if (!tab || this.modal || this.menuOpen || this.drawMode || this.selectMenu) return;
-    if (!ctrlOrCmd && !mod.alt && event.key_char) {
-      this.sendKey("text", event.key_char, tab.id);
-      return;
-    }
     const keyMap = {
       enter: "Enter",
+      return: "Enter",
       backspace: "Backspace",
       delete: "Delete",
       tab: "Tab",
@@ -1051,9 +1048,19 @@ export default class HerdrBrowser extends View {
       pagedown: "PageDown",
       space: " ",
     };
-    const mapped = keyMap[event.key] || event.key;
+    const mapped = keyMap[key];
     if (mapped) {
-      this.sendKey("down", mapped, tab.id);
+      const mods = (mod.shift ? 1 : 0) | (mod.control ? 4 : 0) | (mod.alt ? 8 : 0);
+      this.sendKey("press", mapped, tab.id, mods);
+      return;
+    }
+    if (!ctrlOrCmd && !mod.alt && event.key_char && !["\r", "\n", "\t", "\b", "\x7f"].includes(event.key_char)) {
+      this.sendKey("text", event.key_char, tab.id);
+      return;
+    }
+    if (event.key) {
+      const mods = (mod.shift ? 1 : 0) | (mod.control ? 4 : 0) | (mod.alt ? 8 : 0);
+      this.sendKey("down", event.key, tab.id, mods);
     }
   }
 

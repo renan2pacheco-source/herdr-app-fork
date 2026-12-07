@@ -6,6 +6,8 @@ use crate::scripts::{
 };
 use crate::storage::UserExtension;
 use anyhow::{Context, Result, bail};
+use gdk::glib::translate::ToGlibPtr;
+use gdk::prelude::SeatExt as _;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -86,6 +88,8 @@ struct WebKitTab {
     last_frame_sig: u64,
     last_find_query: String,
     bgra_buf: Vec<u8>,
+    picker_active: Rc<Cell<bool>>,
+    pressed_buttons: gdk::ModifierType,
 }
 
 fn physical_size(logical_width: u32, logical_height: u32, scale: f64) -> (i32, i32) {
@@ -461,7 +465,12 @@ impl WebKitEngine {
         }
     }
 
-    fn setup_ucm(ucm: &UserContentManager, tab_id: &str, ctx: &SignalCtx) {
+    fn setup_ucm(
+        ucm: &UserContentManager,
+        tab_id: &str,
+        ctx: &SignalCtx,
+        picker_active: &Rc<Cell<bool>>,
+    ) {
         Self::install_builtin_scripts(ucm);
 
         let pw_queue = ctx.pending_passwords.clone();
@@ -489,8 +498,10 @@ impl WebKitEngine {
         });
 
         let pick_queue = ctx.pending_picks.clone();
+        let picker_done = picker_active.clone();
         ucm.register_script_message_handler("herdrPicked");
         ucm.connect_script_message_received(Some("herdrPicked"), move |_, res| {
+            picker_done.set(false);
             if let Some(val) = res.js_value() {
                 let s = val.to_string();
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s.as_str()) {
@@ -538,6 +549,7 @@ impl WebKitEngine {
         logical_height: u32,
         scale: f64,
         ctx: &SignalCtx,
+        picker_active: Rc<Cell<bool>>,
     ) -> WebKitTab {
         Self::apply_webview_settings(&webview);
         let scale = if scale.is_finite() { scale.clamp(1.0, 3.0) } else { 2.0 };
@@ -560,6 +572,7 @@ impl WebKitEngine {
             logical_height,
             scale,
             ctx,
+            &picker_active,
         );
 
         let shm_path = ctx
@@ -584,6 +597,8 @@ impl WebKitEngine {
             last_frame_sig: 0,
             last_find_query: String::new(),
             bgra_buf: Vec::new(),
+            picker_active,
+            pressed_buttons: gdk::ModifierType::empty(),
         }
     }
 
@@ -596,11 +611,13 @@ impl WebKitEngine {
         logical_height: u32,
         scale: f64,
         ctx: &SignalCtx,
+        picker_active: &Rc<Cell<bool>>,
     ) {
         // Track load lifecycle, URL/title, back/forward state, and history on Finished.
         let st_load = state.clone();
         let hist_queue = ctx.pending_history.clone();
         let prof_load = profile_id.to_owned();
+        let picker_nav = picker_active.clone();
         webview.connect_load_changed(move |wv, event| {
             let mut st = st_load.borrow_mut();
             st.sync_from_webview(wv);
@@ -608,6 +625,7 @@ impl WebKitEngine {
                 LoadEvent::Started => {
                     st.load_state = LoadState::Started;
                     st.is_loading = true;
+                    picker_nav.set(false);
                 }
                 LoadEvent::Redirected => {
                     st.load_state = LoadState::Redirected;
@@ -616,6 +634,7 @@ impl WebKitEngine {
                 LoadEvent::Committed => {
                     st.load_state = LoadState::Committed;
                     st.is_loading = true;
+                    picker_nav.set(false);
                 }
                 LoadEvent::Finished => {
                     st.load_state = LoadState::Finished;
@@ -655,7 +674,8 @@ impl WebKitEngine {
             let new_id = format!("tab-{num}");
 
             let child_ucm = UserContentManager::new();
-            Self::setup_ucm(&child_ucm, &new_id, &create_ctx);
+            let child_picker = Rc::new(Cell::new(false));
+            Self::setup_ucm(&child_ucm, &new_id, &create_ctx, &child_picker);
             let child_wv = WebView::builder()
                 .related_view(parent_wv)
                 .user_content_manager(&child_ucm)
@@ -676,6 +696,7 @@ impl WebKitEngine {
                 logical_height,
                 scale,
                 &create_ctx,
+                child_picker,
             );
             create_ctx.pending_new_tabs.borrow_mut().push(child_tab);
             Some(widget)
@@ -785,7 +806,8 @@ impl BrowserEngine for WebKitEngine {
             .build();
         let ucm = UserContentManager::new();
         let sig_ctx = self.signal_ctx();
-        Self::setup_ucm(&ucm, &id, &sig_ctx);
+        let picker_active = Rc::new(Cell::new(false));
+        Self::setup_ucm(&ucm, &id, &sig_ctx, &picker_active);
 
         let webview = WebView::builder()
             .web_context(&ctx)
@@ -802,6 +824,7 @@ impl BrowserEngine for WebKitEngine {
             800,
             2.0,
             &sig_ctx,
+            picker_active,
         );
 
         if !url.is_empty() {
@@ -1107,7 +1130,90 @@ impl BrowserEngine for WebKitEngine {
 
     fn mouse_event(&mut self, tab_id: &str, kind: &str, x: f64, y: f64, button: u32) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
-        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        if !x.is_finite() || !y.is_finite() {
+            return Ok(());
+        }
+        let tab = self.tabs.get_mut(tab_id).context("tab not found")?;
+        let picker_active = tab.picker_active.get();
+        let gdk_win = if !picker_active {
+            tab.webview.window().or_else(|| {
+                tab.window.show_all();
+                tab.webview.window()
+            })
+        } else {
+            None
+        };
+
+        if let Some(gdk_win) = gdk_win {
+            let phys_x = x * tab.scale;
+            let phys_y = y * tab.scale;
+            match kind {
+                "move" => {
+                    dispatch_gdk_motion(&tab.webview, &gdk_win, phys_x, phys_y, tab.pressed_buttons);
+                    return Ok(());
+                }
+                "down" => {
+                    let (gdk_btn, mask) = gdk_button_and_mask(button);
+                    dispatch_gdk_button(
+                        &tab.webview,
+                        &gdk_win,
+                        gdk::EventType::ButtonPress,
+                        phys_x,
+                        phys_y,
+                        gdk_btn,
+                        tab.pressed_buttons,
+                    );
+                    tab.pressed_buttons.insert(mask);
+                    return Ok(());
+                }
+                "up" => {
+                    let (gdk_btn, mask) = gdk_button_and_mask(button);
+                    let state = tab.pressed_buttons | mask;
+                    dispatch_gdk_button(
+                        &tab.webview,
+                        &gdk_win,
+                        gdk::EventType::ButtonRelease,
+                        phys_x,
+                        phys_y,
+                        gdk_btn,
+                        state,
+                    );
+                    tab.pressed_buttons.remove(mask);
+                    return Ok(());
+                }
+                "click" => {
+                    let (gdk_btn, mask) = gdk_button_and_mask(button);
+                    let pressed = tab.pressed_buttons;
+                    dispatch_gdk_motion(&tab.webview, &gdk_win, phys_x, phys_y, pressed);
+                    dispatch_gdk_button(
+                        &tab.webview,
+                        &gdk_win,
+                        gdk::EventType::ButtonPress,
+                        phys_x,
+                        phys_y,
+                        gdk_btn,
+                        pressed,
+                    );
+                    self.pump_events();
+                    if let Some(tab) = self.tabs.get(tab_id) {
+                        let release_win = tab.webview.window().unwrap_or(gdk_win);
+                        dispatch_gdk_button(
+                            &tab.webview,
+                            &release_win,
+                            gdk::EventType::ButtonRelease,
+                            phys_x,
+                            phys_y,
+                            gdk_btn,
+                            pressed | mask,
+                        );
+                        self.pump_events();
+                    }
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+
         let Some(js) = build_mouse_event_js(kind, x, y, tab.user_zoom, button) else {
             return Ok(());
         };
@@ -1127,8 +1233,24 @@ impl BrowserEngine for WebKitEngine {
         Ok(())
     }
 
-    fn key_event(&mut self, tab_id: &str, kind: &str, key: &str, _mods: u32) -> Result<()> {
+    fn key_event(&mut self, tab_id: &str, kind: &str, key: &str, mods: u32) -> Result<()> {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
+        if matches!(kind, "down" | "press" | "up")
+            && let Some(spec) = special_key_spec(key)
+            && let Some(gdk_win) = tab.webview.window()
+        {
+            let state = gdk_modifiers_from_mask(mods);
+            match kind {
+                "down" => dispatch_gdk_key(&tab.webview, &gdk_win, gdk::EventType::KeyPress, spec, state),
+                "up" => dispatch_gdk_key(&tab.webview, &gdk_win, gdk::EventType::KeyRelease, spec, state),
+                "press" => {
+                    dispatch_gdk_key(&tab.webview, &gdk_win, gdk::EventType::KeyPress, spec, state);
+                    dispatch_gdk_key(&tab.webview, &gdk_win, gdk::EventType::KeyRelease, spec, state);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         let Some(js) = build_key_event_js(kind, key)? else {
             return Ok(());
         };
@@ -1224,6 +1346,166 @@ const setNativeValue = (el, win, next) => {
 };
 "#;
 
+fn event_timestamp_ms() -> u32 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let start = EPOCH.get_or_init(Instant::now);
+    (start.elapsed().as_millis() as u32).saturating_add(1)
+}
+
+fn keyboard_device(gdk_win: &gdk::Window) -> Option<gdk::Device> {
+    gdk_win
+        .display()
+        .default_seat()
+        .and_then(|seat| seat.keyboard())
+}
+
+#[derive(Clone, Copy)]
+struct SpecialKeySpec {
+    name: &'static str,
+    code: &'static str,
+    js_key_code: u32,
+    keyval: gdk::keys::Key,
+    hardware_keycode: u16,
+}
+
+const SPECIAL_KEYS: &[SpecialKeySpec] = &[
+    SpecialKeySpec { name: "Enter", code: "Enter", js_key_code: 13, keyval: gdk::keys::constants::Return, hardware_keycode: 36 },
+    SpecialKeySpec { name: "Backspace", code: "Backspace", js_key_code: 8, keyval: gdk::keys::constants::BackSpace, hardware_keycode: 22 },
+    SpecialKeySpec { name: "Delete", code: "Delete", js_key_code: 46, keyval: gdk::keys::constants::Delete, hardware_keycode: 119 },
+    SpecialKeySpec { name: "Tab", code: "Tab", js_key_code: 9, keyval: gdk::keys::constants::Tab, hardware_keycode: 23 },
+    SpecialKeySpec { name: "Escape", code: "Escape", js_key_code: 27, keyval: gdk::keys::constants::Escape, hardware_keycode: 9 },
+    SpecialKeySpec { name: "ArrowUp", code: "ArrowUp", js_key_code: 38, keyval: gdk::keys::constants::Up, hardware_keycode: 111 },
+    SpecialKeySpec { name: "ArrowDown", code: "ArrowDown", js_key_code: 40, keyval: gdk::keys::constants::Down, hardware_keycode: 116 },
+    SpecialKeySpec { name: "ArrowLeft", code: "ArrowLeft", js_key_code: 37, keyval: gdk::keys::constants::Left, hardware_keycode: 113 },
+    SpecialKeySpec { name: "ArrowRight", code: "ArrowRight", js_key_code: 39, keyval: gdk::keys::constants::Right, hardware_keycode: 114 },
+    SpecialKeySpec { name: "Home", code: "Home", js_key_code: 36, keyval: gdk::keys::constants::Home, hardware_keycode: 110 },
+    SpecialKeySpec { name: "End", code: "End", js_key_code: 35, keyval: gdk::keys::constants::End, hardware_keycode: 115 },
+    SpecialKeySpec { name: "PageUp", code: "PageUp", js_key_code: 33, keyval: gdk::keys::constants::Page_Up, hardware_keycode: 112 },
+    SpecialKeySpec { name: "PageDown", code: "PageDown", js_key_code: 34, keyval: gdk::keys::constants::Page_Down, hardware_keycode: 117 },
+    SpecialKeySpec { name: " ", code: "Space", js_key_code: 32, keyval: gdk::keys::constants::space, hardware_keycode: 65 },
+];
+
+fn special_key_spec(key: &str) -> Option<SpecialKeySpec> {
+    SPECIAL_KEYS.iter().copied().find(|spec| spec.name == key)
+}
+
+fn gdk_modifiers_from_mask(mods: u32) -> gdk::ModifierType {
+    let mut state = gdk::ModifierType::empty();
+    if mods & 1 != 0 {
+        state |= gdk::ModifierType::SHIFT_MASK;
+    }
+    if mods & 4 != 0 {
+        state |= gdk::ModifierType::CONTROL_MASK;
+    }
+    if mods & 8 != 0 {
+        state |= gdk::ModifierType::MOD1_MASK;
+    }
+    state
+}
+
+fn dispatch_gdk_key(
+    webview: &WebView,
+    gdk_win: &gdk::Window,
+    event_type: gdk::EventType,
+    spec: SpecialKeySpec,
+    state: gdk::ModifierType,
+) {
+    let mut ev = gdk::Event::new(event_type);
+    let (hw_keycode, group) = gdk::Keymap::for_display(&gdk_win.display())
+        .and_then(|km| km.entries_for_keyval(*spec.keyval).into_iter().next())
+        .map(|entry| (entry.keycode() as u16, entry.group() as u8))
+        .unwrap_or((spec.hardware_keycode, 0));
+    if let Some(key_ev) = ev.downcast_mut::<gdk::EventKey>() {
+        let raw = key_ev.as_mut();
+        raw.window = ToGlibPtr::to_glib_full(gdk_win);
+        raw.time = event_timestamp_ms();
+        raw.state = state.bits();
+        raw.keyval = *spec.keyval;
+        raw.hardware_keycode = hw_keycode;
+        raw.group = group;
+    }
+    if let Some(dev) = keyboard_device(gdk_win) {
+        ev.set_device(Some(&dev));
+    }
+    webview.event(&ev);
+}
+
+fn pointer_device(gdk_win: &gdk::Window) -> Option<gdk::Device> {
+    gdk_win
+        .display()
+        .default_seat()
+        .and_then(|seat| seat.pointer())
+}
+
+fn gdk_button_and_mask(js_button: u32) -> (u32, gdk::ModifierType) {
+    let gdk_btn = match js_button {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        other => other.saturating_add(1),
+    };
+    let mask = match gdk_btn {
+        1 => gdk::ModifierType::BUTTON1_MASK,
+        2 => gdk::ModifierType::BUTTON2_MASK,
+        3 => gdk::ModifierType::BUTTON3_MASK,
+        _ => gdk::ModifierType::empty(),
+    };
+    (gdk_btn, mask)
+}
+
+fn dispatch_gdk_motion(
+    webview: &WebView,
+    gdk_win: &gdk::Window,
+    phys_x: f64,
+    phys_y: f64,
+    state: gdk::ModifierType,
+) {
+    let mut ev = gdk::Event::new(gdk::EventType::MotionNotify);
+    if let Some(motion) = ev.downcast_mut::<gdk::EventMotion>() {
+        let raw = motion.as_mut();
+        raw.window = ToGlibPtr::to_glib_full(gdk_win);
+        raw.time = event_timestamp_ms();
+        raw.x = phys_x;
+        raw.y = phys_y;
+        raw.x_root = phys_x;
+        raw.y_root = phys_y;
+        raw.state = state.bits();
+    }
+    if let Some(dev) = pointer_device(gdk_win) {
+        ev.set_device(Some(&dev));
+    }
+    webview.event(&ev);
+}
+
+fn dispatch_gdk_button(
+    webview: &WebView,
+    gdk_win: &gdk::Window,
+    event_type: gdk::EventType,
+    phys_x: f64,
+    phys_y: f64,
+    gdk_button: u32,
+    state: gdk::ModifierType,
+) {
+    let mut ev = gdk::Event::new(event_type);
+    if let Some(btn) = ev.downcast_mut::<gdk::EventButton>() {
+        let raw = btn.as_mut();
+        raw.window = ToGlibPtr::to_glib_full(gdk_win);
+        raw.time = event_timestamp_ms();
+        raw.x = phys_x;
+        raw.y = phys_y;
+        raw.x_root = phys_x;
+        raw.y_root = phys_y;
+        raw.button = gdk_button;
+        raw.state = state.bits();
+    }
+    if let Some(dev) = pointer_device(gdk_win) {
+        ev.set_device(Some(&dev));
+    }
+    webview.event(&ev);
+}
+
 fn zoom_coords(x: f64, y: f64, zoom: f64) -> Option<(f64, f64, f64)> {
     let z = if zoom.is_finite() && zoom > 0.0 {
         zoom.max(0.1)
@@ -1269,22 +1551,35 @@ fn build_scroll_event_js(x: f64, y: f64, dx: f64, dy: f64, zoom: f64) -> Option<
 
 fn build_key_event_js(kind: &str, key: &str) -> Result<Option<String>> {
     let escaped = serde_json::to_string(key)?;
+    let (code_str, key_code) = special_key_spec(key)
+        .map(|spec| (spec.code, spec.js_key_code))
+        .unwrap_or(("", 0));
+    let escaped_code = serde_json::to_string(code_str)?;
+    let key_init = if code_str.is_empty() && key_code == 0 {
+        format!("key: k, bubbles: true, cancelable: true, composed: true, view: win")
+    } else {
+        format!(
+            "key: k, code: {escaped_code}, keyCode: {key_code}, which: {key_code}, bubbles: true, cancelable: true, composed: true, view: win"
+        )
+    };
     let js = match kind {
         "text" => format!(
             "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); if (!el) return; const win = doc.defaultView || window; const text = {escaped}; const InputEv = typeof win.InputEvent === 'function' ? win.InputEvent : win.Event; if ('value' in el && !el.isContentEditable && !el.readOnly && !el.disabled) {{ const s = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length; const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : s; const next = el.value.slice(0, s) + text + el.value.slice(e); setNativeValue(el, win, next); try {{ el.selectionStart = el.selectionEnd = s + text.length; }} catch (_) {{}} el.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertText', data: text }})); }} else if (el.isContentEditable) {{ if (!doc.execCommand?.('insertText', false, text)) {{ const sel = win.getSelection?.(); if (sel && sel.rangeCount > 0) {{ const range = sel.getRangeAt(0); range.deleteContents(); const node = doc.createTextNode(text); range.insertNode(node); range.setStartAfter(node); range.collapse(true); sel.removeAllRanges(); sel.addRange(range); }} else {{ el.textContent = (el.textContent || '') + text; }} el.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertText', data: text }})); }} }} }})()"
         ),
         "down" | "press" => {
             let keyup = if kind == "press" {
-                "target.dispatchEvent(new win.KeyboardEvent('keyup', { key: k, bubbles: true, cancelable: true, composed: true, view: win }));"
+                format!(
+                    "target.dispatchEvent(new win.KeyboardEvent('keyup', {{ {key_init} }}));"
+                )
             } else {
-                ""
+                String::new()
             };
             format!(
-                "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; const k = {escaped}; const InputEv = typeof win.InputEvent === 'function' ? win.InputEvent : win.Event; const notCancelled = target.dispatchEvent(new win.KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true, composed: true, view: win }})); if (notCancelled) {{ const editableVal = 'value' in target && !target.isContentEditable && !target.readOnly && !target.disabled; if (k === 'Backspace') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s > 0) {{ setNativeValue(target, win, target.value.slice(0, s - 1) + target.value.slice(s)); try {{ target.selectionStart = target.selectionEnd = s - 1; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentBackward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('delete'); }} }} else if (k === 'Delete') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s < target.value.length) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(s + 1)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentForward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('forwardDelete'); }} }} else if (k === 'Enter') {{ if (target.tagName === 'TEXTAREA' && !target.readOnly && !target.disabled) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; setNativeValue(target, win, target.value.slice(0, s) + '\\n' + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s + 1; }} catch (_) {{}} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertLineBreak', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('insertLineBreak'); }} else if (target.form) {{ target.form.requestSubmit ? target.form.requestSubmit() : target.form.submit(); }} }} }} {keyup} }})()"
+                "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; const k = {escaped}; const InputEv = typeof win.InputEvent === 'function' ? win.InputEvent : win.Event; const notCancelled = target.dispatchEvent(new win.KeyboardEvent('keydown', {{ {key_init} }})); if (notCancelled) {{ const editableVal = 'value' in target && !target.isContentEditable && !target.readOnly && !target.disabled; if (k === 'Backspace') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s > 0) {{ setNativeValue(target, win, target.value.slice(0, s - 1) + target.value.slice(s)); try {{ target.selectionStart = target.selectionEnd = s - 1; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentBackward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('delete'); }} }} else if (k === 'Delete') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s < target.value.length) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(s + 1)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentForward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('forwardDelete'); }} }} else if (k === 'Enter') {{ if (target.tagName === 'TEXTAREA' && !target.readOnly && !target.disabled) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; setNativeValue(target, win, target.value.slice(0, s) + '\\n' + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s + 1; }} catch (_) {{}} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertLineBreak', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('insertLineBreak'); }} else if (target.form) {{ target.form.requestSubmit ? target.form.requestSubmit() : target.form.submit(); }} }} }} {keyup} }})()"
             )
         }
         "up" => format!(
-            "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; target.dispatchEvent(new win.KeyboardEvent('keyup', {{ key: {escaped}, bubbles: true, cancelable: true, composed: true, view: win }})); }})()"
+            "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; const k = {escaped}; target.dispatchEvent(new win.KeyboardEvent('keyup', {{ {key_init} }})); }})()"
         ),
         _ => return Ok(None),
     };
@@ -1322,6 +1617,7 @@ fn resolve_shm_dir(fallback_base_dir: &Path) -> PathBuf {
 
 pub fn start_picker_script(engine: &mut WebKitEngine, tab_id: &str) -> Result<()> {
     let tab = engine.tabs.get(tab_id).context("tab not found")?;
+    tab.picker_active.set(true);
     tab.webview.evaluate_javascript(
         ELEMENT_PICKER_START_JS,
         None,
@@ -1449,5 +1745,205 @@ mod tests {
         assert!(text.contains("inputType: 'insertText'"));
         assert!(text.contains("execCommand?.('insertText'"));
         assert!(text.contains("deepActiveElement"));
+    }
+
+    #[test]
+    fn gdk_mouse_events_trigger_hover_click_select_and_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+            // Headless environment without X11/Wayland display.
+            return;
+        };
+        let html = r#"<!doctype html>
+<html><head><style>
+  body { margin: 0; padding: 0; }
+  #btn { position: absolute; left: 20px; top: 20px; width: 120px; height: 40px; background: rgb(10, 20, 30); }
+  #btn:hover { background: rgb(200, 10, 10); }
+  #sel { position: absolute; left: 20px; top: 80px; width: 140px; height: 32px; }
+  #txt { position: absolute; left: 20px; top: 140px; font-size: 20px; line-height: 24px; }
+</style></head>
+<body>
+  <button id="btn">Hover</button>
+  <select id="sel"><option value="a">A</option><option value="b">B</option></select>
+  <div id="txt">Hello WebKitGTK Selection</div>
+  <script>
+    window.__clickedTrusted = false;
+    window.__movedTrusted = false;
+    document.getElementById('btn').addEventListener('mousemove', (e) => {
+      if (e.isTrusted) window.__movedTrusted = true;
+    });
+    document.getElementById('btn').addEventListener('click', (e) => {
+      if (e.isTrusted) window.__clickedTrusted = true;
+    });
+  </script>
+</body></html>"#;
+        let encoded: String = html
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let data_url = format!("data:text/html;charset=utf-8,{encoded}");
+        let tab_info = engine.create_tab("default", &data_url).unwrap();
+        let tab_id = tab_info.id;
+
+        // Wait for page load to finish.
+        for _ in 0..200 {
+            engine.pump_events();
+            if let Some(tab) = engine.tabs.get(&tab_id) {
+                let st = tab.state.borrow();
+                if !st.is_loading && st.load_state == LoadState::Finished {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 1. Move onto #btn -> native :hover + trusted mousemove.
+        engine.mouse_event(&tab_id, "move", 60.0, 40.0, 0).unwrap();
+        for _ in 0..10 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let hover_res = engine
+            .eval_js(
+                &tab_id,
+                "(() => ({ bg: getComputedStyle(document.getElementById('btn')).backgroundColor, hover: document.getElementById('btn').matches(':hover'), moved: window.__movedTrusted }))()",
+            )
+            .unwrap();
+        assert_eq!(hover_res["value"]["hover"], serde_json::json!(true), "hover_res={hover_res}");
+        assert_eq!(hover_res["value"]["moved"], serde_json::json!(true), "hover_res={hover_res}");
+        assert_eq!(
+            hover_res["value"]["bg"],
+            serde_json::json!("rgb(200, 10, 10)"),
+            "hover_res={hover_res}"
+        );
+
+        // 2. Click #btn -> trusted click.
+        engine.mouse_event(&tab_id, "click", 60.0, 40.0, 0).unwrap();
+        for _ in 0..10 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let click_res = engine
+            .eval_js(&tab_id, "window.__clickedTrusted")
+            .unwrap();
+        assert_eq!(click_res["value"], serde_json::json!(true), "click_res={click_res}");
+
+        // 3. Click #sel -> triggers SELECT_HOOK_JS.
+        engine.mouse_event(&tab_id, "click", 60.0, 96.0, 0).unwrap();
+        for _ in 0..10 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let selects = engine.take_pending_selects();
+        assert!(!selects.is_empty(), "expected SELECT_HOOK_JS to fire on real GDK click");
+
+        // 4. Drag across #txt -> native text selection.
+        engine.mouse_event(&tab_id, "move", 30.0, 160.0, 0).unwrap();
+        engine.pump_events();
+        engine.mouse_event(&tab_id, "down", 30.0, 160.0, 0).unwrap();
+        engine.pump_events();
+        engine.mouse_event(&tab_id, "move", 110.0, 160.0, 0).unwrap();
+        engine.pump_events();
+        engine.mouse_event(&tab_id, "move", 190.0, 160.0, 0).unwrap();
+        engine.pump_events();
+        engine.mouse_event(&tab_id, "up", 190.0, 160.0, 0).unwrap();
+        for _ in 0..10 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let sel_text = engine
+            .eval_js(&tab_id, "window.getSelection().toString()")
+            .unwrap();
+        assert!(
+            !sel_text["value"].as_str().unwrap_or("").is_empty(),
+            "expected non-empty text selection, got {sel_text}"
+        );
+    }
+
+    #[test]
+    fn gdk_key_event_enter_fires_trusted_keydown_and_submits_form() {
+        let enter_js = build_key_event_js("press", "Enter").unwrap().unwrap();
+        assert!(enter_js.contains("code: \"Enter\""));
+        assert!(enter_js.contains("keyCode: 13"));
+        assert!(enter_js.contains("which: 13"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+            // Headless environment without X11/Wayland display.
+            return;
+        };
+        let html = r#"<!doctype html>
+<html><head><style>
+  body { margin: 0; padding: 0; }
+  #q { position: absolute; left: 20px; top: 20px; width: 160px; height: 32px; }
+</style></head>
+<body>
+  <form id="f">
+    <input id="q" type="text" value="hello" />
+  </form>
+  <script>
+    window.__keydown = null;
+    window.__submitted = false;
+    const q = document.getElementById('q');
+    q.addEventListener('keydown', (e) => {
+      window.__keydown = { trusted: e.isTrusted, key: e.key, keyCode: e.keyCode };
+    });
+    document.getElementById('f').addEventListener('submit', (e) => {
+      e.preventDefault();
+      window.__submitted = true;
+    });
+  </script>
+</body></html>"#;
+        let encoded: String = html
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let data_url = format!("data:text/html;charset=utf-8,{encoded}");
+        let tab_info = engine.create_tab("default", &data_url).unwrap();
+        let tab_id = tab_info.id;
+
+        for _ in 0..200 {
+            engine.pump_events();
+            if let Some(tab) = engine.tabs.get(&tab_id) {
+                let st = tab.state.borrow();
+                if !st.is_loading && st.load_state == LoadState::Finished {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Focus #q via real GDK click, then press Enter.
+        engine.mouse_event(&tab_id, "click", 80.0, 36.0, 0).unwrap();
+        for _ in 0..10 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine.key_event(&tab_id, "press", "Enter", 0).unwrap();
+        for _ in 0..15 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let res = engine
+            .eval_js(
+                &tab_id,
+                "(() => ({ keydown: window.__keydown, submitted: window.__submitted }))()",
+            )
+            .unwrap();
+        assert_eq!(res["value"]["keydown"]["trusted"], serde_json::json!(true), "res={res}");
+        assert_eq!(res["value"]["keydown"]["key"], serde_json::json!("Enter"), "res={res}");
+        assert_eq!(res["value"]["keydown"]["keyCode"], serde_json::json!(13), "res={res}");
+        assert_eq!(res["value"]["submitted"], serde_json::json!(true), "res={res}");
     }
 }
