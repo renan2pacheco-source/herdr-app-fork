@@ -63,10 +63,13 @@ function items(p, git) {
       ];
     case "space":
       return [
-        ["Rename", "space.rename", { id: tg.id }],
-        ...(git ? [["New worktree", "worktree", { space: tg.id, action: "new" }], ["Open worktree", "worktree", { space: tg.id, action: "open" }]] : []),
-        ...(git === "linked" ? [["Remove worktree", "worktree", { space: tg.id, action: "remove" }]] : []),
-        ["Close", "space.close", { id: tg.id }],
+        ["Renomear", "space.rename", { id: tg.id }],
+        ...(git ? [["Novo worktree…", "worktree", { space: tg.id, action: "new" }], ["Abrir worktree…", "worktree", { space: tg.id, action: "open" }]] : []),
+        ...(git === "linked" ? [["Excluir worktree", "worktree", { space: tg.id, action: "remove" }]] : []),
+        ["Abrir pasta", "custom.open_folder", { id: tg.id }],
+        ["Copiar caminho", "custom.copy_path", { id: tg.id }],
+        ...(git ? [["Copiar branch", "custom.copy_branch", { id: tg.id }]] : []),
+        ["Fechar workspace", "space.close", { id: tg.id }],
       ];
     default:
       return [
@@ -159,9 +162,24 @@ export default class Menu extends View {
   choose(i, cx) {
     const it = items(props(), this.git)[i];
     if (!it) return;
+    const sp = spaces().find((s) => s.id === it[2]?.id);
+    const folder = sp ? place(sp) : null;
     closeOverlay(props()?.overlay);
-    if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
-    else run(it[1], it[2]);
+    if (it[1] === "worktree") {
+      openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : it[2].action === "new" ? { width: 540, height: 460 } : { width: 440, height: 260 }), props: it[2] });
+    } else if (it[1] === "custom.open_folder" && folder && !sp?.machine) {
+      const plat = window()?.platform;
+      const cmd = plat === "macos" ? "open" : plat === "windows" ? "explorer" : "xdg-open";
+      exec(cmd, [folder]).catch(() => null);
+    } else if (it[1] === "custom.copy_path" && folder) {
+      cx.write_to_clipboard(folder);
+    } else if (it[1] === "custom.copy_branch" && folder) {
+      exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: folder, on: sp?.machine })
+        .then((r) => { if (r.code === 0 && r.stdout?.trim()) cx.write_to_clipboard(r.stdout.trim()); })
+        .catch(() => null);
+    } else {
+      run(it[1], it[2]);
+    }
   }
 
   render(cx) {

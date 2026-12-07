@@ -10,7 +10,7 @@ export const groupedBySpace = () => shared("agents.sort") === "grouped";
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
-function labelsFor(list) {
+export function labelsFor(list) {
   const leads = new Map();
   for (const pane of panes()) {
     if (!pane.terminal) continue;
@@ -42,7 +42,7 @@ function labelsFor(list) {
   return labels;
 }
 
-function age(ms) {
+export function age(ms) {
   const minutes = Math.floor(ms / 60000);
   if (minutes < 1) return "<1m";
   if (minutes < 60) return `${minutes}m`;
@@ -50,14 +50,14 @@ function age(ms) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
-function appIcon(program, size, t) {
+export function appIcon(program, size, t) {
   if (!program?.icon) return null;
   return program.tint
     ? svg(program.icon).size(size).flex_none().text_color(t.foreground)
     : image(program.icon).size(size).flex_none();
 }
 
-function mark(t, status, compact = false) {
+export function mark(t, status, compact = false) {
   if (status === "blocked") return h_flex().h(18).px(compact ? 4 : 6).flex_none().items_center().justify_center().rounded(5)
     .bg(t.blocked + "26").text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
   const slot = h_flex().w(14).flex_none().items_center().justify_center();

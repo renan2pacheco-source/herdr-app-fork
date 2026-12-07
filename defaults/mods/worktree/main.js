@@ -1,9 +1,9 @@
 // Worktree dialog: { space, action: "new" | "open" | "remove" } or
 // { folder, machine } for a repo without a space; optional { branch, tab, argv }.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
-import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile } from "herdr";
+import { run, props, closeOverlay, theme, spaces, panes, terminals, exec, home, appHome, readTextFile, knownAgents } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s, all = panes()) {
@@ -152,6 +152,14 @@ export default class Worktree extends View {
     this.repo = undefined; // undefined: looking, null: not in git
     this.dirty = false;
     this.unpushed = [];
+    this.sourceTab = "branch"; // "branch" | "github" | "tasks"
+    this.branches = [];
+    this.baseBranch = "HEAD";
+    this.agentsList = [];
+    this.selectedAgent = null;
+    this.issues = [];
+    this.issuesLoading = false;
+    this.createMore = false;
     cx.spawn(async (cx) => {
       try {
         if (this.on) {
@@ -170,6 +178,14 @@ export default class Worktree extends View {
           this.unpushed = (await submodules(repo.top, this.on)).unpushed;
         }
         if (repo && this.opening) this.list = await checkouts(repo, this.on);
+        if (repo && !this.opening && props()?.action !== "remove") {
+          const [br, ag] = await Promise.all([
+            git(repo.main, ["branch", "--format=%(refname:short)"], this.on),
+            knownAgents({ on: this.on }).catch(() => []),
+          ]);
+          this.branches = ["HEAD", ...(br.ok ? br.out.split("\n").map((s) => s.trim()).filter(Boolean) : [])];
+          this.agentsList = (ag ?? []).filter((a) => a.installed);
+        }
         this.repo = repo;
         cx.notify();
         // The list (and with it the filter input) only mounts once loading is
@@ -196,6 +212,42 @@ export default class Worktree extends View {
     cx.spawn(async (cx) => this.work(cx));
   }
 
+  async loadIssues(kind, cx) {
+    if (this.issuesLoading) return;
+    this.issuesLoading = true;
+    this.issues = [];
+    cx.notify();
+    try {
+      if (kind === "github") {
+        const [iss, prs] = await Promise.all([
+          exec("gh", ["issue", "list", "--limit", "10", "--json", "number,title"], { cwd: this.repo?.main, on: this.on }).catch(() => ({ code: 1 })),
+          exec("gh", ["pr", "list", "--limit", "10", "--json", "number,title,headRefName"], { cwd: this.repo?.main, on: this.on }).catch(() => ({ code: 1 })),
+        ]);
+        const list = [];
+        if (prs.code === 0) for (const pr of JSON.parse(prs.stdout || "[]")) list.push({ id: `PR #${pr.number}`, title: pr.title, branch: pr.headRefName });
+        if (iss.code === 0) for (const i of JSON.parse(iss.stdout || "[]")) list.push({ id: `#${i.number}`, title: i.title, branch: `issue-${i.number}-${slug(i.title).slice(0, 28)}` });
+        this.issues = list;
+      } else {
+        const [lin, jir] = await Promise.all([
+          exec("herdr-linear", ["search", "", "--limit", "10"]).catch(() => ({ code: 1 })),
+          exec("herdr-jira", ["search", "ORDER BY updated DESC", "--limit", "10"]).catch(() => ({ code: 1 })),
+        ]);
+        const list = [];
+        if (lin.code === 0) {
+          const parsed = JSON.parse(lin.stdout || "{}");
+          for (const i of parsed.issues ?? parsed ?? []) list.push({ id: i.identifier, title: i.title, branch: `${i.identifier}-${slug(i.title || "").slice(0, 24)}` });
+        }
+        if (jir.code === 0) {
+          const parsed = JSON.parse(jir.stdout || "{}");
+          for (const i of parsed.issues ?? []) list.push({ id: i.key, title: i.summary || i.fields?.summary || "", branch: `${i.key}-${slug(i.summary || "").slice(0, 24)}` });
+        }
+        this.issues = list;
+      }
+    } catch {}
+    this.issuesLoading = false;
+    cx.notify();
+  }
+
   async work(cx) {
     const remove = props()?.action === "remove";
     if (this.busy || !this.repo || (remove && !this.repo.linked)) return;
@@ -205,21 +257,33 @@ export default class Worktree extends View {
     try { this.error = remove ? await this.remove(cx) : await this.create(); }
     catch (error) { this.error = String(error); }
     this.busy = false;
-    if (!this.error) this.close();
+    if (!this.error) {
+      if (!remove && this.createMore) {
+        this.text = "";
+        this.input.set_value("");
+        this.input.focus();
+      } else {
+        this.close();
+      }
+    }
     cx.notify();
   }
 
   async create() {
-    const branch = this.text.trim();
+    let branch = this.text.trim();
     if (!branch) return "Type a branch name.";
+    const ghIssue = branch.match(/^#?(\d+)$/);
+    if (ghIssue) branch = `issue-${ghIssue[1]}`;
     const path = `${this.root}/${this.repo.name}/${slug(branch)}`;
     const exists = (await git(this.repo.main, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], this.on)).ok;
-    const add = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, "HEAD"];
+    const base = this.baseBranch && this.baseBranch !== "HEAD" ? this.baseBranch : "HEAD";
+    const add = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path, base];
     const r = await git(this.repo.top, add, this.on, 600_000);
     if (!r.ok) return r.err || "git worktree add failed.";
     const p = props();
+    const agent = this.agentsList.find((a) => a.key === this.selectedAgent);
     // Leave spaces unnamed so they follow the checkout folder and nest under the repo.
-    run("space.new", { folder: path, machine: this.on ?? "", tab: p.tab, argv: p.argv });
+    run("space.new", { folder: path, machine: this.on ?? "", tab: p.tab, argv: p.argv ?? agent?.run });
     return "";
   }
 
@@ -383,19 +447,124 @@ export default class Worktree extends View {
       .when(r !== null || !this.error, (el) => el.child(div().text_color(t.muted).child(detail)))
       .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child("It has uncommitted changes: they will be lost.")))
       .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(`Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
-      .when(!remove && !blocked, (el) =>
-        el.child(
-          Input.new(this.input)
-            .h(32)
-            .px(10)
-            .items_center()
+      .when(!remove && !blocked, (el) => {
+        const chip = (id, label, on, onClick) =>
+          div()
+            .id(id)
+            .px(9)
+            .py(4)
             .rounded(6)
-            .border(1)
-            .border_color(this.inputFocused ? t.accent : t.input)
-            .bg(t.background)
-            .text_color(t.foreground),
-        ),
-      )
+            .border_1()
+            .border_color(on ? t.accent : t.border)
+            .bg(on ? t.raised : t.background)
+            .cursor_pointer()
+            .text_size(11.5)
+            .text_color(on ? t.foreground : t.muted)
+            .on_click(onClick)
+            .child(label);
+        const agentObj = this.agentsList.find((a) => a.key === this.selectedAgent);
+        return v_flex()
+          .gap(8)
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(6)
+                  .child(chip("wt-src-branch", "Branch", this.sourceTab === "branch", (_e, cx) => { this.sourceTab = "branch"; cx.notify(); }))
+                  .child(chip("wt-src-gh", "GitHub", this.sourceTab === "github", (_e, cx) => {
+                    this.sourceTab = "github";
+                    this.loadIssues("github", cx);
+                  }))
+                  .child(chip("wt-src-tasks", "Linear / Jira", this.sourceTab === "tasks", (_e, cx) => {
+                    this.sourceTab = "tasks";
+                    this.loadIssues("tasks", cx);
+                  })),
+              )
+              .when(this.branches.length > 1, (b) =>
+                b.child(
+                  chip("wt-base-branch", `Base: ${this.baseBranch}`, false, (_e, cx) => {
+                    const idx = this.branches.indexOf(this.baseBranch);
+                    this.baseBranch = this.branches[(idx + 1) % this.branches.length];
+                    cx.notify();
+                  }),
+                ),
+              ),
+          )
+          .child(
+            Input.new(this.input)
+              .h(32)
+              .px(10)
+              .items_center()
+              .rounded(6)
+              .border(1)
+              .border_color(this.inputFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_color(t.foreground),
+          )
+          .when(this.sourceTab !== "branch", (el2) =>
+            el2.child(
+              v_flex()
+                .max_h(110)
+                .overflow_y_scroll()
+                .rounded(6)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.background)
+                .p(4)
+                .gap(2)
+                .when(this.issuesLoading, (l) => l.child(div().p(6).text_size(12).text_color(t.dim).child("Buscando issues…")))
+                .when(!this.issuesLoading && this.issues.length === 0, (l) => l.child(div().p(6).text_size(12).text_color(t.dim).child("Nenhuma issue encontrada (ou CLI não configurada).")))
+                .children(
+                  this.issues.map((iss, idx) =>
+                    h_flex()
+                      .id(`wt-iss-${idx}`)
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .gap(8)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => {
+                        this.text = iss.branch;
+                        this.input.set_value(iss.branch);
+                        this.input.focus();
+                        cx.notify();
+                      })
+                      .child(div().flex_none().text_size(11.5).text_color(t.accent).child(iss.id))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(iss.title)),
+                  ),
+                ),
+            ),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .justify_between()
+              .child(
+                chip(
+                  "wt-agent-pick",
+                  `Agente: ${agentObj ? agentObj.name : "Nenhum"}`,
+                  Boolean(agentObj),
+                  (_e, cx) => {
+                    const keys = [null, ...this.agentsList.map((a) => a.key)];
+                    const idx = keys.indexOf(this.selectedAgent);
+                    this.selectedAgent = keys[(idx + 1) % keys.length];
+                    cx.notify();
+                  },
+                ),
+              )
+              .child(
+                chip("wt-create-more", this.createMore ? "Criar mais: Sim" : "Criar mais: Não", this.createMore, (_e, cx) => {
+                  this.createMore = !this.createMore;
+                  cx.notify();
+                }),
+              ),
+          );
+      })
       .when(Boolean(this.error), (el) => el.child(div().text_color(t.blocked).child(this.error)))
       .child(div().flex_1())
       .child(

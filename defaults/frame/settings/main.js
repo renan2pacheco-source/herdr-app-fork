@@ -27,6 +27,67 @@ const APPEARANCES = [
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 
+const FORM_PROVIDERS = [
+  {
+    id: "bitbucket",
+    group: "review",
+    title: "Bitbucket",
+    desc: "Pull requests e status de revisão via workspace e App Password.",
+    fields: [
+      { key: "workspace", label: "Workspace", placeholder: "meu-workspace" },
+      { key: "username", label: "Usuário ou e-mail", placeholder: "nome@empresa.com" },
+      { key: "app_password", label: "App Password / Token", placeholder: "ATBB...", masked: true },
+    ],
+    summary: (d) => (d.workspace ? (d.username ? `${d.workspace} · ${d.username}` : d.workspace) : null),
+  },
+  {
+    id: "azure_devops",
+    group: "review",
+    title: "Azure DevOps",
+    desc: "Pull requests e checks via URL da organização e PAT.",
+    fields: [
+      { key: "org_url", label: "URL da organização", placeholder: "https://dev.azure.com/sua-org" },
+      { key: "token", label: "Personal Access Token", placeholder: "PAT...", masked: true },
+    ],
+    summary: (d) => d.org_url || null,
+  },
+  {
+    id: "gitea",
+    group: "review",
+    title: "Gitea",
+    desc: "Pull requests e checks em instância Gitea via token.",
+    fields: [
+      { key: "base_url", label: "URL da instância", placeholder: "https://gitea.empresa.com" },
+      { key: "token", label: "Personal Access Token", placeholder: "Token...", masked: true },
+    ],
+    summary: (d) => d.base_url || null,
+  },
+  {
+    id: "linear",
+    group: "task",
+    title: "Linear",
+    desc: "Issues e ciclos usados pela skill herdr-linear e pelos agentes.",
+    fields: [
+      { key: "api_key", label: "API Key", placeholder: "lin_api_...", masked: true },
+    ],
+    testCmd: ["herdr-linear", "connection", "status"],
+    summary: (d, st) => st?.account || (d.api_key ? "Chave salva" : null),
+  },
+  {
+    id: "jira",
+    group: "task",
+    title: "Jira",
+    desc: "Issues e transições usados pela skill herdr-jira e pelos agentes.",
+    fields: [
+      { key: "base_url", label: "URL base", placeholder: "https://empresa.atlassian.net" },
+      { key: "email", label: "E-mail (Cloud; opcional no Server/DC)", placeholder: "voce@empresa.com", optional: true },
+      { key: "api_token", label: "API Token / PAT", placeholder: "ATATT3...", masked: true },
+    ],
+    testCmd: ["herdr-jira", "connection", "status"],
+    summary: (d, st) => st?.account || d.base_url || null,
+  },
+];
+
 export default class Settings extends View {
   init(_props, cx) {
     const asked = props()?.section;
@@ -65,6 +126,32 @@ export default class Settings extends View {
     this.ghDisconnecting = false;
     this.ghDisconnectingSince = null;
     this.ghNotice = null;
+    this.glab = { status: "checking", user: null, detail: null };
+    this.glabLoading = false;
+    this.glabConnecting = false;
+    this.glabConnectingSince = null;
+    this.glabDisconnecting = false;
+    this.glabDisconnectingSince = null;
+    this.glabNotice = null;
+    this.intData = {};
+    this.intRaw = {};
+    this.intInputs = {};
+    this.intFocused = null;
+    this.intEditing = null;
+    this.intTesting = {};
+    this.intTestResult = {};
+    this.intNotice = {};
+    for (const p of FORM_PROVIDERS) {
+      this.intInputs[p.id] = {};
+      for (const f of p.fields) {
+        const st = InputState.new({ placeholder: f.placeholder });
+        if (f.masked) st.set_masked(true);
+        const focusKey = `${p.id}:${f.key}`;
+        st.on("focus", (_e, cx) => { this.intFocused = focusKey; cx.notify(); });
+        st.on("blur", (_e, cx) => { if (this.intFocused === focusKey) this.intFocused = null; cx.notify(); });
+        this.intInputs[p.id][f.key] = st;
+      }
+    }
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async (cx) => {
@@ -87,7 +174,7 @@ export default class Settings extends View {
           await this.loadMachines();
           cx.notify();
         });
-      } else if (this.section === "integrations" && (this.ghConnecting || this.ghDisconnecting)) {
+      } else if (this.section === "integrations" && (this.ghConnecting || this.ghDisconnecting || this.glabConnecting || this.glabDisconnecting)) {
         cx.spawn(async (cx) => {
           await this.loadIntegrations();
           if (this.ghConnecting && this.gh.status === "connected") {
@@ -106,6 +193,23 @@ export default class Settings extends View {
             this.ghDisconnecting = false;
             this.ghDisconnectingSince = null;
             this.ghNotice = "Logout não confirmado. Use Verificar para conferir o estado.";
+          }
+          if (this.glabConnecting && this.glab.status === "connected") {
+            this.glabConnecting = false;
+            this.glabConnectingSince = null;
+            this.glabNotice = null;
+          } else if (this.glabConnecting && Date.now() - this.glabConnectingSince > 300_000) {
+            this.glabConnecting = false;
+            this.glabConnectingSince = null;
+            this.glabNotice = "Login não concluído. Use Verificar após autenticar no terminal.";
+          } else if (this.glabDisconnecting && this.glab.status === "not-authenticated") {
+            this.glabDisconnecting = false;
+            this.glabDisconnectingSince = null;
+            this.glabNotice = "Sessão do GitLab desconectada.";
+          } else if (this.glabDisconnecting && Date.now() - this.glabDisconnectingSince > 300_000) {
+            this.glabDisconnecting = false;
+            this.glabDisconnectingSince = null;
+            this.glabNotice = "Logout não confirmado. Use Verificar para conferir o estado.";
           }
           cx.notify();
         });
@@ -1000,7 +1104,57 @@ export default class Settings extends View {
     exec(cmd, args).catch(() => null);
   }
 
+  integrationPath(id) {
+    return `${appHome()}/integrations/${id}.json`;
+  }
+
+  async loadFormProviders() {
+    await Promise.all(
+      FORM_PROVIDERS.map(async (p) => {
+        try {
+          const raw = await readTextFile(this.integrationPath(p.id));
+          this.intRaw[p.id] = raw;
+          this.intData[p.id] = raw ? (JSON.parse(raw) ?? {}) : {};
+        } catch {
+          this.intRaw[p.id] = null;
+          this.intData[p.id] = {};
+        }
+      }),
+    );
+  }
+
+  async loadGitLab() {
+    if (this.glabLoading) return;
+    this.glabLoading = true;
+    try {
+      const ver = await exec("glab", ["--version"]);
+      if (ver.code !== 0) {
+        this.glab = { status: "not-installed", user: null, detail: null };
+        return;
+      }
+      const auth = await exec("glab", ["auth", "status"]);
+      const out = `${auth.stdout ?? ""}\n${auth.stderr ?? ""}`;
+      if (auth.code === 0) {
+        const m = out.match(/Logged in to [^\s]+ as ([^\s(]+)/i);
+        this.glab = { status: "connected", user: m ? m[1] : null, detail: null };
+      } else {
+        const loggedOut = /not logged|no token|no accounts/i.test(out);
+        this.glab = loggedOut
+          ? { status: "not-authenticated", user: null, detail: null }
+          : { status: "error", user: null, detail: "A GitLab CLI não conseguiu verificar a sessão." };
+      }
+    } catch {
+      this.glab = { status: "not-installed", user: null, detail: null };
+    } finally {
+      this.glabLoading = false;
+    }
+  }
+
   async loadIntegrations() {
+    await Promise.all([this.loadGitHub(), this.loadGitLab(), this.loadFormProviders()]);
+  }
+
+  async loadGitHub() {
     if (this.ghLoading) return;
     this.ghLoading = true;
     try {
@@ -1041,6 +1195,133 @@ export default class Settings extends View {
       this.gh = { status: "not-installed", user: null, detail: null, brokenShim: false };
     } finally {
       this.ghLoading = false;
+    }
+  }
+
+  connectGitLab(cx) {
+    this.glabConnecting = true;
+    this.glabConnectingSince = Date.now();
+    this.glabNotice = "Abrindo terminal para autenticar no GitLab...";
+    cx.notify();
+    run("tab.new", { name: "GitLab Login", argv: ["glab", "auth", "login"], focus: true });
+  }
+
+  disconnectGitLab(cx) {
+    if (this.glabDisconnecting) return;
+    this.glabDisconnecting = true;
+    this.glabDisconnectingSince = Date.now();
+    this.glabNotice = "Confirme a desconexão no terminal. A tela será atualizada quando o estado mudar.";
+    cx.notify();
+    try {
+      run("tab.new", { name: "GitLab Logout", argv: ["glab", "auth", "logout"], focus: true });
+    } catch (err) {
+      this.glabDisconnecting = false;
+      this.glabDisconnectingSince = null;
+      this.glabNotice = String(err);
+    }
+  }
+
+  isProviderConfigured(p) {
+    const d = this.intData[p.id] ?? {};
+    return p.fields.every((f) => f.optional || (typeof d[f.key] === "string" && d[f.key].trim().length > 0));
+  }
+
+  openProviderEdit(p, cx) {
+    if (this.intEditing === p.id) {
+      this.intEditing = null;
+      this.handle.focus();
+      cx.notify();
+      return;
+    }
+    const d = this.intData[p.id] ?? {};
+    for (const f of p.fields) {
+      this.intInputs[p.id][f.key].set_value(typeof d[f.key] === "string" ? d[f.key] : "");
+    }
+    this.intEditing = p.id;
+    this.intNotice[p.id] = null;
+    if (p.fields[0]) this.intInputs[p.id][p.fields[0].key].focus();
+    cx.notify();
+  }
+
+  async writeIntegrationFile(id, data) {
+    const dir = `${appHome()}/integrations`;
+    const path = this.integrationPath(id);
+    if (window()?.platform === "windows") {
+      await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir]).catch(() => null);
+    } else {
+      await exec("mkdir", ["-p", dir]).catch(() => null);
+    }
+    const text = JSON.stringify(data, null, 2) + "\n";
+    await writeTextFile(path, text, this.intRaw[id] ?? null);
+    this.intRaw[id] = text;
+    if (window()?.platform !== "windows") {
+      await exec("chmod", ["600", path]).catch(() => null);
+    }
+  }
+
+  async saveProvider(p, cx) {
+    const next = {};
+    for (const f of p.fields) {
+      const val = this.intInputs[p.id][f.key].value().trim();
+      if (!f.optional && !val) {
+        this.intNotice[p.id] = `Preencha o campo obrigatório: ${f.label}.`;
+        cx.notify();
+        return;
+      }
+      if (val) next[f.key] = val;
+    }
+    try {
+      await this.writeIntegrationFile(p.id, next);
+      this.intData[p.id] = next;
+      this.intEditing = null;
+      this.intNotice[p.id] = "Credenciais salvas.";
+      this.handle.focus();
+      cx.notify();
+      if (p.testCmd) await this.testProvider(p, cx);
+    } catch (err) {
+      this.intNotice[p.id] = `Erro ao salvar: ${err?.message ?? err}`;
+      cx.notify();
+    }
+  }
+
+  async clearProvider(p, cx) {
+    try {
+      await this.writeIntegrationFile(p.id, {});
+      this.intData[p.id] = {};
+      this.intTestResult[p.id] = null;
+      this.intEditing = null;
+      for (const f of p.fields) this.intInputs[p.id][f.key].set_value("");
+      this.intNotice[p.id] = "Credenciais removidas.";
+    } catch (err) {
+      this.intNotice[p.id] = `Erro ao remover: ${err?.message ?? err}`;
+    }
+    cx.notify();
+  }
+
+  async testProvider(p, cx) {
+    if (!p.testCmd || this.intTesting[p.id]) return;
+    this.intTesting[p.id] = true;
+    this.intNotice[p.id] = "Testando conexão\u2026";
+    cx.notify();
+    try {
+      const res = await exec(p.testCmd[0], p.testCmd.slice(1));
+      const out = `${res.stdout ?? ""}`.trim();
+      let parsed = null;
+      try { parsed = out ? JSON.parse(out) : null; } catch { parsed = null; }
+      if (res.code === 0 && parsed?.configured) {
+        this.intTestResult[p.id] = { ok: true, account: parsed.account ?? null };
+        this.intNotice[p.id] = parsed.account ? `Conexão OK · ${parsed.account}` : "Conexão OK.";
+      } else {
+        const errMsg = parsed?.error || `${res.stderr ?? ""}`.trim() || out || "Falha ao testar conexão.";
+        this.intTestResult[p.id] = { ok: false, account: null };
+        this.intNotice[p.id] = errMsg;
+      }
+    } catch (err) {
+      this.intTestResult[p.id] = { ok: false, account: null };
+      this.intNotice[p.id] = `Erro ao executar ${p.testCmd[0]}: ${err?.message ?? err}`;
+    } finally {
+      this.intTesting[p.id] = false;
+      cx.notify();
     }
   }
 
@@ -1097,50 +1378,8 @@ export default class Settings extends View {
       .child(label);
   }
 
-  integrations(t) {
-    const g = this.gh;
-    const connected = g.status === "connected";
-    const checking = g.status === "checking";
-    const statusText = checking
-      ? "Verificando\u2026"
-      : connected
-        ? (g.user ? `Conectado · @${g.user}` : "Conectado")
-        : g.status === "error"
-          ? "Não foi possível verificar"
-        : g.status === "not-installed"
-          ? "Não instalado"
-          : "Não autenticado";
-    const statusColor = connected ? t.ansi2 : checking ? t.muted : t.dim;
-
-    const actions = h_flex().gap(8).items_center().flex_wrap();
-    if (connected) {
-      actions
-        .child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
-          cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
-        }))
-        .child(this.button(t, "st-gh-disconnect", this.ghDisconnecting ? "Saindo\u2026" : "Desconectar", (_e, cx) => this.disconnectGitHub(cx)));
-    } else if (g.status === "not-installed") {
-      if (g.brokenShim) {
-        actions.child(this.accentButton(t, "st-gh-connect", "Instalar gh globalmente", (_e, cx) => this.installGitHubCli(cx)));
-      } else {
-        actions.child(this.accentButton(t, "st-gh-install", "Instalar GitHub CLI", () => this.openExternalUrl("https://cli.github.com")));
-      }
-      actions.child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
-        cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
-      }));
-    } else if (g.status === "error") {
-      actions.child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
-        cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
-      }));
-    } else if (!checking) {
-      actions
-        .child(this.accentButton(t, "st-gh-connect", "Conectar ao GitHub", (_e, cx) => this.connectGitHub(cx)))
-        .child(this.button(t, "st-gh-recheck", this.ghLoading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
-          cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
-        }));
-    }
-
-    const header = h_flex()
+  providerHeader(t, { icon, title, desc, statusText, statusColor, connected, actions }) {
+    return h_flex()
       .w_full()
       .px(16)
       .py(14)
@@ -1166,7 +1405,7 @@ export default class Settings extends View {
               .items_center()
               .justify_center()
               .flex_none()
-              .child(svg(I("github")).size(17).text_color(t.foreground)),
+              .child(svg(I(icon || "plug")).size(17).text_color(t.foreground)),
           )
           .child(
             v_flex()
@@ -1177,7 +1416,7 @@ export default class Settings extends View {
                   .gap(8)
                   .items_center()
                   .flex_wrap()
-                  .child(div().text_size(13.5).font_medium().text_color(t.foreground).child("GitHub"))
+                  .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(title))
                   .child(
                     div()
                       .px(7)
@@ -1191,30 +1430,67 @@ export default class Settings extends View {
                       .child(statusText),
                   ),
               )
-              .child(div().text_size(12).line_height("17px").text_color(t.muted).child("Pull requests, issues e checks via CLI gh.")),
+              .child(div().text_size(12).line_height("17px").text_color(t.muted).child(desc)),
           ),
       )
       .child(div().flex_none().max_w_full().child(actions));
+  }
 
-    const details = (!checking && !connected)
-      ? v_flex()
+  cliProviderRows(t, cfg) {
+    const { prefix, icon, title, desc, state, loading, disconnecting, notice, cliCmd, installUrl, installLabel, onConnect, onDisconnect, onInstallBroken } = cfg;
+    const connected = state.status === "connected";
+    const checking = state.status === "checking";
+    const statusText = checking
+      ? "Verificando\u2026"
+      : connected
+        ? (state.user ? `Conectado · @${state.user}` : "Conectado")
+        : state.status === "error"
+          ? "Não foi possível verificar"
+        : state.status === "not-installed"
+          ? "Não instalado"
+          : "Não autenticado";
+    const statusColor = connected ? t.ansi2 : checking ? t.muted : t.dim;
+
+    const recheckBtn = () => this.button(t, `st-${prefix}-recheck`, loading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+      cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    });
+
+    const actions = h_flex().gap(8).items_center().flex_wrap();
+    if (connected) {
+      actions
+        .child(recheckBtn())
+        .child(this.button(t, `st-${prefix}-disconnect`, disconnecting ? "Saindo\u2026" : "Desconectar", onDisconnect));
+    } else if (state.status === "not-installed") {
+      if (state.brokenShim && onInstallBroken) {
+        actions.child(this.accentButton(t, `st-${prefix}-connect`, `Instalar ${cliCmd} globalmente`, onInstallBroken));
+      } else {
+        actions.child(this.accentButton(t, `st-${prefix}-install`, installLabel, () => this.openExternalUrl(installUrl)));
+      }
+      actions.child(recheckBtn());
+    } else if (state.status === "error") {
+      actions.child(recheckBtn());
+    } else if (!checking) {
+      actions
+        .child(this.accentButton(t, `st-${prefix}-connect`, `Conectar ao ${title}`, onConnect))
+        .child(recheckBtn());
+    }
+
+    const header = this.providerHeader(t, { icon, title, desc, statusText, statusColor, connected, actions });
+    const rows = [header];
+
+    if (!checking && !connected) {
+      const msg = state.status === "not-installed"
+        ? (state.detail
+            ? `${state.detail} Instale via configuração global do mise (todos os projetos que usam essa configuração); depois clique em Verificar e Conectar.`
+            : `Instale a CLI do ${title} (${cliCmd}) para habilitar pull requests e checks.`)
+        : (state.detail || `A CLI ${cliCmd} está instalada, mas sem autenticação. Clique em "Conectar ao ${title}" ou execute no terminal:`);
+      rows.push(
+        v_flex()
           .px(16)
           .py(12)
           .gap(8)
-          .child(
-            div()
-              .text_size(12)
-              .line_height("17px")
-              .text_color(t.muted)
-              .child(
-                g.status === "not-installed"
-                  ? (g.detail
-                      ? `${g.detail} Instale via configuração global do mise (todos os projetos que usam essa configuração); depois clique em Verificar e Conectar.`
-                      : "Instale a GitHub CLI (gh) para habilitar pull requests, issues e checks.")
-                  : (g.detail || "A GitHub CLI está instalada, mas sem autenticação. Clique em \"Conectar ao GitHub\" ou execute no terminal:"),
-              ),
-          )
-          .when(g.status === "not-authenticated", (el) =>
+          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(msg))
+          .when(state.status === "not-authenticated", (el) =>
             el.child(
               div()
                 .px(10)
@@ -1225,24 +1501,172 @@ export default class Settings extends View {
                 .border_color(t.border)
                 .text_size(12)
                 .text_color(t.foreground)
-                .child("gh auth login"),
+                .child(`${cliCmd} auth login`),
             ),
           )
-          .when(Boolean(this.ghNotice), (el) =>
-            el.child(div().text_size(12).text_color(t.accent).child(this.ghNotice)),
-          )
-      : null;
-
-    const rows = details ? [header, details] : [header];
-    if (!details && this.ghNotice) {
-      rows.push(v_flex().px(16).py(8).child(div().text_size(12).text_color(t.muted).child(this.ghNotice)));
+          .when(Boolean(notice), (el) =>
+            el.child(div().text_size(12).text_color(t.accent).child(notice)),
+          ),
+      );
+    } else if (notice) {
+      rows.push(v_flex().px(16).py(8).child(div().text_size(12).text_color(t.muted).child(notice)));
     }
-    return this.group(
-      t,
-      "Provedores de revisão",
-      rows,
-      "Conecte hosts de código para pull requests, issues e verificações usados em Tarefas e pelos agentes.",
+    return rows;
+  }
+
+  formProviderRows(t, p) {
+    const d = this.intData[p.id] ?? {};
+    const configured = this.isProviderConfigured(p);
+    const editing = this.intEditing === p.id;
+    const testing = Boolean(this.intTesting[p.id]);
+    const testRes = this.intTestResult[p.id];
+    const notice = this.intNotice[p.id];
+    const summaryText = configured ? p.summary(d, testRes) : null;
+    const statusText = testRes?.ok
+      ? (summaryText ? `Conectado · ${summaryText}` : "Conectado")
+      : configured
+        ? (summaryText ? `Configurado · ${summaryText}` : "Configurado")
+        : "Não configurado";
+    const statusColor = (testRes?.ok || configured) ? t.ansi2 : t.dim;
+
+    const actions = h_flex().gap(8).items_center().flex_wrap();
+    if (p.testCmd && configured) {
+      actions.child(this.button(t, `st-${p.id}-test`, testing ? "Testando\u2026" : "Testar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.testProvider(p, cx); });
+      }));
+    }
+    actions.child(
+      (configured ? this.button : this.accentButton).call(
+        this,
+        t,
+        `st-${p.id}-edit`,
+        editing ? "Fechar" : (configured ? "Editar" : "Configurar"),
+        (_e, cx) => this.openProviderEdit(p, cx),
+      ),
     );
+    if (configured) {
+      actions.child(this.button(t, `st-${p.id}-clear`, "Desconectar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.clearProvider(p, cx); });
+      }));
+    }
+
+    const rows = [
+      this.providerHeader(t, {
+        icon: "plug",
+        title: p.title,
+        desc: p.desc,
+        statusText,
+        statusColor,
+        connected: configured || Boolean(testRes?.ok),
+        actions,
+      }),
+    ];
+
+    if (editing) {
+      const form = v_flex().px(16).py(12).gap(10);
+      for (const f of p.fields) {
+        const focusKey = `${p.id}:${f.key}`;
+        form.child(
+          v_flex()
+            .gap(4)
+            .child(div().text_size(12).text_color(t.muted).child(f.label))
+            .child(
+              Input.new(this.intInputs[p.id][f.key])
+                .w_full()
+                .h(32)
+                .px(10)
+                .rounded(7)
+                .border_1()
+                .border_color(this.intFocused === focusKey ? t.accent : t.input)
+                .bg(t.background)
+                .text_size(13)
+                .text_color(t.foreground),
+            ),
+        );
+      }
+      form.child(
+        h_flex()
+          .gap(8)
+          .pt(2)
+          .child(this.accentButton(t, `st-${p.id}-save`, "Salvar", (_e, cx) => {
+            cx.spawn(async (cx) => { await this.saveProvider(p, cx); });
+          }))
+          .child(this.button(t, `st-${p.id}-cancel`, "Cancelar", (_e, cx) => {
+            this.intEditing = null;
+            this.handle.focus();
+            cx.notify();
+          })),
+      );
+      if (notice) {
+        form.child(div().text_size(12).text_color(testRes?.ok === false ? t.ansi1 : t.accent).child(notice));
+      }
+      rows.push(form);
+    } else if (notice) {
+      rows.push(
+        v_flex()
+          .px(16)
+          .py(8)
+          .child(div().text_size(12).text_color(testRes?.ok === false ? t.ansi1 : t.muted).child(notice)),
+      );
+    }
+    return rows;
+  }
+
+  integrations(t) {
+    const ghRows = this.cliProviderRows(t, {
+      prefix: "gh",
+      icon: "github",
+      title: "GitHub",
+      desc: "Pull requests, issues e checks via CLI gh.",
+      state: this.gh,
+      loading: this.ghLoading,
+      disconnecting: this.ghDisconnecting,
+      notice: this.ghNotice,
+      cliCmd: "gh",
+      installUrl: "https://cli.github.com",
+      installLabel: "Instalar GitHub CLI",
+      onConnect: (_e, cx) => this.connectGitHub(cx),
+      onDisconnect: (_e, cx) => this.disconnectGitHub(cx),
+      onInstallBroken: (_e, cx) => this.installGitHubCli(cx),
+    });
+
+    const glabRows = this.cliProviderRows(t, {
+      prefix: "glab",
+      icon: "plug",
+      title: "GitLab",
+      desc: "Merge requests e pipelines via CLI glab.",
+      state: this.glab,
+      loading: this.glabLoading,
+      disconnecting: this.glabDisconnecting,
+      notice: this.glabNotice,
+      cliCmd: "glab",
+      installUrl: "https://gitlab.com/gitlab-org/cli",
+      installLabel: "Instalar GitLab CLI",
+      onConnect: (_e, cx) => this.connectGitLab(cx),
+      onDisconnect: (_e, cx) => this.disconnectGitLab(cx),
+    });
+
+    const reviewFormRows = FORM_PROVIDERS.filter((p) => p.group === "review").flatMap((p) => this.formProviderRows(t, p));
+    const taskRows = FORM_PROVIDERS.filter((p) => p.group === "task").flatMap((p) => this.formProviderRows(t, p));
+
+    return v_flex()
+      .gap(26)
+      .child(
+        this.group(
+          t,
+          "Provedores de revisão",
+          [...ghRows, ...glabRows, ...reviewFormRows],
+          "Conecte hosts de código para pull requests, merge requests e verificações usados em Tarefas e pelos agentes.",
+        ),
+      )
+      .child(
+        this.group(
+          t,
+          "Provedores de tarefas",
+          taskRows,
+          "Conecte Linear e Jira para consultar issues, atualizar status e vincular PRs pelas skills e agentes.",
+        ),
+      );
   }
 
   // Alerts ---------------------------------------------------------------

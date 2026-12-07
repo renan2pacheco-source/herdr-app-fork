@@ -5,7 +5,8 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { labelsFor, age, appIcon, mark } from "./agents.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -407,13 +408,89 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  inlineAgents(w, tree, spaceAgents, labels, focusedAddr, allTerms, changed, t) {
+    if (!spaceAgents.length) return [];
+    const indent = tree ? 34 : 24;
+    const subIndent = tree ? 46 : 36;
+    const rows = [];
+    for (const a of spaceAgents) {
+      const info = labels.get(a.address);
+      const label = info?.detail || info?.label || a.title || a.program?.name || a.address;
+      const on = a.address === focusedAddr;
+      const since = changed[a.address]?.at ?? 0;
+      const pic = appIcon(a.program, 13, t);
+      rows.push(
+        h_flex()
+          .id(`space-agent-${a.address}`)
+          .pl(indent)
+          .pr(8)
+          .h(26)
+          .flex_none()
+          .gap(7)
+          .items_center()
+          .rounded(7)
+          .cursor_pointer()
+          .when(on, (el) => el.bg(t.raised))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => run("terminal.show", { terminal: a.address }))
+          .when(Boolean(pic), (el) => el.child(pic))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(label))
+          .when(since > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age(Date.now() - since))))
+          .child(mark(t, a.status, true)),
+      );
+      const kids = allTerms.filter((k) => k.parent === a.address && k.state === "live");
+      for (const k of kids) {
+        const kpic = appIcon(k.program, 12, t);
+        const kst = k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status;
+        rows.push(
+          h_flex()
+            .id(`space-subagent-${k.address}`)
+            .pl(subIndent)
+            .pr(8)
+            .h(23)
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click(() => run("terminal.peek", { terminal: k.address }))
+            .when(Boolean(kpic), (el) => el.child(kpic))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(k.name || k.template || k.program?.name || k.address))
+            .child(mark(t, kst, true)),
+        );
+      }
+    }
+    return rows;
+  }
+
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
+    const allAgents = collapsed ? [] : agents();
+    const labels = collapsed ? new Map() : labelsFor(allAgents);
+    const focusedAddr = collapsed ? null : focused()?.agent;
+    const allTerms = collapsed ? [] : terminals();
+    let changed = {};
+    if (!collapsed) {
+      try { changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}") ?? {}; } catch { changed = {}; }
+    }
+    const tabToSpace = new Map();
+    for (const s of sp) for (const tab of s.tabs ?? []) tabToSpace.set(tab.id, s.id);
+    const bySpace = new Map();
+    for (const a of allAgents) {
+      const sid = a.space ?? tabToSpace.get(a.tab);
+      if (!sid) continue;
+      if (!bySpace.has(sid)) bySpace.set(sid, []);
+      bySpace.get(sid).push(a);
+    }
     const draw = r => {
       const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+      if (collapsed) return [this.compact(r, t, fill)];
+      const spaceRow = this.row(r, t, fill, fromIndex, sp);
+      const kids = this.inlineAgents(r.w, r.tree, bySpace.get(r.w.id) ?? [], labels, focusedAddr, allTerms, changed, t);
+      return [spaceRow, ...kids];
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -428,8 +505,12 @@ export class SpaceList {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      const out = [];
+      for (const r of rows) {
+        if (r.w.active && this.activeAt < 0) this.activeAt = out.length;
+        out.push(...draw(r));
+      }
+      return out;
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -466,12 +547,12 @@ export class SpaceList {
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "Connecting…" : "Connect"))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
+            .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "project-add", kind: "dialog", width: 520, height: 420, props: { machine: m ?? null } }); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .on_click(() => openOverlay({ mod: "project-add", kind: "dialog", width: 520, height: 420, props: { machine: m ?? null } }))
         .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
@@ -486,9 +567,14 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      let mineOffset = 0;
+      const renderedMine = folded ? [] : mine.flatMap((r) => {
+        const chunk = draw(r);
+        if (r.w.active && this.activeAt < 0) this.activeAt = before + 1 + guidance.length + mineOffset;
+        mineOffset += chunk.length;
+        return chunk;
+      });
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? renderedMine : [loading(m) ? loadingRow(m) : cell(empty)])];
       before += items.length;
       return items;
     });

@@ -252,6 +252,9 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                 "exec" if first == "herdr-orchestrate" && a.get(1).map(from_host) == Some(json!(["runs"])) => {
                     Some(json!({"code":0,"stdout":"{\"runs\":[]}","stderr":""}))
                 }
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("---PS---")))) == Some(true) => {
+                    Some(json!({"code":0,"stdout":"MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n---PS---\n---PORTS---\n","stderr":""}))
+                }
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
                 }
