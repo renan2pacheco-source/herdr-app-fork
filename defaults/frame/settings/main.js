@@ -92,6 +92,14 @@ export default class Settings extends View {
   init(_props, cx) {
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
+    this.history = [this.section];
+    this.historyAt = 0;
+    this.sectionQuery = "";
+    this.searchInput = InputState.new({ placeholder: "Search Settings" });
+    this.searchInput.on("change", (_e, cx) => {
+      this.sectionQuery = this.searchInput.value();
+      cx.notify();
+    });
     this.picking = null; // "font" | "ui_font" | "wsl" while its list is open
     this.filter = "";
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
@@ -312,7 +320,7 @@ export default class Settings extends View {
   }
 
   card(t, rows) {
-    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.surface);
+    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.background);
   }
 
   group(t, title, rows, caption) {
@@ -349,12 +357,12 @@ export default class Settings extends View {
       .id(id)
       .px(12)
       .py(5)
-      .rounded(7)
+      .rounded(14)
       .border_1()
       .border_color(t.border)
-      .bg(t.raised)
+      .bg(t.chrome)
       .cursor_pointer()
-      .text_size(13)
+      .text_size(12.5)
       .text_color(t.foreground)
       .hover((s) => s.bg(t.hover))
       .on_click(onClick)
@@ -379,10 +387,10 @@ export default class Settings extends View {
         .child(label);
     return h_flex()
       .items_center()
-      .rounded(7)
+      .rounded(14)
       .border_1()
       .border_color(t.border)
-      .bg(t.raised)
+      .bg(t.chrome)
       .overflow_hidden()
       .child(b("minus", "\u2212", onMinus))
       .child(div().w(54).text_size(13).text_color(t.foreground).flex().justify_center().child(value))
@@ -1809,6 +1817,20 @@ export default class Settings extends View {
 
   // ----------------------------------------------------------------------
 
+  selectSection(id, cx, push = true) {
+    if (push && id !== this.section) {
+      this.history = [...this.history.slice(0, this.historyAt + 1), id];
+      this.historyAt = this.history.length - 1;
+    }
+    this.section = id;
+    this.picking = null;
+    this.machineEdit = null;
+    this.handle.focus();
+    if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
+    if (id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    cx.notify();
+  }
+
   render(cx) {
     const t = theme();
     const u = updates();
@@ -1816,13 +1838,33 @@ export default class Settings extends View {
     const viewport = globalThis.window.viewport_size();
     const zoom = settings().zoom;
     const compact = viewport.width / zoom < 700;
+    const q = this.sectionQuery.trim().toLowerCase();
+    const shownSections = q
+      ? SECTIONS.filter((s) => s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q))
+      : SECTIONS;
+    const currentSection = SECTIONS.find((s) => s.id === this.section) ?? SECTIONS[0];
+    const canBack = this.historyAt > 0;
+    const canFwd = this.historyAt < this.history.length - 1;
     const nav = v_flex()
       .min_h_full()
       .p(10)
-      .gap(2)
-      .child(div().px(10).pt(6).pb(12).text_size(16).font_semibold().text_color(t.foreground).child("Settings"))
+      .gap(4)
+      .child(
+        h_flex()
+          .h(32)
+          .px(9)
+          .mb(6)
+          .gap(7)
+          .items_center()
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .child(svg("mods/workspace-chrome/search.svg").size(13).text_color(t.dim))
+          .child(Input.new(this.searchInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)),
+      )
       .children(
-        SECTIONS.map((s) => {
+        shownSections.map((s) => {
           const on = s.id === this.section;
           return h_flex()
             .id(`st-s-${s.id}`)
@@ -1830,27 +1872,20 @@ export default class Settings extends View {
             .px(10)
             .py(7)
             .items_center()
-            .rounded(7)
+            .rounded(8)
             .cursor_pointer()
             .bg(on ? t.raised : "#00000000")
             .hover((st) => st.bg(t.hover))
-            .on_click((_e, cx) => {
-              this.section = s.id;
-              this.picking = null;
-              this.machineEdit = null;
-              this.handle.focus();
-              if (s.id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
-              if (s.id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
-              cx.notify();
-            })
+            .on_click((_e, cx) => this.selectSection(s.id, cx))
             .child(svg(I(s.icon)).size(15).text_color(on ? t.accent : t.dim))
-            .child(div().flex_1().text_size(13.5).text_color(on ? t.foreground : t.muted).child(s.title))
+            .child(div().flex_1().text_size(13.5).font_medium().text_color(on ? t.foreground : t.muted).child(s.title))
             .when(s.id === "updates" && waiting, (el) => el.child(div().w(7).h(7).rounded(4).bg(t.accent)));
         }),
       );
     return h_flex()
       .id("settings")
       .track_focus(this.handle)
+      .bg(t.chrome)
       .when(Boolean(this.picking), (el) => el.on_action("overlay.close", (_e, cx) => {
         this.picking = null;
         this.handle.focus();
@@ -1882,7 +1917,7 @@ export default class Settings extends View {
       .child(div()
         .id("st-nav")
         .flex_none()
-        .w(compact ? 148 : 190)
+        .w(compact ? 154 : 204)
         .h_full()
         .min_h(0)
         .border_r(1)
@@ -1894,40 +1929,113 @@ export default class Settings extends View {
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.
-        div()
+        v_flex()
           .relative()
           .flex_1()
           .min_w(0)
           .h_full()
           .child(
-            div()
-              .id("st-body")
-              .size_full()
-              .overflow_y_scroll()
-              // Padding inside, not on the scroll area: there it counts as
-              // content and a page that fits still shows a bar.
+            h_flex()
+              .flex_none()
+              .h(48)
+              .px(compact ? 14 : 28)
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(12)
+                  .items_center()
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .rounded(7)
+                      .border_1()
+                      .border_color(t.border)
+                      .bg(t.background)
+                      .overflow_hidden()
+                      .child(
+                        div()
+                          .id("st-nav-back")
+                          .px(8)
+                          .py(4)
+                          .text_size(12)
+                          .text_color(canBack ? t.foreground : t.dim)
+                          .when(canBack, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+                            this.historyAt--;
+                            this.selectSection(this.history[this.historyAt], cx, false);
+                          }))
+                          .child("‹"),
+                      )
+                      .child(div().w(1).h(14).bg(t.border))
+                      .child(
+                        div()
+                          .id("st-nav-fwd")
+                          .px(8)
+                          .py(4)
+                          .text_size(12)
+                          .text_color(canFwd ? t.foreground : t.dim)
+                          .when(canFwd, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+                            this.historyAt++;
+                            this.selectSection(this.history[this.historyAt], cx, false);
+                          }))
+                          .child("›"),
+                      ),
+                  )
+                  .child(div().text_size(15).font_semibold().text_color(t.foreground).child(currentSection.title)),
+              )
               .child(
                 div()
-                  .px(compact ? 14 : 28)
-                  .py(compact ? 16 : 22)
-                  .child(
-                    this.section === "look"
-                      ? this.look(t, cx)
-                      : this.section === "keyboard"
-                        ? this.keyboard(t)
-                      : this.section === "machines"
-                        ? this.machines(t)
-                      : this.section === "integrations"
-                        ? this.integrations(t)
-                      : this.section === "alerts"
-                        ? this.alerts(t)
-                        : this.section === "privacy"
-                          ? this.privacy(t)
-                          : this.updates(t),
-                  ),
+                  .id("st-close")
+                  .size(26)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded_full()
+                  .bg(t.raised)
+                  .text_size(14)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => this.close())
+                  .child("×"),
               ),
           )
-          .child(Scrollbar.vertical("st-body").mode("always").absolute().inset_0()),
+          .child(
+            div()
+              .relative()
+              .flex_1()
+              .min_h(0)
+              .child(
+                div()
+                  .id("st-body")
+                  .size_full()
+                  .overflow_y_scroll()
+                  // Padding inside, not on the scroll area: there it counts as
+                  // content and a page that fits still shows a bar.
+                  .child(
+                    div()
+                      .px(compact ? 14 : 28)
+                      .pb(compact ? 16 : 22)
+                      .pt(4)
+                      .child(
+                        this.section === "look"
+                          ? this.look(t, cx)
+                          : this.section === "keyboard"
+                            ? this.keyboard(t)
+                          : this.section === "machines"
+                            ? this.machines(t)
+                          : this.section === "integrations"
+                            ? this.integrations(t)
+                          : this.section === "alerts"
+                            ? this.alerts(t)
+                            : this.section === "privacy"
+                              ? this.privacy(t)
+                              : this.updates(t),
+                      ),
+                  ),
+              )
+              .child(Scrollbar.vertical("st-body").mode("always").absolute().inset_0()),
+          ),
       );
   }
 }

@@ -28,12 +28,12 @@ export default class SheetSide extends View {
 
   search(t, mac, width) {
     const hint = formatShortcut(keys().find(k => k.section === "global" && k.action === "app.palette")?.keys, mac);
-    return h_flex().id("sheet-search").h(28).flex_1().min_w(0).items_center().px(9).gap(8).rounded(7)
-      .bg(t.hover).text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
+    return h_flex().id("sheet-search").h(30).flex_1().min_w(0).items_center().px(9).gap(8).rounded(8)
+      .border_1().border_color(t.border).bg(t.background).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => run("app.palette"))
-      .child(image("frame/welcome/herdr.png").size(16).rounded(4).flex_none())
+      .child(icon("search", 13))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).child("Search or run"))
-      .when(Boolean(hint) && width >= 210, el => el.child(div().flex_none().text_size(11).child(hint)));
+      .when(Boolean(hint) && width >= 210, el => el.child(div().flex_none().px(5).py(1).rounded(4).border_1().border_color(t.border).bg(t.hover).text_size(10.5).text_color(t.muted).child(hint)));
   }
 
   top(t, narrow, mac, width) {
@@ -79,8 +79,7 @@ export default class SheetSide extends View {
       .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
       .child(settings.w(22));
 
-    // A hairline like the one over Agents: a long list ends here instead of running into the footer.
-    return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
+    return h_flex().size_full().px(8).items_center().justify_between()
       .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
         .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
         .child(icon(machine ? "server" : "monitor", 15))

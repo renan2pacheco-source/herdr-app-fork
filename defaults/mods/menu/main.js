@@ -247,25 +247,31 @@ export default class Menu extends View {
         cx.notify();
       })
       .children(
-        list.map((it, i) =>
-          v_flex()
+        list.map((it, i) => {
+          const destructive = it[1].endsWith(".close") || (it[1] === "worktree" && it[2]?.action === "remove");
+          const sc = shortcut(it[1], it[2]);
+          const mac = window()?.platform === "macos";
+          const parts = sc ? (mac ? [...sc] : sc.split(/\s+/).filter(Boolean)) : [];
+          return v_flex()
             .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
             .h(31)
             .px(8)
             .gap(9)
-            .rounded(7)
+            .rounded(8)
             .items_center()
             .justify_between()
-            .text_color(t.foreground)
-            .when(i === this.at, (el) => el.bg(t.selected))
+            .text_color(destructive ? t.blocked : t.foreground)
+            .when(i === this.at, (el) => el.border_1().border_color(t.accent).bg(t.selected))
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.choose(i, cx))
-            .child(svg(menuIcon(it[1], it[2])).size(14).flex_none().text_color(t.muted))
+            .child(svg(menuIcon(it[1], it[2])).size(14).flex_none().text_color(destructive ? t.blocked : t.muted))
             .child(div().flex_1().child(it[0]))
-            .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),
-        ),
+            .when(parts.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(
+              parts.map((p) => div().px(5).py(1).rounded(4).border_1().border_color(t.border).bg(t.hover).text_size(10.5).text_color(t.muted).child(p)),
+            ))));
+        }),
       );
   }
 }

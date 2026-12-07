@@ -313,14 +313,14 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
         (hex(bg), hex(mix(bg, 0, 0.035)), "#0000000c".into(), "#00000012".into(), "#00000017".into(), "#00000026".into(), mix(bg, warm, 0.2), mix(bg, warm, 0.6))
     } else {
         (
-            hex(mix(bg, 0xffffff, 0.06)),
-            hex(mix(bg, 0xffffff, 0.09)),
+            hex(mix(bg, 0, 0.50)),
+            hex(mix(bg, 0xffffff, 0.07)),
             "#ffffff0e".into(),
-            "#ffffff17".into(),
+            "#ffffff14".into(),
             "#ffffff18".into(),
             "#ffffff24".into(),
-            mix(bg, 0, 0.16),
-            mix(bg, 0, 0.32),
+            mix(bg, 0, 0.35),
+            mix(bg, 0, 0.55),
         )
     };
     let mut t: Theme = [
@@ -337,7 +337,7 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
         ("border", border),
         ("input", input),
         ("muted", hex(mix(bg, fg, if light { 0.66 } else { 0.6 }))),
-        ("dim", hex(mix(bg, fg, if light { 0.56 } else { 0.38 }))),
+        ("dim", hex(mix(bg, fg, if light { 0.56 } else { 0.35 }))),
         ("accent", hex(p.ansi[4])),
         ("accent_foreground", hex(bg)),
         ("solid", hex(fg)),
