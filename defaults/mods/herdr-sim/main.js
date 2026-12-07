@@ -1,6 +1,6 @@
 import { View, div, svg, videoSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { appHome, exec, props, readTextFile, theme, writeTextFile } from "herdr";
+import { appHome, checking, exec, props, readTextFile, theme, writeTextFile } from "herdr";
 import { start as startVideo } from "android/video";
 
 const HEADER = 40;
@@ -53,6 +53,7 @@ export default class HerdrSim extends View {
     this.textInput = InputState.new({ value: "", placeholder: "Digitar texto (Unicode)…" });
     this.textInput.on("submit", (_e, cx) => this.sendTypedText(cx));
 
+    if (checking()) return;
     this.refreshDevices(true, cx);
   }
 
@@ -88,7 +89,6 @@ export default class HerdrSim extends View {
   }
 
   async fetchDevices() {
-    const ALLOWED_AVD = "Fokus_Lite";
     const out = [];
     try {
       const res = await this.runAndroidCli(["devices", "--json"]);
@@ -99,10 +99,9 @@ export default class HerdrSim extends View {
           if (!d.serial) continue;
           const isEmu = d.serial.startsWith("emulator-");
           const avd = isEmu ? (d.avd || (await this.getEmulatorAvdName(d.serial))) : (d.avd || null);
-          if (isEmu && avd !== ALLOWED_AVD) continue;
           out.push({
             id: d.serial,
-            name: isEmu ? avd : (d.model || (d.serial === "396698d8" ? "Poco" : d.serial)),
+            name: isEmu ? (avd || d.serial) : (d.model || d.serial),
             os: isEmu ? `AVD · ${d.serial}` : `USB · ${d.serial}`,
             booted: d.state ? d.state === "device" : true,
             avd,
@@ -119,7 +118,7 @@ export default class HerdrSim extends View {
         const list = Array.isArray(parsed) ? parsed : (parsed.avds ?? []);
         for (const avd of list) {
           const name = typeof avd === "string" ? avd : (avd.avd || avd.name);
-          if (!name || name !== ALLOWED_AVD || out.some((d) => d.avd === name || d.name === name)) continue;
+          if (!name || out.some((d) => d.avd === name || d.name === name)) continue;
           out.push({
             id: `avd:${name}`,
             name,

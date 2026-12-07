@@ -1,21 +1,68 @@
-use super::{BrowserEngine, FindStatus, TabInfo, ViewportSpec};
+use super::{BrowserEngine, DialogInfo, FindStatus, LoadState, TabInfo, ViewportSpec};
 use crate::cookies_import::{ImportedCookie, validate_cookie};
 use crate::scripts::{CONSOLE_NETWORK_HOOK, ELEMENT_PICKER_START_JS, PASSWORD_DETECTOR};
 use crate::storage::UserExtension;
 use anyhow::{Context, Result, bail};
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use webkit2gtk::{
-    CookieManagerExt, FindControllerExt, FindOptions, HardwareAccelerationPolicy, SettingsExt,
-    UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
-    UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt, WebView, WebViewExt,
-    WebsiteDataManager,
+    CookieManagerExt, FindControllerExt, FindOptions, HardwareAccelerationPolicy, LoadEvent,
+    ScriptDialog, ScriptDialogType, SettingsExt, URIRequestExt, UserContentInjectedFrames,
+    UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext,
+    WebContextExt, WebInspectorExt, WebView, WebViewExt, WebsiteDataManager,
 };
+
+struct TabRuntimeState {
+    load_state: LoadState,
+    url: String,
+    title: String,
+    can_go_back: bool,
+    can_go_forward: bool,
+    is_loading: bool,
+    find_total: u32,
+    find_active: u32,
+    find_counted: bool,
+    find_failed: bool,
+}
+
+impl TabRuntimeState {
+    fn new(url: &str) -> Self {
+        Self {
+            load_state: LoadState::Idle,
+            url: url.to_owned(),
+            title: String::new(),
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
+            find_total: 0,
+            find_active: 0,
+            find_counted: false,
+            find_failed: false,
+        }
+    }
+
+    fn sync_from_webview(&mut self, webview: &WebView) {
+        if let Some(u) = webview.uri() {
+            self.url = u.to_string();
+        }
+        if let Some(t) = webview.title() {
+            self.title = t.to_string();
+        }
+        self.can_go_back = webview.can_go_back();
+        self.can_go_forward = webview.can_go_forward();
+        self.is_loading = webview.is_loading();
+    }
+}
+
+struct PendingScriptDialog {
+    info: DialogInfo,
+    dialog: ScriptDialog,
+}
 
 struct WebKitTab {
     id: String,
@@ -23,6 +70,7 @@ struct WebKitTab {
     window: gtk::OffscreenWindow,
     webview: WebView,
     ucm: UserContentManager,
+    state: Rc<RefCell<TabRuntimeState>>,
     width: u32,
     height: u32,
     mobile: bool,
@@ -30,20 +78,33 @@ struct WebKitTab {
     frame_seq: u64,
     last_frame_sig: u64,
     last_find_query: String,
-    find_total: u32,
-    find_active: u32,
     bgra_buf: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct SignalCtx {
+    base_dir: PathBuf,
+    next_id: Rc<Cell<u64>>,
+    pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
+    pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
+    pending_dialogs: Rc<RefCell<Vec<PendingScriptDialog>>>,
+    pending_new_tabs: Rc<RefCell<Vec<WebKitTab>>>,
+    pending_history: Rc<RefCell<Vec<(String, String, String)>>>,
 }
 
 pub struct WebKitEngine {
     base_dir: PathBuf,
     tabs: HashMap<String, WebKitTab>,
+    tab_order: Vec<String>,
     active_tab_id: Option<String>,
     capture_tick: u64,
-    next_id: u64,
+    next_id: Rc<Cell<u64>>,
     appearance: String,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
+    pending_dialogs: Rc<RefCell<Vec<PendingScriptDialog>>>,
+    pending_new_tabs: Rc<RefCell<Vec<WebKitTab>>>,
+    pending_history: Rc<RefCell<Vec<(String, String, String)>>>,
 }
 
 impl WebKitEngine {
@@ -59,13 +120,115 @@ impl WebKitEngine {
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             tabs: HashMap::new(),
+            tab_order: Vec::new(),
             active_tab_id: None,
             capture_tick: 0,
-            next_id: 1,
+            next_id: Rc::new(Cell::new(1)),
             appearance: "system".to_owned(),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
             pending_picks: Rc::new(RefCell::new(Vec::new())),
+            pending_dialogs: Rc::new(RefCell::new(Vec::new())),
+            pending_new_tabs: Rc::new(RefCell::new(Vec::new())),
+            pending_history: Rc::new(RefCell::new(Vec::new())),
         })
+    }
+
+    fn signal_ctx(&self) -> SignalCtx {
+        SignalCtx {
+            base_dir: self.base_dir.clone(),
+            next_id: self.next_id.clone(),
+            pending_passwords: self.pending_passwords.clone(),
+            pending_picks: self.pending_picks.clone(),
+            pending_dialogs: self.pending_dialogs.clone(),
+            pending_new_tabs: self.pending_new_tabs.clone(),
+            pending_history: self.pending_history.clone(),
+        }
+    }
+
+    pub fn active_tab_id(&self) -> Option<&str> {
+        self.active_tab_id.as_deref()
+    }
+
+    pub fn load_state(&self, tab_id: &str) -> Result<LoadState> {
+        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        let state = tab.state.borrow();
+        Ok(state.load_state.clone())
+    }
+
+    pub fn take_finished_history(&self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut *self.pending_history.borrow_mut())
+    }
+
+    pub fn pending_dialogs(&self) -> Vec<DialogInfo> {
+        self.pending_dialogs
+            .borrow()
+            .iter()
+            .map(|d| d.info.clone())
+            .collect()
+    }
+
+    pub fn accept_dialog(&mut self, tab_id: Option<&str>, text: Option<&str>) -> Result<DialogInfo> {
+        let idx = self.find_pending_dialog_index(tab_id)?;
+        let entry = self.pending_dialogs.borrow_mut().remove(idx);
+        match entry.dialog.dialog_type() {
+            ScriptDialogType::Confirm | ScriptDialogType::BeforeUnloadConfirm => {
+                entry.dialog.confirm_set_confirmed(true);
+            }
+            ScriptDialogType::Prompt => {
+                let reply = text
+                    .or(entry.info.default_text.as_deref())
+                    .unwrap_or("");
+                entry.dialog.prompt_set_text(reply);
+            }
+            ScriptDialogType::Alert | _ => {}
+        }
+        entry.dialog.close();
+        self.pump_events();
+        Ok(entry.info)
+    }
+
+    pub fn dismiss_dialog(&mut self, tab_id: Option<&str>) -> Result<DialogInfo> {
+        let idx = self.find_pending_dialog_index(tab_id)?;
+        let entry = self.pending_dialogs.borrow_mut().remove(idx);
+        match entry.dialog.dialog_type() {
+            ScriptDialogType::Confirm | ScriptDialogType::BeforeUnloadConfirm => {
+                entry.dialog.confirm_set_confirmed(false);
+            }
+            ScriptDialogType::Prompt | ScriptDialogType::Alert | _ => {}
+        }
+        entry.dialog.close();
+        self.pump_events();
+        Ok(entry.info)
+    }
+
+    fn find_pending_dialog_index(&self, tab_id: Option<&str>) -> Result<usize> {
+        let dialogs = self.pending_dialogs.borrow();
+        if let Some(tid) = tab_id {
+            dialogs
+                .iter()
+                .position(|d| d.info.tab_id == tid)
+                .with_context(|| format!("no pending dialog on {tid}"))
+        } else if let Some(active) = self.active_tab_id.as_deref() {
+            dialogs
+                .iter()
+                .position(|d| d.info.tab_id == active)
+                .or_else(|| (!dialogs.is_empty()).then_some(0))
+                .context("no pending JavaScript dialog")
+        } else if !dialogs.is_empty() {
+            Ok(0)
+        } else {
+            bail!("no pending JavaScript dialog")
+        }
+    }
+
+    pub fn flush_pending_tabs(&mut self) {
+        let new_tabs = std::mem::take(&mut *self.pending_new_tabs.borrow_mut());
+        for tab in new_tabs {
+            let id = tab.id.clone();
+            self.tabs.insert(id.clone(), tab);
+            self.tab_order.push(id.clone());
+            self.active_tab_id = Some(id);
+        }
     }
 
     pub fn take_pending_picks(&self) -> Vec<serde_json::Value> {
@@ -195,6 +358,24 @@ impl WebKitEngine {
         }
     }
 
+    /// Forces GTK pumping and frame capture if the target tab has not produced a frame yet.
+    pub fn ensure_frame_captured(&mut self, tab_id: &str) -> Result<TabInfo> {
+        for _ in 0..50 {
+            self.pump_events();
+            self.capture_frames();
+            if let Some(tab) = self.tabs.get(tab_id) {
+                if tab.frame_seq > 0 && tab.shm_path.exists() {
+                    return Ok(self.tab_info(tab));
+                }
+            } else {
+                bail!("tab not found");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        Ok(self.tab_info(tab))
+    }
+
     fn install_builtin_scripts(ucm: &UserContentManager) {
         for source in [CONSOLE_NETWORK_HOOK, PASSWORD_DETECTOR] {
             let script = UserScript::new(
@@ -208,15 +389,262 @@ impl WebKitEngine {
         }
     }
 
+    fn setup_ucm(ucm: &UserContentManager, tab_id: &str, ctx: &SignalCtx) {
+        Self::install_builtin_scripts(ucm);
+
+        let pw_queue = ctx.pending_passwords.clone();
+        let tid = tab_id.to_owned();
+        ucm.register_script_message_handler("herdrPassword");
+        ucm.connect_script_message_received(Some("herdrPassword"), move |_, res| {
+            if let Some(val) = res.js_value() {
+                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&val.to_string()) {
+                    if meta.get("password_present").and_then(|v| v.as_bool()) == Some(true)
+                        && let Some(origin) = meta.get("origin").and_then(|v| v.as_str())
+                        && let Some(page_url) = meta.get("page_url").and_then(|v| v.as_str())
+                        && let Some(submitted_at) = meta.get("submitted_at").and_then(|v| v.as_i64())
+                    {
+                        let mut queue = pw_queue.borrow_mut();
+                        queue.retain(|p| p.get("tab_id").and_then(|v| v.as_str()) != Some(&tid));
+                        queue.push(serde_json::json!({
+                            "tab_id": tid,
+                            "origin": origin,
+                            "page_url": page_url,
+                            "submitted_at": submitted_at
+                        }));
+                    }
+                }
+            }
+        });
+
+        let pick_queue = ctx.pending_picks.clone();
+        ucm.register_script_message_handler("herdrPicked");
+        ucm.connect_script_message_received(Some("herdrPicked"), move |_, res| {
+            if let Some(val) = res.js_value() {
+                let s = val.to_string();
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s.as_str()) {
+                    pick_queue.borrow_mut().push(parsed);
+                }
+            }
+        });
+    }
+
+    fn apply_webview_settings(webview: &WebView) {
+        if let Some(settings) = WebViewExt::settings(webview) {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+            settings.set_enable_developer_extras(true);
+            settings.set_enable_javascript(true);
+            settings.set_enable_webgl(true);
+            settings.set_enable_media_stream(true);
+            settings.set_javascript_can_access_clipboard(true);
+        }
+    }
+
+    fn build_tab(
+        id: String,
+        profile_id: String,
+        webview: WebView,
+        ucm: UserContentManager,
+        initial_url: &str,
+        width: u32,
+        height: u32,
+        ctx: &SignalCtx,
+    ) -> WebKitTab {
+        Self::apply_webview_settings(&webview);
+
+        let window = gtk::OffscreenWindow::new();
+        window.set_default_size(width as i32, height as i32);
+        window.add(&webview);
+        window.show_all();
+
+        let state = Rc::new(RefCell::new(TabRuntimeState::new(initial_url)));
+        Self::wire_webview_signals(&id, &profile_id, &webview, &state, width, height, ctx);
+
+        let shm_path = ctx.base_dir.join(format!("{id}.bgra"));
+        WebKitTab {
+            id,
+            profile_id,
+            window,
+            webview,
+            ucm,
+            state,
+            width,
+            height,
+            mobile: false,
+            shm_path,
+            frame_seq: 0,
+            last_frame_sig: 0,
+            last_find_query: String::new(),
+            bgra_buf: Vec::new(),
+        }
+    }
+
+    fn wire_webview_signals(
+        tab_id: &str,
+        profile_id: &str,
+        webview: &WebView,
+        state: &Rc<RefCell<TabRuntimeState>>,
+        width: u32,
+        height: u32,
+        ctx: &SignalCtx,
+    ) {
+        // Track load lifecycle, URL/title, back/forward state, and history on Finished.
+        let st_load = state.clone();
+        let hist_queue = ctx.pending_history.clone();
+        let prof_load = profile_id.to_owned();
+        webview.connect_load_changed(move |wv, event| {
+            let mut st = st_load.borrow_mut();
+            st.sync_from_webview(wv);
+            match event {
+                LoadEvent::Started => {
+                    st.load_state = LoadState::Started;
+                    st.is_loading = true;
+                }
+                LoadEvent::Redirected => {
+                    st.load_state = LoadState::Redirected;
+                    st.is_loading = true;
+                }
+                LoadEvent::Committed => {
+                    st.load_state = LoadState::Committed;
+                    st.is_loading = true;
+                }
+                LoadEvent::Finished => {
+                    st.load_state = LoadState::Finished;
+                    st.is_loading = false;
+                    let url = st.url.clone();
+                    if !url.is_empty() && !url.starts_with("about:") && !url.starts_with("data:") {
+                        let title = if st.title.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            st.title.clone()
+                        };
+                        hist_queue.borrow_mut().push((prof_load.clone(), url, title));
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let st_fail = state.clone();
+        webview.connect_load_failed(move |wv, _event, failing_uri, err| {
+            let mut st = st_fail.borrow_mut();
+            st.sync_from_webview(wv);
+            if st.url.is_empty() {
+                st.url = failing_uri.to_owned();
+            }
+            st.load_state = LoadState::Failed(err.message().to_string());
+            st.is_loading = false;
+            false
+        });
+
+        // Handle target="_blank" and window.open() by creating a managed related tab.
+        let create_ctx = ctx.clone();
+        let create_profile = profile_id.to_owned();
+        webview.connect_create(move |parent_wv, nav_action| {
+            let num = create_ctx.next_id.get();
+            create_ctx.next_id.set(num + 1);
+            let new_id = format!("tab-{num}");
+
+            let child_ucm = UserContentManager::new();
+            Self::setup_ucm(&child_ucm, &new_id, &create_ctx);
+            let child_wv = WebView::builder()
+                .related_view(parent_wv)
+                .user_content_manager(&child_ucm)
+                .build();
+            let req_url = nav_action
+                .request()
+                .and_then(|r| r.uri())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let widget: gtk::Widget = child_wv.clone().upcast();
+            let child_tab = Self::build_tab(
+                new_id,
+                create_profile.clone(),
+                child_wv,
+                child_ucm,
+                &req_url,
+                width,
+                height,
+                &create_ctx,
+            );
+            create_ctx.pending_new_tabs.borrow_mut().push(child_tab);
+            Some(widget)
+        });
+
+        // Handle JS alert/confirm/prompt without hanging OffscreenWindow.
+        let dlg_queue = ctx.pending_dialogs.clone();
+        let tid_dlg = tab_id.to_owned();
+        webview.connect_script_dialog(move |_wv, dialog| {
+            let kind = match dialog.dialog_type() {
+                ScriptDialogType::Alert => "alert",
+                ScriptDialogType::Confirm => "confirm",
+                ScriptDialogType::Prompt => "prompt",
+                ScriptDialogType::BeforeUnloadConfirm => "beforeunload",
+                _ => "alert",
+            }
+            .to_owned();
+            let message = dialog.message().map(|s| s.to_string()).unwrap_or_default();
+            let default_text = if dialog.dialog_type() == ScriptDialogType::Prompt {
+                dialog.prompt_get_default_text().map(|s| s.to_string())
+            } else {
+                None
+            };
+            let mut queue = dlg_queue.borrow_mut();
+            queue.retain(|d| d.info.tab_id != tid_dlg);
+            queue.push(PendingScriptDialog {
+                info: DialogInfo {
+                    tab_id: tid_dlg.clone(),
+                    kind,
+                    message,
+                    default_text,
+                },
+                dialog: dialog.clone(),
+            });
+            true
+        });
+
+        // Connect FindController signals so find_total and find_active report real counts.
+        if let Some(fc) = webview.find_controller() {
+            let st_count = state.clone();
+            fc.connect_counted_matches(move |_fc, count| {
+                let mut st = st_count.borrow_mut();
+                st.find_total = count;
+                st.find_counted = true;
+                if count == 0 {
+                    st.find_active = 0;
+                } else if st.find_active == 0 || st.find_active > count {
+                    st.find_active = 1;
+                }
+            });
+            let st_fail_find = state.clone();
+            fc.connect_failed_to_find_text(move |_fc| {
+                let mut st = st_fail_find.borrow_mut();
+                st.find_total = 0;
+                st.find_active = 0;
+                st.find_failed = true;
+            });
+            let st_found = state.clone();
+            fc.connect_found_text(move |_fc, _count| {
+                let mut st = st_found.borrow_mut();
+                st.find_failed = false;
+                if st.find_active == 0 {
+                    st.find_active = 1;
+                }
+            });
+        }
+    }
+
     fn tab_info(&self, tab: &WebKitTab) -> TabInfo {
+        let mut st = tab.state.borrow_mut();
+        st.sync_from_webview(&tab.webview);
         TabInfo {
             id: tab.id.clone(),
             profile_id: tab.profile_id.clone(),
-            url: tab.webview.uri().map(|s| s.to_string()).unwrap_or_default(),
-            title: tab.webview.title().map(|s| s.to_string()).unwrap_or_default(),
-            can_go_back: tab.webview.can_go_back(),
-            can_go_forward: tab.webview.can_go_forward(),
-            is_loading: tab.webview.is_loading(),
+            url: st.url.clone(),
+            title: st.title.clone(),
+            can_go_back: st.can_go_back,
+            can_go_forward: st.can_go_forward,
+            is_loading: st.is_loading,
+            active: self.active_tab_id.as_deref() == Some(tab.id.as_str()),
             zoom: tab.webview.zoom_level(),
             width: tab.width,
             height: tab.height,
@@ -228,8 +656,9 @@ impl WebKitEngine {
 
 impl BrowserEngine for WebKitEngine {
     fn create_tab(&mut self, profile_id: &str, url: &str) -> Result<TabInfo> {
-        let id = format!("tab-{}", self.next_id);
-        self.next_id += 1;
+        let num = self.next_id.get();
+        self.next_id.set(num + 1);
+        let id = format!("tab-{num}");
 
         let profile_dir = self.base_dir.join("profiles").join(profile_id);
         std::fs::create_dir_all(&profile_dir)?;
@@ -243,101 +672,76 @@ impl BrowserEngine for WebKitEngine {
             .website_data_manager(&wdm)
             .build();
         let ucm = UserContentManager::new();
-        Self::install_builtin_scripts(&ucm);
-
-        let pw_queue = self.pending_passwords.clone();
-        let tab_id = id.clone();
-        ucm.register_script_message_handler("herdrPassword");
-        ucm.connect_script_message_received(Some("herdrPassword"), move |_, res| {
-            if let Some(val) = res.js_value() {
-                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&val.to_string()) {
-                    if meta.get("password_present").and_then(|v| v.as_bool()) == Some(true)
-                        && let Some(origin) = meta.get("origin").and_then(|v| v.as_str())
-                        && let Some(page_url) = meta.get("page_url").and_then(|v| v.as_str())
-                        && let Some(submitted_at) = meta.get("submitted_at").and_then(|v| v.as_i64())
-                    {
-                        let mut queue = pw_queue.borrow_mut();
-                        queue.retain(|p| p.get("tab_id").and_then(|v| v.as_str()) != Some(&tab_id));
-                        queue.push(serde_json::json!({
-                            "tab_id": tab_id,
-                            "origin": origin,
-                            "page_url": page_url,
-                            "submitted_at": submitted_at
-                        }));
-                    }
-                }
-            }
-        });
-
-        let pick_queue = self.pending_picks.clone();
-        ucm.register_script_message_handler("herdrPicked");
-        ucm.connect_script_message_received(Some("herdrPicked"), move |_, res| {
-            if let Some(val) = res.js_value() {
-                let s = val.to_string();
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s.as_str()) {
-                    pick_queue.borrow_mut().push(parsed);
-                }
-            }
-        });
+        let sig_ctx = self.signal_ctx();
+        Self::setup_ucm(&ucm, &id, &sig_ctx);
 
         let webview = WebView::builder()
             .web_context(&ctx)
             .user_content_manager(&ucm)
             .build();
-        if let Some(settings) = WebViewExt::settings(&webview) {
-            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
-            settings.set_enable_developer_extras(true);
-            settings.set_enable_javascript(true);
-            settings.set_enable_webgl(true);
-            settings.set_enable_media_stream(true);
-            settings.set_javascript_can_access_clipboard(true);
-        }
 
-        let width = 1280u32;
-        let height = 800u32;
-        let window = gtk::OffscreenWindow::new();
-        window.set_default_size(width as i32, height as i32);
-        window.add(&webview);
-        window.show_all();
-
-        if !url.is_empty() {
-            webview.load_uri(url);
-        }
-
-        let shm_path = self.base_dir.join(format!("{id}.bgra"));
-        let tab = WebKitTab {
-            id: id.clone(),
-            profile_id: profile_id.to_owned(),
-            window,
+        let tab = Self::build_tab(
+            id.clone(),
+            profile_id.to_owned(),
             webview,
             ucm,
-            width,
-            height,
-            mobile: false,
-            shm_path,
-            frame_seq: 0,
-            last_frame_sig: 0,
-            last_find_query: String::new(),
-            find_total: 0,
-            find_active: 0,
-            bgra_buf: Vec::new(),
-        };
-        let info = self.tab_info(&tab);
+            url,
+            1280,
+            800,
+            &sig_ctx,
+        );
+
+        if !url.is_empty() {
+            tab.webview.load_uri(url);
+        }
+
         self.active_tab_id = Some(id.clone());
+        self.tab_order.push(id.clone());
+        let info = self.tab_info(&tab);
         self.tabs.insert(id, tab);
         Ok(info)
     }
 
     fn close_tab(&mut self, tab_id: &str) -> Result<()> {
+        {
+            let mut dialogs = self.pending_dialogs.borrow_mut();
+            let mut i = 0;
+            while i < dialogs.len() {
+                if dialogs[i].info.tab_id == tab_id {
+                    let entry = dialogs.remove(i);
+                    entry.dialog.close();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.tab_order.retain(|id| id != tab_id);
         if let Some(tab) = self.tabs.remove(tab_id) {
             let _ = std::fs::remove_file(&tab.shm_path);
             unsafe { tab.window.destroy(); }
         }
+        if self.active_tab_id.as_deref() == Some(tab_id) {
+            self.active_tab_id = self.tab_order.last().cloned();
+        }
         Ok(())
     }
 
+    fn activate_tab(&mut self, tab_id: &str) -> Result<TabInfo> {
+        self.flush_pending_tabs();
+        if !self.tabs.contains_key(tab_id) {
+            bail!("tab not found: {tab_id}");
+        }
+        self.active_tab_id = Some(tab_id.to_owned());
+        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        Ok(self.tab_info(tab))
+    }
+
     fn list_tabs(&self) -> Vec<TabInfo> {
-        self.tabs.values().map(|t| self.tab_info(t)).collect()
+        self.tab_order
+            .iter()
+            .filter_map(|id| self.tabs.get(id))
+            .map(|t| self.tab_info(t))
+            .collect()
     }
 
     fn goto(&mut self, tab_id: &str, url: &str) -> Result<()> {
@@ -365,6 +769,12 @@ impl BrowserEngine for WebKitEngine {
         } else {
             tab.webview.reload();
         }
+        Ok(())
+    }
+
+    fn stop_loading(&mut self, tab_id: &str) -> Result<()> {
+        let tab = self.tabs.get(tab_id).context("tab not found")?;
+        tab.webview.stop_loading();
         Ok(())
     }
 
@@ -428,24 +838,71 @@ impl BrowserEngine for WebKitEngine {
             bail!("find controller unavailable");
         };
         let opts = (FindOptions::CASE_INSENSITIVE | FindOptions::WRAP_AROUND).bits();
-        if tab.last_find_query != query {
+        let is_new = tab.last_find_query != query;
+        if is_new {
             tab.last_find_query = query.to_owned();
+            {
+                let mut st = tab.state.borrow_mut();
+                st.find_total = 0;
+                st.find_active = 0;
+                st.find_counted = false;
+                st.find_failed = false;
+            }
+            fc.count_matches(query, opts, 1000);
             fc.search(query, opts, 1000);
-        } else if forward {
-            fc.search_next();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+            while std::time::Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                let st = tab.state.borrow();
+                if st.find_counted || st.find_failed {
+                    break;
+                }
+                drop(st);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         } else {
-            fc.search_previous();
+            if forward {
+                fc.search_next();
+            } else {
+                fc.search_previous();
+            }
+            for _ in 0..10 {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut st = tab.state.borrow_mut();
+            if st.find_total > 0 {
+                if forward {
+                    st.find_active = (st.find_active % st.find_total) + 1;
+                } else if st.find_active <= 1 {
+                    st.find_active = st.find_total;
+                } else {
+                    st.find_active -= 1;
+                }
+            }
         }
+        let st = tab.state.borrow();
         Ok(FindStatus {
             query: query.to_owned(),
-            active_match: tab.find_active,
-            total_matches: tab.find_total,
+            active_match: st.find_active,
+            total_matches: st.find_total,
         })
     }
 
     fn clear_find(&mut self, tab_id: &str) -> Result<()> {
         let tab = self.tabs.get_mut(tab_id).context("tab not found")?;
         tab.last_find_query.clear();
+        {
+            let mut st = tab.state.borrow_mut();
+            st.find_total = 0;
+            st.find_active = 0;
+            st.find_counted = false;
+            st.find_failed = false;
+        }
         if let Some(fc) = tab.webview.find_controller() {
             fc.search_finish();
         }
@@ -453,6 +910,19 @@ impl BrowserEngine for WebKitEngine {
     }
 
     fn eval_js(&mut self, tab_id: &str, expr: &str) -> Result<serde_json::Value> {
+        if let Some(existing) = self
+            .pending_dialogs
+            .borrow()
+            .iter()
+            .find(|d| d.info.tab_id == tab_id)
+            .map(|d| d.info.clone())
+        {
+            bail!(
+                "browser_dialog_open: a JavaScript {} dialog is open on {tab_id} ({:?}); handle it with `herdr-browser dialog accept|dismiss`",
+                existing.kind,
+                existing.message
+            );
+        }
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         let wrapped = format!(
             "(() => {{ try {{ const r = ({expr}); return JSON.stringify({{ ok: true, value: r === undefined ? null : r }}); }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e) }}); }} }})()"
@@ -472,7 +942,22 @@ impl BrowserEngine for WebKitEngine {
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while done.borrow().is_none() {
+            let dlg_info = self
+                .pending_dialogs
+                .borrow()
+                .iter()
+                .find(|d| d.info.tab_id == tab_id)
+                .map(|d| d.info.clone());
+            if let Some(dlg) = dlg_info {
+                self.flush_pending_tabs();
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "value": null,
+                    "dialog": dlg,
+                }));
+            }
             if std::time::Instant::now() >= deadline {
+                self.flush_pending_tabs();
                 bail!("js evaluation timed out");
             }
             while gtk::events_pending() {
@@ -480,8 +965,18 @@ impl BrowserEngine for WebKitEngine {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        self.flush_pending_tabs();
         match done.borrow_mut().take().unwrap() {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                if v.get("ok").and_then(|ok| ok.as_bool()) == Some(false) {
+                    let msg = v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("js evaluation returned ok: false");
+                    bail!("{msg}");
+                }
+                Ok(v)
+            }
             Err(e) => bail!(e),
         }
     }
@@ -541,6 +1036,7 @@ impl BrowserEngine for WebKitEngine {
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
+        self.flush_pending_tabs();
     }
 }
 

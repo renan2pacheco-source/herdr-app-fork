@@ -885,7 +885,7 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
-- Files: `file.open {path, line?, space?}` (open a file preview tab in `files`), `file.diff {path?, space?}` (open a diff tab in `changes`), `file.open_changed {space?}` (open changed files in `changes`).
+- Files: `file.open {path, line?, space?, focus?}` (open a file preview tab in `files`), `file.diff {path?, space?, focus?}` (open a diff tab in `changes`), `file.open_changed {space?, focus?}` (open changed files in `changes`; `focus` defaults to `true`, `false` adds the tab without switching away).
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),

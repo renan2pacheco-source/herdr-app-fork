@@ -75,9 +75,9 @@ pub const COMMANDS: &[Command] = &[
     cmd("terminal.paste_image", &[], "Ctrl+V: the clipboard's image as a file on the focused terminal's machine, when that's another one; on Windows, paste clipboard text; otherwise Ctrl+V goes to the terminal."),
     cmd("terminal.search", &[], "Search the focused terminal's screen and scrollback; the find bar and query stay with that terminal."),
     // Files.
-    cmd("file.open", &[req("path"), opt("line"), opt("space")], "Open a file preview tab in the `files` mod (optional 1-based line and target space)."),
-    cmd("file.diff", &[opt("path"), opt("space")], "Open a diff view tab in the `changes` mod (optional path and target space)."),
-    cmd("file.open_changed", &[opt("space")], "Open the `changes` mod tab showing changed files in the space."),
+    cmd("file.open", &[req("path"), opt("line"), opt("space"), opt("focus")], "Open a file preview tab in the `files` mod (optional 1-based line, target space, and focus, default true)."),
+    cmd("file.diff", &[opt("path"), opt("space"), opt("focus")], "Open a diff view tab in the `changes` mod (optional path, target space, and focus, default true)."),
+    cmd("file.open_changed", &[opt("space"), opt("focus")], "Open the `changes` mod tab showing changed files in the space (optional target space and focus, default true)."),
     cmd("agent.focus", &[req("terminal")], "Show an agent (sub-agents too)."),
     cmd("agent.next", &[], "Show the next agent, in the order the agents list shows them."),
     cmd("agent.prev", &[], "Show the previous agent."),

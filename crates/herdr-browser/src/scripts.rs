@@ -1,6 +1,8 @@
 //! Injected page scripts for agent automation, console/network capture,
 //! element picking, and password form detection — all running without Chromium.
 
+use anyhow::Result;
+
 pub const CONSOLE_NETWORK_HOOK: &str = r#"
 (() => {
   if (window.__herdrHookInstalled) return;
@@ -120,18 +122,31 @@ pub const A11Y_SNAPSHOT_JS: &str = r#"
   const rootSel = opts?.selector || null;
   const maxDepth = typeof opts?.depth === 'number' ? opts.depth : 12;
   const includeUrls = Boolean(opts?.urls);
-  const root = rootSel ? document.querySelector(rootSel) : document.body;
+  let root = document.body;
+  if (rootSel) {
+    if (rootSel.startsWith('@')) {
+      const el = window.__herdrRefs?.get(rootSel);
+      if (!el || !el.isConnected) {
+        throw new Error('browser_stale_ref: element ref ' + rootSel + ' is stale or disconnected');
+      }
+      root = el;
+    } else {
+      root = document.querySelector(rootSel);
+    }
+  }
   if (!root) return { refs: [], lines: ['(empty)'], url: location.href, title: document.title };
 
-  const map = new WeakMap();
   window.__herdrRefs = new Map();
   let nextRef = 1;
   const lines = [];
   const refs = [];
 
+  const winOf = (el) => el.ownerDocument?.defaultView || window;
+
   const isVisible = (el) => {
-    const st = getComputedStyle(el);
+    const st = winOf(el).getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    if (st.display === 'contents') return true;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
@@ -140,19 +155,74 @@ pub const A11Y_SNAPSHOT_JS: &str = r#"
     const tag = el.tagName;
     if (['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'OPTION'].includes(tag)) return true;
     const role = el.getAttribute('role');
-    if (role && ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch'].includes(role)) return true;
+    if (role && ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch', 'option'].includes(role)) return true;
+    if (el.isContentEditable) return true;
     return el.hasAttribute('onclick') || el.tabIndex >= 0;
   };
 
+  const cleanText = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
   const labelOf = (el) => {
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const rootNode = el.getRootNode?.() || el.ownerDocument || document;
+      const parts = labelledBy.split(/\s+/).map((id) => {
+        const target = (typeof rootNode.getElementById === 'function' ? rootNode.getElementById(id) : null)
+          || el.ownerDocument?.getElementById(id);
+        return target ? cleanText(target.innerText || target.textContent) : '';
+      }).filter(Boolean);
+      if (parts.length > 0) return parts.join(' ').slice(0, 120);
+    }
     const aria = el.getAttribute('aria-label');
-    if (aria) return aria.trim();
+    if (aria && cleanText(aria)) return cleanText(aria).slice(0, 120);
+
+    if (el.labels && el.labels.length > 0) {
+      const txt = Array.from(el.labels).map((l) => cleanText(l.innerText || l.textContent)).filter(Boolean).join(' ');
+      if (txt) return txt.slice(0, 120);
+    }
+    if (el.id) {
+      const rootNode = el.getRootNode?.() || el.ownerDocument || document;
+      try {
+        const lbl = rootNode.querySelector?.(`label[for="${CSS.escape(el.id)}"]`)
+          || el.ownerDocument?.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl) {
+          const txt = cleanText(lbl.innerText || lbl.textContent);
+          if (txt) return txt.slice(0, 120);
+        }
+      } catch (_) {}
+    }
+    const wrappingLabel = el.closest?.('label');
+    if (wrappingLabel && wrappingLabel !== el) {
+      const txt = cleanText(wrappingLabel.innerText || wrappingLabel.textContent);
+      if (txt) return txt.slice(0, 120);
+    }
+
     const ph = el.getAttribute('placeholder');
-    if (ph) return ph.trim();
+    if (ph && cleanText(ph)) return cleanText(ph).slice(0, 120);
     const alt = el.getAttribute('alt');
-    if (alt) return alt.trim();
-    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-    return txt.slice(0, 120);
+    if (alt && cleanText(alt)) return cleanText(alt).slice(0, 120);
+    const title = el.getAttribute('title');
+    if (title && cleanText(title)) return cleanText(title).slice(0, 120);
+
+    const tag = el.tagName;
+    if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {
+      return cleanText(el.value).slice(0, 120);
+    }
+    const txt = cleanText(el.innerText || el.textContent);
+    if (txt) return txt.slice(0, 120);
+    if (tag === 'BUTTON' && el.getAttribute('value')) {
+      return cleanText(el.getAttribute('value')).slice(0, 120);
+    }
+    return '';
+  };
+
+  const statesOf = (el, tag) => {
+    const states = [];
+    if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') states.push('disabled');
+    if (el.checked === true || el.getAttribute('aria-checked') === 'true') states.push('checked');
+    if (el.selected === true || el.getAttribute('aria-selected') === 'true') states.push('selected');
+    if (el.getAttribute('aria-expanded') === 'true' || (tag === 'details' && el.open === true)) states.push('expanded');
+    return states;
   };
 
   const walk = (el, depth) => {
@@ -162,21 +232,31 @@ pub const A11Y_SNAPSHOT_JS: &str = r#"
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || tag;
     if (inter || !interactiveOnly) {
-      let refId = null;
       if (inter) {
-        refId = `@e${nextRef++}`;
+        const refId = `@e${nextRef++}`;
         window.__herdrRefs.set(refId, el);
         const r = el.getBoundingClientRect();
         const label = labelOf(el);
         const href = includeUrls && tag === 'a' ? el.getAttribute('href') : null;
-        const val = 'value' in el && el.type !== 'password' ? String(el.value || '') : '';
-        refs.push({ ref: refId, role, tag, label, value: val, href, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
+        const val = 'value' in el && el.type !== 'password' && tag !== 'button' ? String(el.value || '') : '';
+        const states = statesOf(el, tag);
+        const stateStr = states.map((s) => ` [${s}]`).join('');
+        refs.push({ ref: refId, role, tag, label, value: val, states, href, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) });
         const indent = '  '.repeat(Math.min(depth, 6));
-        lines.push(`${indent}[${refId}] ${role}${label ? ` "${label}"` : ''}${val ? ` val="${val}"` : ''}${href ? ` -> ${href}` : ''}`);
+        lines.push(`${indent}[${refId}] ${role}${label ? ` "${label}"` : ''}${stateStr}${val ? ` val="${val}"` : ''}${href ? ` -> ${href}` : ''}`);
       } else if (['h1','h2','h3','h4','p','li','label'].includes(tag)) {
-        const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        const txt = cleanText(el.innerText).slice(0, 120);
         if (txt) lines.push(`${'  '.repeat(Math.min(depth, 6))}${tag}: ${txt}`);
       }
+    }
+    if (el.shadowRoot) {
+      for (const child of el.shadowRoot.children) walk(child, depth + 1);
+    }
+    if (tag === 'iframe') {
+      try {
+        const doc = el.contentDocument;
+        if (doc && doc.body) walk(doc.body, depth + 1);
+      } catch (_) {}
     }
     for (const child of el.children) walk(child, depth + 1);
   };
@@ -184,6 +264,127 @@ pub const A11Y_SNAPSHOT_JS: &str = r#"
   return { url: location.href, title: document.title, refs, lines };
 })
 "#;
+
+const RESOLVE_TARGET_JS: &str = r#"
+const resolveTarget = (target) => {
+  if (typeof target !== 'string' || !target.length) {
+    throw new Error('browser_invalid_target: empty target');
+  }
+  if (target.startsWith('@')) {
+    const el = window.__herdrRefs?.get(target);
+    if (!el || !el.isConnected) {
+      throw new Error('browser_stale_ref: element ref ' + target + ' is missing or disconnected; run snapshot again');
+    }
+    return el;
+  }
+  const findInRoot = (root) => {
+    const hit = root.querySelector?.(target);
+    if (hit) return hit;
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const node of all) {
+      if (node.shadowRoot) {
+        const sub = findInRoot(node.shadowRoot);
+        if (sub) return sub;
+      }
+      if (node.tagName === 'IFRAME') {
+        try {
+          if (node.contentDocument) {
+            const sub = findInRoot(node.contentDocument);
+            if (sub) return sub;
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  };
+  const el = findInRoot(document);
+  if (!el || !el.isConnected) {
+    throw new Error('browser_element_not_found: ' + target);
+  }
+  return el;
+};
+"#;
+
+pub fn action_click_js(target: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); const r = el.getBoundingClientRect(); const cx = Math.round(r.left + r.width / 2); const cy = Math.round(r.top + r.height / 2); const doc = el.ownerDocument || document; const win = doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy, button: 0, buttons: 1 }}; if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerover', common)); el.dispatchEvent(new win.PointerEvent('pointerenter', {{ ...common, bubbles: false }})); }} el.dispatchEvent(new win.MouseEvent('mouseover', common)); el.dispatchEvent(new win.MouseEvent('mouseenter', {{ ...common, bubbles: false }})); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerdown', common)); }} el.dispatchEvent(new win.MouseEvent('mousedown', common)); el.focus?.(); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerup', {{ ...common, buttons: 0 }})); }} el.dispatchEvent(new win.MouseEvent('mouseup', {{ ...common, buttons: 0 }})); el.click(); return {{ ok: true, tag: el.tagName.toLowerCase(), x: cx, y: cy }}; }})()"
+    ))
+}
+
+pub fn action_fill_js(target: &str, value: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    let v_json = serde_json::to_string(value)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); const value = {v_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); if (el.isContentEditable) {{ const sel = win.getSelection?.(); const range = doc.createRange(); range.selectNodeContents(el); sel?.removeAllRanges(); sel?.addRange(range); el.dispatchEvent(new win.InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertReplacementText', data: value }})); el.textContent = value; el.dispatchEvent(new win.InputEvent('input', {{ bubbles: true, inputType: 'insertReplacementText', data: value }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.textContent }}; }} const proto = el instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : el instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype : Object.getPrototypeOf(el); const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null; const prev = el.value; if (desc && desc.set) {{ desc.set.call(el, value); }} else {{ el.value = value; }} if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{ el._valueTracker.setValue(prev === value ? '' : String(prev ?? '')); }} el.dispatchEvent(new win.Event('input', {{ bubbles: true }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.value }}; }})()"
+    ))
+}
+
+pub fn action_type_js(target: &str, text: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    let v_json = serde_json::to_string(text)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); const text = {v_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); const proto = el instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : el instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype : null; const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null; for (const ch of text) {{ el.dispatchEvent(new win.KeyboardEvent('keydown', {{ key: ch, bubbles: true, cancelable: true }})); el.dispatchEvent(new win.KeyboardEvent('keypress', {{ key: ch, bubbles: true, cancelable: true }})); if (el.isContentEditable) {{ if (!doc.execCommand?.('insertText', false, ch)) {{ el.textContent = (el.textContent || '') + ch; }} el.dispatchEvent(new win.InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: ch }})); }} else if ('value' in el) {{ const s = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length; const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : s; const next = el.value.slice(0, s) + ch + el.value.slice(e); const prev = el.value; if (desc && desc.set) desc.set.call(el, next); else el.value = next; try {{ el.selectionStart = el.selectionEnd = s + ch.length; }} catch (_) {{}} if (el._valueTracker?.setValue) el._valueTracker.setValue(prev === next ? '' : String(prev ?? '')); el.dispatchEvent(new win.InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: ch }})); }} el.dispatchEvent(new win.KeyboardEvent('keyup', {{ key: ch, bubbles: true, cancelable: true }})); }} return {{ ok: true, tag: el.tagName.toLowerCase(), typed: text.length }}; }})()"
+    ))
+}
+
+pub fn action_select_js(target: &str, value: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    let v_json = serde_json::to_string(value)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); const wanted = {v_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; if (el.tagName !== 'SELECT') {{ throw new Error('browser_not_select: target is ' + el.tagName.toLowerCase()); }} el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); const opt = Array.from(el.options).find(o => o.value === wanted || o.text.trim() === wanted); if (!opt) {{ throw new Error('browser_option_not_found: ' + wanted); }} const prev = el.value; const desc = Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'value'); if (desc && desc.set) desc.set.call(el, opt.value); else el.value = opt.value; opt.selected = true; if (el._valueTracker?.setValue) el._valueTracker.setValue(prev); el.dispatchEvent(new win.Event('input', {{ bubbles: true }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, value: el.value, label: opt.text.trim() }}; }})()"
+    ))
+}
+
+pub fn action_check_js(target: &str, desired: bool) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    let d_json = if desired { "true" } else { "false" };
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); const desired = {d_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); const role = el.getAttribute('role'); if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {{ if (el.type === 'radio' && !desired) {{ throw new Error('browser_invalid_action: cannot uncheck a radio button'); }} if (Boolean(el.checked) !== desired) {{ el.click(); if (Boolean(el.checked) !== desired) {{ const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'checked'); if (desc && desc.set) desc.set.call(el, desired); else el.checked = desired; el.dispatchEvent(new win.Event('input', {{ bubbles: true }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); }} }} return {{ ok: true, checked: Boolean(el.checked) }}; }} if (role === 'checkbox' || role === 'switch') {{ const cur = el.getAttribute('aria-checked') === 'true'; if (cur !== desired) el.click(); return {{ ok: true, checked: el.getAttribute('aria-checked') === 'true' }}; }} throw new Error('browser_not_checkable: target is ' + el.tagName.toLowerCase()); }})()"
+    ))
+}
+
+pub fn action_hover_js(target: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); const r = el.getBoundingClientRect(); const cx = Math.round(r.left + r.width / 2); const cy = Math.round(r.top + r.height / 2); const doc = el.ownerDocument || document; const win = doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy }}; if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerover', common)); el.dispatchEvent(new win.PointerEvent('pointerenter', {{ ...common, bubbles: false }})); el.dispatchEvent(new win.PointerEvent('pointermove', common)); }} el.dispatchEvent(new win.MouseEvent('mouseover', common)); el.dispatchEvent(new win.MouseEvent('mouseenter', {{ ...common, bubbles: false }})); el.dispatchEvent(new win.MouseEvent('mousemove', common)); return {{ ok: true, tag: el.tagName.toLowerCase(), x: cx, y: cy }}; }})()"
+    ))
+}
+
+pub fn action_focus_js(target: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); return {{ ok: true, tag: el.tagName.toLowerCase(), active: (el.ownerDocument || document).activeElement === el }}; }})()"
+    ))
+}
+
+pub fn action_read_text_js(selector: Option<&str>) -> Result<String> {
+    match selector {
+        Some(sel) => {
+            let s_json = serde_json::to_string(sel)?;
+            Ok(format!(
+                "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({s_json}); return (el.innerText || el.textContent || '').trim(); }})()"
+            ))
+        }
+        None => Ok(
+            "(() => (document.body?.innerText || document.documentElement?.textContent || '').trim())()".to_owned(),
+        ),
+    }
+}
+
+pub fn wait_selector_js(target: &str) -> Result<String> {
+    let t_json = serde_json::to_string(target)?;
+    Ok(format!(
+        "(() => {{ {RESOLVE_TARGET_JS} try {{ resolveTarget({t_json}); return true; }} catch (_) {{ return false; }} }})()"
+    ))
+}
+
+pub fn wait_text_js(text: &str) -> Result<String> {
+    let t_json = serde_json::to_string(text)?;
+    Ok(format!(
+        "(() => (document.body?.innerText || document.documentElement?.textContent || '').includes({t_json}))()"
+    ))
+}
 
 pub const ELEMENT_PICKER_START_JS: &str = r#"
 (() => {
@@ -262,3 +463,38 @@ pub const ELEMENT_PICKER_START_JS: &str = r#"
   document.addEventListener('keydown', onKey, true);
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_script_covers_shadow_iframe_labels_and_states() {
+        assert!(A11Y_SNAPSHOT_JS.contains("el.shadowRoot"));
+        assert!(A11Y_SNAPSHOT_JS.contains("el.contentDocument"));
+        assert!(A11Y_SNAPSHOT_JS.contains("aria-labelledby"));
+        assert!(A11Y_SNAPSHOT_JS.contains("label[for="));
+        assert!(A11Y_SNAPSHOT_JS.contains("'disabled'"));
+        assert!(A11Y_SNAPSHOT_JS.contains("'checked'"));
+        assert!(A11Y_SNAPSHOT_JS.contains("'selected'"));
+        assert!(A11Y_SNAPSHOT_JS.contains("'expanded'"));
+    }
+
+    #[test]
+    fn ref_resolution_checks_is_connected_before_query_selector() {
+        let click_js = action_click_js("@e3").unwrap();
+        assert!(click_js.contains("browser_stale_ref"));
+        assert!(click_js.contains("el.isConnected"));
+        assert!(click_js.contains("target.startsWith('@')"));
+        assert!(click_js.contains("PointerEvent"));
+    }
+
+    #[test]
+    fn fill_uses_native_value_setter_and_contenteditable() {
+        let fill_js = action_fill_js("@e1", "hello").unwrap();
+        assert!(fill_js.contains("HTMLInputElement.prototype"));
+        assert!(fill_js.contains("HTMLTextAreaElement.prototype"));
+        assert!(fill_js.contains("isContentEditable"));
+        assert!(fill_js.contains("_valueTracker"));
+    }
+}

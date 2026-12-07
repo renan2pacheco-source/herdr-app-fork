@@ -69,32 +69,42 @@ fn raise_running_at(path: &std::path::Path) -> bool {
     true
 }
 
-/// The client side; returns the process exit code.
-pub fn client(args: &[String]) -> i32 {
-    if args == ["commands"] {
-        println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
-        return 0;
-    }
-    let cmd = match args {
+enum ClientAction {
+    Commands,
+    Send(Value),
+}
+
+fn parse_client(args: &[String]) -> Result<ClientAction, String> {
+    match args {
+        [verb] if verb == "commands" => Ok(ClientAction::Commands),
+        [verb, flag] if verb == "commands" && flag == "--json" => Ok(ClientAction::Commands),
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
             let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("herdr-shot.png"));
-            let path = match std::path::absolute(path) {
-                Ok(path) => path,
-                Err(e) => return fail(&format!("cannot resolve screenshot path: {e}")),
-            };
+            let path = std::path::absolute(path).map_err(|e| format!("cannot resolve screenshot path: {e}"))?;
             if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
-                return fail("screenshot path must end in .png");
+                return Err("screenshot path must end in .png".into());
             }
-            json!({ "shot": path })
-        },
-        [verb] if verb == "status" => json!({ "status": true }),
-        [verb] if verb == "ls" => json!({ "ls": true }),
-        [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
-        [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
-            Ok(a) => json!({ "do": command, "args": a }),
-            Err(e) => return fail(&e),
-        },
-        _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),
+            Ok(ClientAction::Send(json!({ "shot": path })))
+        }
+        [verb] if verb == "status" => Ok(ClientAction::Send(json!({ "status": true }))),
+        [verb, flag] if verb == "status" && flag == "--json" => Ok(ClientAction::Send(json!({ "status": true }))),
+        [verb] if verb == "ls" => Ok(ClientAction::Send(json!({ "ls": true }))),
+        [verb, flag] if verb == "ls" && flag == "--json" => Ok(ClientAction::Send(json!({ "ls": true }))),
+        [verb, message] if verb == "feedback" => Ok(ClientAction::Send(json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }))),
+        [verb, command, rest @ ..] if verb == "do" => Ok(ClientAction::Send(json!({ "do": command, "args": parse_args(rest)? }))),
+        _ => Err("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]".into()),
+    }
+}
+
+/// The client side; returns the process exit code.
+pub fn client(args: &[String]) -> i32 {
+    let cmd = match parse_client(args) {
+        Ok(ClientAction::Commands) => {
+            println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
+            return 0;
+        }
+        Ok(ClientAction::Send(cmd)) => cmd,
+        Err(e) => return fail(&e),
     };
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
@@ -126,7 +136,12 @@ pub fn client(args: &[String]) -> i32 {
     if reply.get("error").is_some() { 1 } else { 0 }
 }
 
-/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
+const STRING_KEYS: &[&str] = &[
+    "id", "space", "tab", "pane", "target", "terminal",
+    "name", "title", "path", "machine", "folder", "mod",
+];
+
+/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON, except string-typed keys), or one JSON object.
 fn parse_args(rest: &[String]) -> Result<Value, String> {
     match rest {
         [] => Ok(Value::Null),
@@ -137,7 +152,11 @@ fn parse_args(rest: &[String]) -> Result<Value, String> {
             while let Some(flag) = it.next() {
                 let key = flag.strip_prefix("--").ok_or_else(|| format!("expected --<arg>, got {flag:?}"))?;
                 let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
-                let v = serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
+                let v = if STRING_KEYS.contains(&key) {
+                    Value::String(value.clone())
+                } else {
+                    serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()))
+                };
                 out.insert(key.to_owned(), v);
             }
             Ok(Value::Object(out))
@@ -189,6 +208,59 @@ mod tests {
     fn flag_values_that_parse_as_json_are_json() {
         let args: Vec<String> = ["--name", "eng-123", "--focus", "false", "--argv", r#"["claude"]"#].map(String::from).into();
         assert_eq!(parse_args(&args).unwrap(), json!({ "name": "eng-123", "focus": false, "argv": ["claude"] }));
+    }
+
+    #[test]
+    fn string_typed_keys_stay_strings_even_when_numeric_or_boolean() {
+        let args: Vec<String> = [
+            "--id", "1",
+            "--space", "2",
+            "--tab", "3",
+            "--pane", "4",
+            "--target", "5",
+            "--terminal", "6",
+            "--name", "123",
+            "--title", "true",
+            "--path", "404",
+            "--machine", "false",
+            "--folder", "0",
+            "--mod", "true",
+            "--focus", "false",
+            "--index", "7",
+        ].map(String::from).into();
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            json!({
+                "id": "1",
+                "space": "2",
+                "tab": "3",
+                "pane": "4",
+                "target": "5",
+                "terminal": "6",
+                "name": "123",
+                "title": "true",
+                "path": "404",
+                "machine": "false",
+                "folder": "0",
+                "mod": "true",
+                "focus": false,
+                "index": 7,
+            })
+        );
+    }
+
+    #[test]
+    fn json_flag_is_accepted_on_ls_status_and_commands() {
+        let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(matches!(parse_client(&to_vec(&["commands"])), Ok(ClientAction::Commands)));
+        assert!(matches!(parse_client(&to_vec(&["commands", "--json"])), Ok(ClientAction::Commands)));
+        assert!(matches!(parse_client(&to_vec(&["ls"])), Ok(ClientAction::Send(v)) if v == json!({ "ls": true })));
+        assert!(matches!(parse_client(&to_vec(&["ls", "--json"])), Ok(ClientAction::Send(v)) if v == json!({ "ls": true })));
+        assert!(matches!(parse_client(&to_vec(&["status"])), Ok(ClientAction::Send(v)) if v == json!({ "status": true })));
+        assert!(matches!(parse_client(&to_vec(&["status", "--json"])), Ok(ClientAction::Send(v)) if v == json!({ "status": true })));
+        assert!(parse_client(&to_vec(&["ls", "--bad"])).is_err());
+        assert!(parse_client(&to_vec(&["status", "--bad"])).is_err());
+        assert!(parse_client(&to_vec(&["commands", "--bad"])).is_err());
     }
 
     #[test]

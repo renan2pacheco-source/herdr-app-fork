@@ -2,9 +2,15 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cookies, read_firefox_cookies};
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
-use herdr_browser::engine::{BrowserEngine, DeltaTracker, ViewportSpec};
-use herdr_browser::ipc::{RpcRequest, RpcResponse, bind_listener, send_rpc};
-use herdr_browser::scripts::{A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS};
+use herdr_browser::engine::{BrowserEngine, DeltaTracker, LoadState, ViewportSpec};
+use herdr_browser::ipc::{
+    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
+};
+use herdr_browser::scripts::{
+    A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_click_js,
+    action_fill_js, action_focus_js, action_hover_js, action_read_text_js, action_select_js,
+    action_type_js, wait_selector_js, wait_text_js,
+};
 use herdr_browser::storage::{BrowserSettings, BrowserStore, UserExtension, default_state_dir};
 use herdr_browser::vault::{find_credentials, save_credential};
 use serde_json::json;
@@ -16,6 +22,22 @@ use std::time::{Duration, Instant};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum DialogCmd {
+    /// Accept the pending JavaScript alert/confirm/prompt dialog
+    Accept {
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Dismiss/cancel the pending JavaScript dialog
+    Dismiss {
+        #[arg(long)]
+        tab: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -32,6 +54,8 @@ enum Cmd {
     },
     /// List open tabs
     Tabs,
+    /// Switch active tab
+    Switch { tab_id: String },
     /// Close a tab
     Close { tab_id: String },
     /// Navigate an existing tab
@@ -40,13 +64,39 @@ enum Cmd {
         #[arg(long)]
         tab: Option<String>,
     },
-    Back { #[arg(long)] tab: Option<String> },
-    Forward { #[arg(long)] tab: Option<String> },
+    Back {
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    Forward {
+        #[arg(long)]
+        tab: Option<String>,
+    },
     Reload {
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
         hard: bool,
+    },
+    /// Stop loading the current page
+    Stop {
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Wait for page load state, selector, text, or URL substring
+    Wait {
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        load: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
     },
     /// Accessibility/interactive snapshot with optional --delta diff
     Snapshot {
@@ -64,12 +114,25 @@ enum Cmd {
         depth: Option<usize>,
         #[arg(long)]
         urls: bool,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Read visible text from the page or an element
+    Text {
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Click an element by @eN ref or CSS selector
     Click {
         target: String,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Fill an input by @eN ref or CSS selector
     Fill {
@@ -80,12 +143,77 @@ enum Cmd {
         value_stdin: bool,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Type text key-by-key into an element by @eN ref or CSS selector
+    Type {
+        target: String,
+        text: Option<String>,
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        value_stdin: bool,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Select an option in a <select> element by value or visible label
+    Select {
+        target: String,
+        value: Option<String>,
+        #[arg(long = "value")]
+        value_flag: Option<String>,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Check a checkbox, radio, or ARIA switch/checkbox
+    Check {
+        target: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Uncheck a checkbox or ARIA switch/checkbox
+    Uncheck {
+        target: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Hover over an element by @eN ref or CSS selector
+    Hover {
+        target: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Focus an element by @eN ref or CSS selector
+    Focus {
+        target: String,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    /// Accept or dismiss a pending JavaScript dialog (alert/confirm/prompt)
+    Dialog {
+        #[command(subcommand)]
+        action: DialogCmd,
     },
     /// Evaluate JavaScript in the page
     Eval {
         expression: String,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Read recorded console logs/errors
     Console {
@@ -106,6 +234,8 @@ enum Cmd {
         path: String,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Find text in page
     Find {
@@ -114,6 +244,8 @@ enum Cmd {
         prev: bool,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Set zoom level (e.g. 1.0, 1.25)
     Zoom {
@@ -131,10 +263,16 @@ enum Cmd {
         tab: Option<String>,
     },
     /// Open WebKit Web Inspector (DevTools)
-    Devtools { #[arg(long)] tab: Option<String> },
+    Devtools {
+        #[arg(long)]
+        tab: Option<String>,
+    },
     /// Trigger interactive element picker in page
-    Pick { #[arg(long)] tab: Option<String> },
-    /// Poll pending password/pick events from daemon
+    Pick {
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Poll pending password/pick/dialog events from daemon
     Events,
     /// Manage isolated profiles
     Profile {
@@ -204,6 +342,8 @@ enum Cmd {
         button: u32,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Send scroll wheel delta to page
     Scroll {
@@ -217,6 +357,8 @@ enum Cmd {
         dy: f64,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Send keyboard event (text|down|press) to page
     Key {
@@ -226,6 +368,8 @@ enum Cmd {
         mods: u32,
         #[arg(long)]
         tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
     },
     /// Get or set browser settings (appearance, home_page, engine)
     Settings {
@@ -238,6 +382,15 @@ enum Cmd {
     },
     /// Print agent command reference
     AgentHelp,
+}
+
+fn read_text_arg(positional: Option<String>, flag: Option<String>, from_stdin: bool) -> Result<String> {
+    if from_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        return Ok(buf.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    Ok(flag.or(positional).unwrap_or_default())
 }
 
 fn main() -> Result<()> {
@@ -265,11 +418,19 @@ fn main() -> Result<()> {
                 "tab.create",
                 json!({ "url": norm, "profile_id": profile.unwrap_or_else(|| "default".into()), "show": show }),
             )?;
+            if show {
+                show_browser_pane(&norm);
+            }
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
         Cmd::Tabs => {
             let res = send_rpc("tab.list", json!({}))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Switch { tab_id } => {
+            let res = send_rpc("tab.activate", json!({ "tab_id": tab_id }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -295,12 +456,40 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&send_rpc("tab.reload", json!({ "tab_id": tab, "hard": hard }))?)?);
             Ok(())
         }
-        Cmd::Snapshot { tab, interactive, delta, full, selector, depth, urls } => {
+        Cmd::Stop { tab } => {
+            println!("{}", serde_json::to_string_pretty(&send_rpc("tab.stop", json!({ "tab_id": tab }))?)?);
+            Ok(())
+        }
+        Cmd::Wait { tab, load, selector, text, url, timeout_ms } => {
+            if let Some(ref l) = load {
+                anyhow::ensure!(
+                    l == "domcontentloaded" || l == "load",
+                    "--load must be 'domcontentloaded' or 'load'"
+                );
+            }
+            let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5000));
+            let res = send_rpc_with_timeout(
+                "page.wait",
+                json!({
+                    "tab_id": tab,
+                    "load": load,
+                    "selector": selector,
+                    "text": text,
+                    "url": url,
+                    "timeout_ms": timeout_ms,
+                }),
+                rpc_timeout,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Snapshot { tab, interactive, delta, full, selector, depth, urls, expect_url } => {
             let res = send_rpc(
                 "page.snapshot",
                 json!({
                     "tab_id": tab, "interactive": interactive, "delta": delta,
-                    "full": full, "selector": selector, "depth": depth, "urls": urls
+                    "full": full, "selector": selector, "depth": depth, "urls": urls,
+                    "expect_url": expect_url
                 }),
             )?;
             if let Some(content) = res.get("content").and_then(|v| v.as_str()) {
@@ -310,25 +499,71 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Click { target, tab } => {
-            let res = send_rpc("page.click", json!({ "tab_id": tab, "target": target }))?;
+        Cmd::Text { selector, tab, expect_url } => {
+            let res = send_rpc(
+                "page.text",
+                json!({ "tab_id": tab, "selector": selector, "expect_url": expect_url }),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Fill { target, value, value_stdin, tab } => {
-            let text = if value_stdin {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf.trim_end_matches(['\r', '\n']).to_owned()
-            } else {
-                value.unwrap_or_default()
+        Cmd::Click { target, tab, expect_url } => {
+            let res = send_rpc("page.click", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Fill { target, value, value_stdin, tab, expect_url } => {
+            let text = read_text_arg(None, value, value_stdin)?;
+            let res = send_rpc("page.fill", json!({ "tab_id": tab, "target": target, "value": text, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Type { target, text, value, value_stdin, tab, expect_url } => {
+            let input = read_text_arg(text, value, value_stdin)?;
+            let res = send_rpc("page.type", json!({ "tab_id": tab, "target": target, "value": input, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Select { target, value, value_flag, tab, expect_url } => {
+            let val = value.or(value_flag).context("option value required")?;
+            let res = send_rpc("page.select", json!({ "tab_id": tab, "target": target, "value": val, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Check { target, tab, expect_url } => {
+            let res = send_rpc("page.check", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Uncheck { target, tab, expect_url } => {
+            let res = send_rpc("page.uncheck", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Hover { target, tab, expect_url } => {
+            let res = send_rpc("page.hover", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Focus { target, tab, expect_url } => {
+            let res = send_rpc("page.focus", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Dialog { action } => {
+            let res = match action {
+                DialogCmd::Accept { text, tab } => {
+                    send_rpc("page.dialog_accept", json!({ "tab_id": tab, "text": text }))?
+                }
+                DialogCmd::Dismiss { tab } => {
+                    send_rpc("page.dialog_dismiss", json!({ "tab_id": tab }))?
+                }
             };
-            let res = send_rpc("page.fill", json!({ "tab_id": tab, "target": target, "value": text }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Eval { expression, tab } => {
-            let res = send_rpc("page.eval", json!({ "tab_id": tab, "expression": expression }))?;
+        Cmd::Eval { expression, tab, expect_url } => {
+            let res = send_rpc("page.eval", json!({ "tab_id": tab, "expression": expression, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -342,13 +577,13 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Screenshot { path, tab } => {
-            let res = send_rpc("page.screenshot", json!({ "tab_id": tab, "path": path }))?;
+        Cmd::Screenshot { path, tab, expect_url } => {
+            let res = send_rpc("page.screenshot", json!({ "tab_id": tab, "path": path, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Find { query, prev, tab } => {
-            let res = send_rpc("page.find", json!({ "tab_id": tab, "query": query, "forward": !prev }))?;
+        Cmd::Find { query, prev, tab, expect_url } => {
+            let res = send_rpc("page.find", json!({ "tab_id": tab, "query": query, "forward": !prev, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -448,18 +683,18 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Mouse { kind, x, y, button, tab } => {
-            let res = send_rpc("page.mouse", json!({ "tab_id": tab, "kind": kind, "x": x, "y": y, "button": button }))?;
+        Cmd::Mouse { kind, x, y, button, tab, expect_url } => {
+            let res = send_rpc("page.mouse", json!({ "tab_id": tab, "kind": kind, "x": x, "y": y, "button": button, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Scroll { x, y, dx, dy, tab } => {
-            let res = send_rpc("page.scroll", json!({ "tab_id": tab, "x": x, "y": y, "dx": dx, "dy": dy }))?;
+        Cmd::Scroll { x, y, dx, dy, tab, expect_url } => {
+            let res = send_rpc("page.scroll", json!({ "tab_id": tab, "x": x, "y": y, "dx": dx, "dy": dy, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Key { kind, key, mods, tab } => {
-            let res = send_rpc("page.key", json!({ "tab_id": tab, "kind": kind, "key": key, "mods": mods }))?;
+        Cmd::Key { kind, key, mods, tab, expect_url } => {
+            let res = send_rpc("page.key", json!({ "tab_id": tab, "kind": kind, "key": key, "mods": mods, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -477,21 +712,109 @@ fn main() -> Result<()> {
     }
 }
 
+fn find_herdr_app_bin() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("herdr-app");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let local = std::path::PathBuf::from(home).join(".local/bin/herdr-app");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    Some(std::path::PathBuf::from("herdr-app"))
+}
+
+fn run_herdr_app(bin: &std::path::Path, args: &[&str]) -> bool {
+    std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn show_browser_pane(url: &str) {
+    let Some(bin) = find_herdr_app_bin() else {
+        return;
+    };
+    if run_herdr_app(&bin, &["do", "herdr-browser.focus"]) {
+        return;
+    }
+    let split_args = json!({
+        "direction": "right",
+        "mod": "herdr-browser",
+        "props": { "url": url }
+    })
+    .to_string();
+    if run_herdr_app(&bin, &["do", "pane.split", &split_args]) {
+        return;
+    }
+    let tab_args = json!({
+        "name": "Navegador",
+        "mod": "herdr-browser",
+        "focus": true,
+        "props": { "url": url }
+    })
+    .to_string();
+    if !run_herdr_app(&bin, &["do", "tab.new", &tab_args]) {
+        eprintln!("warning: could not open or focus herdr-browser pane in herdr-app");
+    }
+}
+
 fn normalize_url(raw: &str) -> String {
     let s = raw.trim();
-    if s.contains("://") || s.starts_with("about:") || s.starts_with("data:") {
+    if s.is_empty() {
+        return "https://www.google.com".to_owned();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("about:")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("blob:")
+    {
         return s.to_owned();
     }
-    let host = s.split('/').next().unwrap_or(s);
-    if host.starts_with("localhost")
-        || host.starts_with("127.0.0.1")
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || host.ends_with(".local")
-        || host.contains(".ts.net")
+    if lower.starts_with("file://") {
+        return format!("file://{}", &s[7..]);
+    }
+    if lower.starts_with("file:/") {
+        return format!("file:///{}", s[6..].trim_start_matches('/'));
+    }
+    if s.contains("://") {
+        return s.to_owned();
+    }
+    let authority = s.split('/').next().unwrap_or(s);
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or(authority)
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host_lower = host_only.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "127.0.0.1"
+        || host_lower.starts_with("127.")
+        || host_lower == "0.0.0.0"
+        || host_lower == "::1"
+        || authority == "::1"
+        || host_lower.starts_with("192.168.")
+        || host_lower.starts_with("10.")
+        || host_lower.ends_with(".local")
+        || host_lower.contains(".ts.net")
     {
         format!("http://{s}")
-    } else if s.contains(' ') || (!host.contains('.') && !host.contains(':')) {
+    } else if s.contains(' ') || (!authority.contains('.') && !authority.contains(':')) {
         let encoded: String = s
             .bytes()
             .map(|b| match b {
@@ -512,11 +835,53 @@ fn resolve_tab_id(engine: &WebKitEngine, requested: Option<&str>) -> Result<Stri
     if let Some(id) = requested {
         return Ok(id.to_owned());
     }
-    engine
-        .list_tabs()
-        .first()
+    let tabs = engine.list_tabs();
+    if let Some(active) = engine.active_tab_id()
+        && tabs.iter().any(|t| t.id == active)
+    {
+        return Ok(active.to_owned());
+    }
+    tabs.last()
         .map(|t| t.id.clone())
         .context("no open browser tab; run `herdr-browser open <url>` first")
+}
+
+fn check_expect_url(engine: &WebKitEngine, tab_id: &str, expect_url: Option<&str>) -> Result<()> {
+    let Some(expected) = expect_url else {
+        return Ok(());
+    };
+    let current = engine
+        .list_tabs()
+        .into_iter()
+        .find(|t| t.id == tab_id)
+        .map(|t| t.url)
+        .unwrap_or_default();
+    if !current.contains(expected) {
+        bail!("browser_expected_url_mismatch: expected URL containing {expected:?}, got {current:?}");
+    }
+    Ok(())
+}
+
+fn nav_summary(engine: &WebKitEngine, tab_id: &str) -> Result<serde_json::Value> {
+    let tab = engine
+        .list_tabs()
+        .into_iter()
+        .find(|t| t.id == tab_id)
+        .context("tab not found")?;
+    Ok(json!({
+        "tab_id": tab.id,
+        "url": tab.url,
+        "title": tab.title,
+        "is_loading": tab.is_loading,
+        "can_go_back": tab.can_go_back,
+        "can_go_forward": tab.can_go_forward,
+    }))
+}
+
+fn flush_history(engine: &WebKitEngine, store: &BrowserStore) {
+    for (profile_id, url, title) in engine.take_finished_history() {
+        let _ = store.record_history(&profile_id, &url, &title);
+    }
 }
 
 fn run_daemon() -> Result<()> {
@@ -532,6 +897,7 @@ fn run_daemon() -> Result<()> {
     let mut last_capture = Instant::now();
     loop {
         engine.pump_events();
+        flush_history(&engine, &store);
         let mut handled = false;
         while let Ok((mut stream, _)) = listener.accept() {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
@@ -561,6 +927,7 @@ fn run_daemon() -> Result<()> {
         }
         if handled {
             engine.pump_events();
+            flush_history(&engine, &store);
         }
         if last_capture.elapsed() >= Duration::from_millis(33) && !engine.list_tabs().is_empty() {
             engine.capture_frames();
@@ -608,10 +975,16 @@ fn dispatch_rpc(
             if let Ok(exts) = store.list_extensions(profile) {
                 let _ = engine.apply_extensions(&tab.id, &exts);
             }
-            let _ = store.record_history(profile, url, url);
+            engine.pump_events();
+            flush_history(engine, store);
             Ok(serde_json::to_value(tab)?)
         }
         "tab.list" => Ok(serde_json::to_value(engine.list_tabs())?),
+        "tab.activate" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
+            let tab = engine.activate_tab(tab_id)?;
+            Ok(serde_json::to_value(tab)?)
+        }
         "tab.close" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             deltas.invalidate(tab_id);
@@ -623,26 +996,37 @@ fn dispatch_rpc(
             let url = p.get("url").and_then(|v| v.as_str()).context("url required")?;
             deltas.invalidate(&tab_id);
             engine.goto(&tab_id, url)?;
-            if let Some(tab) = engine.list_tabs().into_iter().find(|t| t.id == tab_id) {
-                let _ = store.record_history(&tab.profile_id, url, url);
-            }
-            Ok(json!({ "ok": true }))
+            engine.pump_events();
+            flush_history(engine, store);
+            nav_summary(engine, &tab_id)
         }
         "tab.back" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            deltas.invalidate(&tab_id);
             engine.back(&tab_id)?;
-            Ok(json!({ "ok": true }))
+            engine.pump_events();
+            nav_summary(engine, &tab_id)
         }
         "tab.forward" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            deltas.invalidate(&tab_id);
             engine.forward(&tab_id)?;
-            Ok(json!({ "ok": true }))
+            engine.pump_events();
+            nav_summary(engine, &tab_id)
         }
         "tab.reload" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             let hard = p.get("hard").and_then(|v| v.as_bool()).unwrap_or(false);
+            deltas.invalidate(&tab_id);
             engine.reload(&tab_id, hard)?;
-            Ok(json!({ "ok": true }))
+            engine.pump_events();
+            nav_summary(engine, &tab_id)
+        }
+        "tab.stop" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            engine.stop_loading(&tab_id)?;
+            engine.pump_events();
+            nav_summary(engine, &tab_id)
         }
         "tab.zoom" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
@@ -663,8 +1047,103 @@ fn dispatch_rpc(
             engine.open_devtools(&tab_id)?;
             Ok(json!({ "ok": true }))
         }
+        "page.wait" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            let load = p.get("load").and_then(|v| v.as_str());
+            let selector = p.get("selector").and_then(|v| v.as_str());
+            let text = p.get("text").and_then(|v| v.as_str());
+            let url_substr = p.get("url").and_then(|v| v.as_str());
+            let timeout_ms = p.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+            let effective_load = if load.is_none() && selector.is_none() && text.is_none() && url_substr.is_none() {
+                Some("load")
+            } else {
+                load
+            };
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                engine.pump_events();
+                flush_history(engine, store);
+                let tab = engine
+                    .list_tabs()
+                    .into_iter()
+                    .find(|t| t.id == tab_id)
+                    .context("tab not found")?;
+                let load_state = engine.load_state(&tab_id)?;
+                if let LoadState::Failed(msg) = &load_state
+                    && effective_load.is_some()
+                {
+                    bail!("page load failed: {msg}");
+                }
+                let mut ready = true;
+                if let Some(mode) = effective_load {
+                    let ok = match mode {
+                        "domcontentloaded" => matches!(
+                            load_state,
+                            LoadState::Committed | LoadState::Finished
+                        ) || engine
+                            .eval_js(&tab_id, "document.readyState === 'interactive' || document.readyState === 'complete'")
+                            .ok()
+                            .and_then(|v| v.get("value").and_then(|b| b.as_bool()))
+                            == Some(true),
+                        "load" => (matches!(load_state, LoadState::Finished) && !tab.is_loading)
+                            || (!tab.is_loading
+                                && engine
+                                    .eval_js(&tab_id, "document.readyState === 'complete'")
+                                    .ok()
+                                    .and_then(|v| v.get("value").and_then(|b| b.as_bool()))
+                                    == Some(true)),
+                        other => bail!("invalid --load mode: {other}"),
+                    };
+                    if !ok {
+                        ready = false;
+                    }
+                }
+                if ready && let Some(substr) = url_substr {
+                    if !tab.url.contains(substr) {
+                        ready = false;
+                    }
+                }
+                if ready && let Some(sel) = selector {
+                    let js = wait_selector_js(sel)?;
+                    let found = engine
+                        .eval_js(&tab_id, &js)
+                        .ok()
+                        .and_then(|v| v.get("value").and_then(|b| b.as_bool()))
+                        == Some(true);
+                    if !found {
+                        ready = false;
+                    }
+                }
+                if ready && let Some(txt) = text {
+                    let js = wait_text_js(txt)?;
+                    let found = engine
+                        .eval_js(&tab_id, &js)
+                        .ok()
+                        .and_then(|v| v.get("value").and_then(|b| b.as_bool()))
+                        == Some(true);
+                    if !found {
+                        ready = false;
+                    }
+                }
+                if ready {
+                    return Ok(json!({
+                        "ok": true,
+                        "tab_id": tab.id,
+                        "url": tab.url,
+                        "title": tab.title,
+                        "is_loading": tab.is_loading,
+                        "load_state": load_state,
+                    }));
+                }
+                if Instant::now() >= deadline {
+                    bail!("browser_wait_timeout: timed out after {timeout_ms}ms");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         "page.find" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let query = p.get("query").and_then(|v| v.as_str()).unwrap_or("");
             if query.is_empty() {
                 engine.clear_find(&tab_id)?;
@@ -675,11 +1154,13 @@ fn dispatch_rpc(
         }
         "page.eval" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let expr = p.get("expression").and_then(|v| v.as_str()).context("expression required")?;
             engine.eval_js(&tab_id, expr)
         }
         "page.snapshot" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let interactive = p.get("interactive").and_then(|v| v.as_bool()).unwrap_or(false);
             let delta = p.get("delta").and_then(|v| v.as_bool()).unwrap_or(false);
             let full = p.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -690,6 +1171,7 @@ fn dispatch_rpc(
             let expr = format!("({A11Y_SNAPSHOT_JS})({opts})");
             let res = engine.eval_js(&tab_id, &expr)?;
             let val = res.get("value").cloned().unwrap_or(res);
+            let page_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let lines: Vec<String> = val
                 .get("lines")
                 .and_then(|v| v.as_array())
@@ -697,7 +1179,7 @@ fn dispatch_rpc(
                 .unwrap_or_default();
             let flags_key = format!("i={interactive}:s={}:d={}:u={urls}", selector.unwrap_or(""), depth.unwrap_or(12));
             let content = if delta {
-                let (_, diff) = deltas.compute(&tab_id, &flags_key, &lines, full);
+                let (_, diff) = deltas.compute(&tab_id, page_url, &flags_key, &lines, full);
                 diff
             } else {
                 lines.join("\n")
@@ -709,25 +1191,89 @@ fn dispatch_rpc(
                 "refs_count": val.get("refs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
             }))
         }
+        "page.text" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let selector = p.get("selector").and_then(|v| v.as_str());
+            let expr = action_read_text_js(selector)?;
+            let res = engine.eval_js(&tab_id, &expr)?;
+            let text = res.get("value").cloned().unwrap_or(json!(""));
+            let tab = engine.list_tabs().into_iter().find(|t| t.id == tab_id);
+            Ok(json!({
+                "url": tab.as_ref().map(|t| t.url.as_str()).unwrap_or(""),
+                "title": tab.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+                "text": text,
+            }))
+        }
         "page.click" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let t_json = serde_json::to_string(target)?;
-            let expr = format!(
-                "(() => {{ const el = window.__herdrRefs?.get({t_json}) || document.querySelector({t_json}); if (!el) throw new Error('element not found'); el.scrollIntoView({{ block: 'center' }}); el.focus?.(); el.click(); return true; }})()"
-            );
+            let expr = action_click_js(target)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.fill" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let t_json = serde_json::to_string(target)?;
-            let v_json = serde_json::to_string(value)?;
-            let expr = format!(
-                "(() => {{ const el = window.__herdrRefs?.get({t_json}) || document.querySelector({t_json}); if (!el) throw new Error('element not found'); el.focus?.(); el.value = {v_json}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
-            );
+            let expr = action_fill_js(target, value)?;
             engine.eval_js(&tab_id, &expr)
+        }
+        "page.type" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            let expr = action_type_js(target, value)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.select" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let value = p.get("value").and_then(|v| v.as_str()).context("value required")?;
+            let expr = action_select_js(target, value)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.check" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let expr = action_check_js(target, true)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.uncheck" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let expr = action_check_js(target, false)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.hover" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let expr = action_hover_js(target)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.focus" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let expr = action_focus_js(target)?;
+            engine.eval_js(&tab_id, &expr)
+        }
+        "page.dialog_accept" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str());
+            let text = p.get("text").and_then(|v| v.as_str());
+            let info = engine.accept_dialog(tab_id, text)?;
+            Ok(json!({ "accepted": true, "dialog": info }))
+        }
+        "page.dialog_dismiss" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str());
+            let info = engine.dismiss_dialog(tab_id)?;
+            Ok(json!({ "dismissed": true, "dialog": info }))
         }
         "page.console" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
@@ -757,6 +1303,7 @@ fn dispatch_rpc(
         "page.poll_events" => Ok(json!({
             "passwords": engine.take_pending_passwords(),
             "picks": engine.take_pending_picks(),
+            "dialogs": engine.pending_dialogs(),
         })),
         "passwords.save_from_tab" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
@@ -790,6 +1337,7 @@ fn dispatch_rpc(
         }
         "page.mouse" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("click");
             let x = p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -799,6 +1347,7 @@ fn dispatch_rpc(
         }
         "page.scroll" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let x = p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = p.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dx = p.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -808,6 +1357,7 @@ fn dispatch_rpc(
         }
         "page.key" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("press");
             let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let mods = p.get("mods").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -816,8 +1366,16 @@ fn dispatch_rpc(
         }
         "page.screenshot" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let path = p.get("path").and_then(|v| v.as_str()).context("path required")?;
-            let tab = engine.list_tabs().into_iter().find(|t| t.id == tab_id).context("tab not found")?;
+            let mut tab = engine
+                .list_tabs()
+                .into_iter()
+                .find(|t| t.id == tab_id)
+                .context("tab not found")?;
+            if tab.frame_seq == 0 || !std::path::Path::new(&tab.shm_path).exists() {
+                tab = engine.ensure_frame_captured(&tab_id)?;
+            }
             let bytes = std::fs::read(&tab.shm_path).context("no frame captured yet")?;
             anyhow::ensure!(bytes.len() >= 8, "invalid frame buffer");
             let w = u32::from_le_bytes(bytes[0..4].try_into()?);
@@ -928,10 +1486,37 @@ fn print_agent_help() {
         "herdr-browser (Rust + WebKitGTK, zero Chromium)\n\
          Commands:\n\
          \x20 open <url> [--profile <id>] [--show]\n\
-         \x20 tabs | close <tab_id> | goto <url> | back | forward | reload [--hard]\n\
-         \x20 snapshot [--interactive] [--delta] [--full] [--selector <css>] [--depth <n>] [--urls]\n\
-         \x20 click <@eN|css> | fill <@eN|css> [--value <v> | --value-stdin]\n\
-         \x20 eval <js> | console [--clear] | network [--clear] | screenshot <path.png>\n\
-         \x20 find <query> [--prev] | zoom <level> | viewport <w> <h> [--mobile] | devtools"
+         \x20 tabs | switch <tab_id> | close <tab_id> | goto <url> | back | forward | reload [--hard] | stop\n\
+         \x20 wait [--tab <id>] [--load domcontentloaded|load] [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>]\n\
+         \x20 snapshot [--interactive] [--delta] [--full] [--selector <css>] [--depth <n>] [--urls] [--expect-url <substr>]\n\
+         \x20 text [--selector <css|@eN>] [--expect-url <substr>]\n\
+         \x20 click <@eN|css> | fill <@eN|css> [--value <v> | --value-stdin] | type <@eN|css> [<text> | --value <v> | --value-stdin]\n\
+         \x20 select <@eN|css> <value> | check <@eN|css> | uncheck <@eN|css> | hover <@eN|css> | focus <@eN|css>\n\
+         \x20 dialog accept [--text <v>] | dialog dismiss\n\
+         \x20 eval <js> | console [--clear] | network [--clear] | screenshot <path.png> | find <query> [--prev]\n\
+         \x20 zoom <level> | viewport <w> <h> [--mobile] | devtools | pick | events\n\
+         \x20 Note: page actions support --tab <id> and --expect-url <substr>."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_url_handles_local_ipv6_zero_file_and_search() {
+        assert_eq!(normalize_url("[::1]:3000"), "http://[::1]:3000");
+        assert_eq!(normalize_url("[::1]:8080/api"), "http://[::1]:8080/api");
+        assert_eq!(normalize_url("0.0.0.0:3000"), "http://0.0.0.0:3000");
+        assert_eq!(normalize_url("Localhost:5173"), "http://Localhost:5173");
+        assert_eq!(normalize_url("LOCALHOST/test"), "http://LOCALHOST/test");
+        assert_eq!(normalize_url("file:///tmp/index.html"), "file:///tmp/index.html");
+        assert_eq!(normalize_url("FILE:///tmp/index.html"), "file:///tmp/index.html");
+        assert_eq!(normalize_url("about:blank"), "about:blank");
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+        assert_eq!(
+            normalize_url("rust webkit"),
+            "https://www.google.com/search?q=rust+webkit"
+        );
+    }
 }

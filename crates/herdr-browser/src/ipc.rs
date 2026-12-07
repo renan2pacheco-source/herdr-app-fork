@@ -89,6 +89,14 @@ pub fn bind_listener() -> Result<UnixListener> {
 }
 
 pub fn send_rpc(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    send_rpc_with_timeout(method, params, Duration::from_secs(10))
+}
+
+pub fn send_rpc_with_timeout(
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).or_else(|_| {
         spawn_daemon().map_err(std::io::Error::other)?;
@@ -100,7 +108,7 @@ pub fn send_rpc(method: &str, params: serde_json::Value) -> Result<serde_json::V
         }
         UnixStream::connect(&path)
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(timeout))?;
     let req = RpcRequest {
         id: 1,
         method: method.to_owned(),

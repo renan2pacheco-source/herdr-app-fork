@@ -1,6 +1,6 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { exec, props, theme } from "herdr";
+import { checking, exec, nextCommand, panes, props, run, theme } from "herdr";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -26,6 +26,8 @@ export default class HerdrBrowser extends View {
     this.statusMsg = null;
     this.error = null;
     this.lastSyncedUrl = "";
+    this.lastServerActiveId = null;
+    this.urlEditing = false;
 
     this.menuOpen = false;
     this.submenu = null; // "viewport" | "appearance" | null
@@ -51,7 +53,12 @@ export default class HerdrBrowser extends View {
     this.pointerDownPt = null;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
-    this.urlInput.on("submit", (_e, cx) => this.navigate(this.urlInput.value(), cx));
+    this.urlInput.on("focus", () => { this.urlEditing = true; });
+    this.urlInput.on("blur", () => { this.urlEditing = false; });
+    this.urlInput.on("submit", (_e, cx) => {
+      this.urlEditing = false;
+      this.navigate(this.urlInput.value(), cx);
+    });
 
     this.findInput = InputState.new({ value: "", placeholder: "Localizar na página…" });
     this.findInput.on("submit", (_e, cx) => this.runFind(true, cx));
@@ -79,6 +86,38 @@ export default class HerdrBrowser extends View {
     this.lastTabsSig = "";
     this.boot(initialUrl, cx);
     this.startPolling(cx);
+    if (!checking?.()) {
+      this.listenCommands(cx);
+    }
+  }
+
+  listenCommands(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand().catch(() => null);
+        if (!cmd || this.closed) break;
+        if (cmd === "focus") {
+          const myPaneId = props()?.pane;
+          const me = (panes?.() || []).find((p) => (myPaneId ? p.pane === myPaneId : p.mod === "herdr-browser"));
+          if (me) {
+            run("tab.select", { id: me.tab });
+            run("pane.focus", { pane: me.pane });
+          }
+          this.viewportFocus.focus();
+          const list = await this.rpc(["tabs"]).catch(() => null);
+          if (Array.isArray(list)) {
+            this.tabs = list;
+            const serverActive = list.find((t) => t.active)?.id;
+            if (serverActive) {
+              this.activeTabId = serverActive;
+              this.lastServerActiveId = serverActive;
+            }
+            this.syncUrlFromActive(cx, true);
+          }
+          cx.notify();
+        }
+      }
+    });
   }
 
   async rpc(cmdArgs) {
@@ -142,16 +181,18 @@ export default class HerdrBrowser extends View {
         }
         if (Array.isArray(list) && list.length > 0) {
           this.tabs = list;
-          this.activeTabId = list[list.length - 1].id;
+          this.activeTabId = list.find((t) => t.active)?.id || list[list.length - 1].id;
+          this.lastServerActiveId = this.activeTabId;
         } else {
           const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
           const tab = await this.rpc(["open", startUrl, "--profile", this.profileId]);
           if (tab) {
             this.tabs = [tab];
             this.activeTabId = tab.id;
+            this.lastServerActiveId = tab.id;
           }
         }
-        this.syncUrlFromActive(cx);
+        this.syncUrlFromActive(cx, true);
       } catch (err) {
         this.error = `Erro ao iniciar herdr-browser: ${String(err)}`;
       }
@@ -177,11 +218,19 @@ export default class HerdrBrowser extends View {
           if (checkTabs) {
             const list = await this.rpc(["tabs"]);
             if (Array.isArray(list)) {
-              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.width}x${t.height}|${t.zoom}`).join(";");
+              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.zoom}`).join(";");
               if (sig !== this.lastTabsSig) {
                 this.lastTabsSig = sig;
                 this.tabs = list;
-                this.syncUrlFromActive(cx);
+                const serverActive = list.find((t) => t.active)?.id || null;
+                const tabChanged = Boolean(serverActive && serverActive !== this.lastServerActiveId);
+                if (tabChanged) {
+                  this.lastServerActiveId = serverActive;
+                  this.activeTabId = serverActive;
+                } else if (this.activeTabId && !list.some((t) => t.id === this.activeTabId)) {
+                  this.activeTabId = serverActive || list[list.length - 1]?.id || null;
+                }
+                this.syncUrlFromActive(cx, tabChanged);
                 cx.notify();
               }
             }
@@ -230,13 +279,22 @@ export default class HerdrBrowser extends View {
     return this.tabs.find((t) => t.id === this.activeTabId) || this.tabs[0] || null;
   }
 
-  syncUrlFromActive(cx) {
+  syncUrlFromActive(cx, force = false) {
     const tab = this.activeTab();
-    if (tab && tab.url && tab.url !== this.lastSyncedUrl) {
+    if (tab && tab.url && (force || (!this.urlEditing && tab.url !== this.lastSyncedUrl))) {
       this.lastSyncedUrl = tab.url;
       this.urlInput.set_value(tab.url);
       this.zoom = tab.zoom || 1.0;
     }
+  }
+
+  switchTab(tabId, cx) {
+    this.activeTabId = tabId;
+    this.lastServerActiveId = tabId;
+    this.urlEditing = false;
+    this.syncUrlFromActive(cx, true);
+    cx.notify();
+    this.rpc(["switch", tabId]).catch(() => {});
   }
 
   navigate(url, cx) {
@@ -269,7 +327,9 @@ export default class HerdrBrowser extends View {
         if (created) {
           this.tabs.push(created);
           this.activeTabId = created.id;
-          this.syncUrlFromActive(cx);
+          this.lastServerActiveId = created.id;
+          this.urlEditing = false;
+          this.syncUrlFromActive(cx, true);
         }
       } catch (err) {
         this.error = String(err);
@@ -283,7 +343,11 @@ export default class HerdrBrowser extends View {
       await this.rpc(["close", tabId]).catch(() => {});
       this.tabs = this.tabs.filter((t) => t.id !== tabId);
       if (this.activeTabId === tabId) {
-        this.activeTabId = this.tabs[0]?.id || null;
+        const nextId = this.tabs[this.tabs.length - 1]?.id || null;
+        this.activeTabId = nextId;
+        this.lastServerActiveId = nextId;
+        this.urlEditing = false;
+        this.syncUrlFromActive(cx, true);
       }
       cx.notify();
     });
@@ -667,31 +731,87 @@ export default class HerdrBrowser extends View {
     });
   }
 
+  handleGlobalKey(event, cx) {
+    const mod = event.modifiers || {};
+    const ctrlOrCmd = Boolean(mod.control || mod.platform);
+    const key = String(event.key || "").toLowerCase();
+    if (ctrlOrCmd && key === "l") {
+      this.urlEditing = true;
+      this.urlInput.focus();
+      const len = this.urlInput.value().length;
+      if (len > 0) this.urlInput.set_selected_range({ start: 0, end: len });
+      cx.stop_propagation?.();
+      cx.notify();
+      return true;
+    }
+    if (ctrlOrCmd && key === "t") {
+      this.newTab(cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (ctrlOrCmd && key === "w") {
+      const tab = this.activeTab();
+      if (tab) this.closeTab(tab.id, cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (ctrlOrCmd && mod.shift && key === "r") {
+      this.tabAction("reload", ["--hard"], cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (ctrlOrCmd && !mod.shift && key === "r") {
+      this.tabAction("reload", [], cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (mod.alt && key === "left") {
+      if (this.activeTab()?.can_go_back) this.tabAction("back", [], cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (mod.alt && key === "right") {
+      if (this.activeTab()?.can_go_forward) this.tabAction("forward", [], cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (ctrlOrCmd && key === "f") {
+      this.findOpen = true;
+      this.findInput.focus();
+      cx.stop_propagation?.();
+      cx.notify();
+      return true;
+    }
+    if (ctrlOrCmd && key === "h") {
+      this.openModal("history", cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (ctrlOrCmd && mod.shift && key === "c") {
+      this.startPick(cx);
+      cx.stop_propagation?.();
+      return true;
+    }
+    if (key === "escape") {
+      if (this.menuOpen) { this.menuOpen = false; this.submenu = null; cx.stop_propagation?.(); cx.notify(); return true; }
+      if (this.modal) { this.modal = null; cx.stop_propagation?.(); cx.notify(); return true; }
+      if (this.findOpen) { this.clearFind(cx); cx.stop_propagation?.(); return true; }
+      if (this.drawMode) { this.drawMode = false; this.strokes = []; cx.stop_propagation?.(); cx.notify(); return true; }
+    }
+    return false;
+  }
+
   handleViewportKey(event, cx) {
     const mod = event.modifiers || {};
     const ctrlOrCmd = Boolean(mod.control || mod.platform);
-    if (ctrlOrCmd && event.key === "f") {
-      this.findOpen = true;
-      cx.notify();
+    const key = String(event.key || "").toLowerCase();
+    if (
+      (ctrlOrCmd && ["l", "t", "w", "r", "f", "h"].includes(key))
+      || (ctrlOrCmd && mod.shift && key === "c")
+      || (mod.alt && (key === "left" || key === "right"))
+      || (key === "escape" && (this.menuOpen || this.modal || this.findOpen || this.drawMode))
+    ) {
       return;
-    }
-    if (ctrlOrCmd && event.key === "h") {
-      this.openModal("history", cx);
-      return;
-    }
-    if (ctrlOrCmd && mod.shift && event.key === "r") {
-      this.tabAction("reload", ["--hard"], cx);
-      return;
-    }
-    if (ctrlOrCmd && mod.shift && event.key === "c") {
-      this.startPick(cx);
-      return;
-    }
-    if (event.key === "escape") {
-      if (this.menuOpen) { this.menuOpen = false; this.submenu = null; cx.notify(); return; }
-      if (this.modal) { this.modal = null; cx.notify(); return; }
-      if (this.findOpen) { this.clearFind(cx); return; }
-      if (this.drawMode) { this.drawMode = false; this.strokes = []; cx.notify(); return; }
     }
     const tab = this.activeTab();
     if (!tab || this.modal || this.menuOpen || this.drawMode) return;
@@ -740,14 +860,18 @@ export default class HerdrBrowser extends View {
     this.closed = true;
   }
 
-  iconBtn(id, icon, tooltip, onClick, t, active = false) {
+  iconBtn(id, icon, tooltip, onClick, t, active = false, disabled = false) {
     return Button.new(id)
       .h(28).w(28).rounded(6)
       .bg(active ? t.solid : t.raised)
+      .disabled(Boolean(disabled))
+      .opacity(disabled ? 0.38 : 1)
       .flex().items_center().justify_center()
       .tooltip(tooltip)
-      .on_click(onClick)
-      .child(uiIcon(icon, active ? t.solid_foreground : t.foreground, 14));
+      .on_click((e, cx) => {
+        if (!disabled) onClick(e, cx);
+      })
+      .child(uiIcon(icon, active ? t.solid_foreground : (disabled ? t.muted : t.foreground), 14));
   }
 
   menuRow(id, icon, label, rightText, onClick, t) {
@@ -764,7 +888,8 @@ export default class HerdrBrowser extends View {
     const tab = this.activeTab();
     const currentProfile = this.profiles.find((p) => p.id === this.profileId)?.name || "Padrão";
 
-    return v_flex().size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
+    return v_flex().id("browser-root").size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
+      .on_key_down((event, cx) => { this.handleGlobalKey(event, cx); })
       // Tab strip
       .child(h_flex().h(34).px(8).gap(4).items_center().bg(t.background).border_b_1().border_color(t.border)
         .children(this.tabs.map((item) => {
@@ -773,11 +898,9 @@ export default class HerdrBrowser extends View {
             .bg(isActive ? t.surface : t.background)
             .border_1().border_color(isActive ? t.border : "#00000000")
             .on_click((_e, cx) => {
-              this.activeTabId = item.id;
-              this.syncUrlFromActive(cx);
-              cx.notify();
+              this.switchTab(item.id, cx);
             })
-            .child(uiIcon("globe", isActive ? t.foreground : t.muted, 12))
+            .child(uiIcon("globe", item.is_loading ? t.working : (isActive ? t.foreground : t.muted), 12))
             .child(div().max_w(140).truncate().text_size(11.5).child(item.title || item.url || "Nova aba"))
             .child(div().id(`close-${item.id}`).p(2).rounded(4).hover((s) => s.bg(t.raised))
               .on_click((_e, cx) => {
@@ -786,18 +909,21 @@ export default class HerdrBrowser extends View {
               })
               .child(uiIcon("x", t.muted, 11)));
         }))
-        .child(this.iconBtn("browser-new-tab", "plus", "Nova aba", (_e, cx) => this.newTab(cx), t))
+        .child(this.iconBtn("browser-new-tab", "plus", "Nova aba (Ctrl+T)", (_e, cx) => this.newTab(cx), t))
         .child(div().flex_1())
         .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(10.5).text_color(t.working).px(6).child(this.statusMsg))))
 
       // Toolbar + URL bar
       .child(h_flex().h(40).px(8).gap(6).items_center().bg(t.surface).border_b_1().border_color(t.border)
-        .child(this.iconBtn("nav-back", "arrow-left", "Voltar", (_e, cx) => this.tabAction("back", [], cx), t))
-        .child(this.iconBtn("nav-fwd", "arrow-right", "Avançar", (_e, cx) => this.tabAction("forward", [], cx), t))
-        .child(this.iconBtn("nav-reload", "rotate-cw", "Recarregar", (_e, cx) => this.tabAction("reload", [], cx), t))
+        .child(this.iconBtn("nav-back", "arrow-left", "Voltar (Alt+Left)", (_e, cx) => this.tabAction("back", [], cx), t, false, !tab?.can_go_back))
+        .child(this.iconBtn("nav-fwd", "arrow-right", "Avançar (Alt+Right)", (_e, cx) => this.tabAction("forward", [], cx), t, false, !tab?.can_go_forward))
+        .child(tab?.is_loading
+          ? this.iconBtn("nav-stop", "x", "Parar", (_e, cx) => this.tabAction("stop", [], cx), t)
+          : this.iconBtn("nav-reload", "rotate-cw", "Recarregar (Ctrl+R)", (_e, cx) => this.tabAction("reload", [], cx), t))
         .child(h_flex().flex_1().min_w(0).h(30).px(10).gap(6).items_center().rounded(8).bg(t.background).border_1().border_color(t.input)
-          .child(uiIcon(tab?.url?.startsWith("https://") ? "lock" : "globe", t.muted, 13))
-          .child(Input.new(this.urlInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+          .child(uiIcon(tab?.url?.startsWith("https://") ? "lock" : "globe", tab?.is_loading ? t.working : t.muted, 13))
+          .child(Input.new(this.urlInput).flex_1().h_full().text_size(12).text_color(t.foreground))
+          .when(Boolean(tab?.is_loading), (el) => el.child(div().text_size(10.5).text_color(t.working).child("Carregando…"))))
         .when(Boolean(this.pendingPassword && this.pendingPassword.tab_id === tab?.id), (el) => el.child(
           h_flex().items_center().gap(4)
             .child(div().text_size(10).text_color(t.muted).child("Salvar senha enviada?"))

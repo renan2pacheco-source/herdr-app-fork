@@ -4066,16 +4066,18 @@ impl AppWindow {
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             "file.open" => {
                 let Some(path) = Self::arg(a, "path") else { return self.fail("file.open needs path") };
+                let Some(focus) = Self::focus(a) else { return self.fail("file.open focus is true or false") };
                 let line = a.get("line").and_then(Value::as_u64);
                 let title = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("Files");
                 let props = match line {
                     Some(l) => json!({ "file": path, "line": l }),
                     None => json!({ "file": path }),
                 };
-                let r = self.new_mod_tab(Self::owned(a, "space"), title, "files".into(), props, true);
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "files".into(), props, focus);
                 self.answer(r);
             }
             "file.diff" => {
+                let Some(focus) = Self::focus(a) else { return self.fail("file.diff focus is true or false") };
                 let path = Self::arg(a, "path");
                 let title = path
                     .and_then(|p| p.rsplit(['/', '\\']).next())
@@ -4085,11 +4087,12 @@ impl AppWindow {
                     Some(p) => json!({ "file": p }),
                     None => json!({}),
                 };
-                let r = self.new_mod_tab(Self::owned(a, "space"), title, "changes".into(), props, true);
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "changes".into(), props, focus);
                 self.answer(r);
             }
             "file.open_changed" => {
-                let r = self.new_mod_tab(Self::owned(a, "space"), "Changes", "changes".into(), json!({}), true);
+                let Some(focus) = Self::focus(a) else { return self.fail("file.open_changed focus is true or false") };
+                let r = self.new_mod_tab(Self::owned(a, "space"), "Changes", "changes".into(), json!({}), focus);
                 self.answer(r);
             }
             // Hiding apps is macOS's (bound natively there).
@@ -8598,6 +8601,45 @@ export default class TestSettings extends Settings {
         let shown_now = new_tab(json!({ "space": "s2", "mod": "board" }), cx);
         let tab = shown_now["tab"].as_str().unwrap().to_owned();
         assert_eq!(shown(cx), ("s2".into(), tab));
+
+        // `file.open`, `file.diff`, and `file.open_changed` honor `focus` too.
+        let run_cmd = |cmd: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.run_as(cmd, args, false, window, cx)
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            for mod_name in ["files", "changes"] {
+                let folder = crate::mods::app_dir().join("mods").join(mod_name);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+                std::fs::write(folder.join("main.js"), "export default () => null;").unwrap();
+            }
+            this.sync_folders(window, cx);
+            this.model.active = Some("s1".into());
+            this.model.select_tab("a");
+            this.sync(window, cx);
+        }));
+        assert_eq!(shown(cx), ("s1".into(), "a".into()));
+
+        for (cmd, args) in [
+            ("file.open", json!({ "path": "src/main.rs", "space": "s2", "focus": false })),
+            ("file.diff", json!({ "path": "src/main.rs", "space": "s2", "focus": false })),
+            ("file.open_changed", json!({ "space": "s2", "focus": false })),
+        ] {
+            let reply = run_cmd(cmd, args, cx);
+            assert_eq!(reply["space"], "s2", "{cmd}: {reply}");
+            assert_eq!(shown(cx), ("s1".into(), "a".into()), "{cmd} with focus: false keeps shown tab");
+            let bad = run_cmd(cmd, json!({ "path": "src/main.rs", "focus": "false" }), cx);
+            if cmd != "file.open_changed" {
+                assert!(bad["error"].as_str().is_some_and(|e| e.contains("true or false")), "{cmd}: {bad}");
+            }
+        }
+        let bad_changed = run_cmd("file.open_changed", json!({ "focus": "false" }), cx);
+        assert!(bad_changed["error"].as_str().is_some_and(|e| e.contains("true or false")), "{bad_changed}");
+
+        let focused = run_cmd("file.open", json!({ "path": "src/lib.rs", "space": "s2" }), cx);
+        let focused_tab = focused["tab"].as_str().unwrap().to_owned();
+        assert_eq!(shown(cx), ("s2".into(), focused_tab));
     }
 
     #[test]
