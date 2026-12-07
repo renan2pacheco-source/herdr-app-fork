@@ -304,11 +304,16 @@ export class SpaceList {
         exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
       );
       if (r.code !== 0 || common.code !== 0) {
-        // Only git's own "no" is remembered as no repo; anything else is asked again.
-        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+        // Outside a repo both reads fail with 128 (stderr wording is localized,
+        // so the exit codes are the reliable signal); a single failed read that
+        // says so is also remembered. Anything else is asked again later.
+        const notRepo = (r.code === 128 && common.code === 128)
+          || /not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr);
+        if (notRepo) this.git[key] = null;
+        else {
           this.unsure.add(key);
           this.git[key] ??= null;
-        } else this.git[key] = null;
+        }
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.

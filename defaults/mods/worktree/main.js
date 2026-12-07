@@ -73,7 +73,7 @@ function spaceOf(path, all, on, spaceList, paneList) {
 
 async function git(cwd, args, on, timeout) {
   const r = await exec("git", args, { cwd, on, ...(timeout === undefined ? {} : { timeout }) });
-  return { ok: r.code === 0, out: (r.stdout ?? "").trim(), err: (r.stderr ?? r.stdout ?? "").trim() };
+  return { ok: r.code === 0, code: r.code, out: (r.stdout ?? "").trim(), err: (r.stderr ?? r.stdout ?? "").trim() };
 }
 
 // The submodule repos git keeps for a checkout (nested ones too, checked out
@@ -120,7 +120,8 @@ async function repoOf(folder, on) {
     git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on),
   ]);
   if (!top.ok) {
-    if (/^fatal: not a git repository\b/i.test(top.err)) return null;
+    // Outside a repo both reads fail with 128 (stderr wording is localized).
+    if ((top.code === 128 && common.code === 128) || /^fatal: not a git repository\b/i.test(top.err)) return null;
     throw new Error(top.err || "git rev-parse --show-toplevel failed.");
   }
   if (!common.ok) throw new Error(common.err || "git rev-parse --git-common-dir failed.");
