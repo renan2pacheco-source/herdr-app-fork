@@ -6,6 +6,47 @@ function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
 }
 
+function normalizeBrowserUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "https://www.google.com";
+  const lower = s.toLowerCase();
+  if (
+    lower.startsWith("about:")
+    || lower.startsWith("data:")
+    || lower.startsWith("javascript:")
+    || lower.startsWith("blob:")
+  ) {
+    return s;
+  }
+  if (lower.startsWith("file://")) return `file://${s.slice(7)}`;
+  if (lower.startsWith("file:/")) return `file:///${s.slice(6).replace(/^\/+/, "")}`;
+  if (s.includes("://")) return s;
+  const authority = s.split("/")[0] || s;
+  const hostOnly = authority.startsWith("[")
+    ? (authority.split("]")[0] || authority).replace(/^\[/, "")
+    : (authority.split(":")[0] || authority);
+  const hostLower = hostOnly.toLowerCase();
+  if (
+    hostLower === "localhost"
+    || hostLower.endsWith(".localhost")
+    || hostLower === "127.0.0.1"
+    || hostLower.startsWith("127.")
+    || hostLower === "0.0.0.0"
+    || hostLower === "::1"
+    || authority === "::1"
+    || hostLower.startsWith("192.168.")
+    || hostLower.startsWith("10.")
+    || hostLower.endsWith(".local")
+    || hostLower.includes(".ts.net")
+  ) {
+    return `http://${s}`;
+  }
+  if (s.includes(" ") || (!authority.includes(".") && !authority.includes(":"))) {
+    return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
+  }
+  return `https://${s}`;
+}
+
 const VIEWPORT_PRESETS = [
   { id: "desktop", label: "Desktop (1280×800)", w: 1280, h: 800, mobile: false },
   { id: "wide", label: "Desktop Largo (1440×900)", w: 1440, h: 900, mobile: false },
@@ -50,7 +91,9 @@ export default class HerdrBrowser extends View {
     this.viewportFocus = cx.focus_handle();
     this.pickingElement = false;
     this.lastMouseMoveAt = 0;
+    this.pointerDownInViewport = false;
     this.pointerDownPt = null;
+    this.pointerDragged = false;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
     this.urlInput.on("focus", () => { this.urlEditing = true; });
@@ -78,6 +121,10 @@ export default class HerdrBrowser extends View {
     this.lastViewportSync = "";
     this.browserBin = null;
     this.scrollPending = null;
+    this.scrollTimerScheduled = false;
+    this.scrollInFlight = false;
+    this.moveInFlight = false;
+    this.inputChain = Promise.resolve();
     this.closed = false;
 
     const initialUrl = props()?.url || "https://www.google.com";
@@ -104,7 +151,7 @@ export default class HerdrBrowser extends View {
             run("pane.focus", { pane: me.pane });
           }
           this.viewportFocus.focus();
-          const list = await this.rpc(["tabs"]).catch(() => null);
+          const list = await this.fastRpc("tab.list", {}, ["tabs"]).catch(() => null);
           if (Array.isArray(list)) {
             this.tabs = list;
             const serverActive = list.find((t) => t.active)?.id;
@@ -144,16 +191,75 @@ export default class HerdrBrowser extends View {
     return res.stdout ? JSON.parse(res.stdout) : null;
   }
 
+  async fastRpc(method, params, cliFallbackArgs) {
+    if (typeof globalThis.__herdrBrowserRpc === "function") {
+      try {
+        return await globalThis.__herdrBrowserRpc(method, params || {});
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        if (!msg.includes("daemon_not_running") || !cliFallbackArgs) {
+          throw err;
+        }
+      }
+    }
+    if (!cliFallbackArgs) {
+      throw new Error("daemon_not_running");
+    }
+    return this.rpc(cliFallbackArgs);
+  }
+
+  enqueueInput(fn) {
+    const next = this.inputChain.then(fn, fn);
+    this.inputChain = next.catch(() => {});
+    return next;
+  }
+
+  sendMouse(kind, pt, button, tabId) {
+    const x = Math.round(pt.x);
+    const y = Math.round(pt.y);
+    const b = button ?? 0;
+    return this.enqueueInput(() =>
+      this.fastRpc(
+        "page.mouse",
+        { tab_id: tabId, kind, x, y, button: b },
+        ["mouse", kind, String(x), String(y), "--button", String(b), "--tab", tabId],
+      )
+    ).catch(() => {});
+  }
+
+  async sendMouseMove(pt, tabId) {
+    if (this.moveInFlight) return;
+    this.moveInFlight = true;
+    const x = Math.round(pt.x);
+    const y = Math.round(pt.y);
+    try {
+      await this.enqueueInput(() =>
+        this.fastRpc(
+          "page.mouse",
+          { tab_id: tabId, kind: "move", x, y, button: 0 },
+          ["mouse", "move", String(x), String(y), "--tab", tabId],
+        )
+      );
+    } catch {
+      // Ignore transient mouse move RPC errors
+    } finally {
+      this.moveInFlight = false;
+    }
+  }
+
+  sendKey(kind, key, tabId) {
+    return this.enqueueInput(() =>
+      this.fastRpc(
+        "page.key",
+        { tab_id: tabId, kind, key, mods: 0 },
+        ["key", kind, key, "--tab", tabId],
+      )
+    ).catch(() => {});
+  }
+
   queueScroll(x, y, dx, dy, tabId, cx) {
     if (!this.scrollPending) {
       this.scrollPending = { x, y, dx, dy, tabId };
-      cx.timer.after(20, () => {
-        const s = this.scrollPending;
-        this.scrollPending = null;
-        if (s && (s.dx !== 0 || s.dy !== 0)) {
-          this.sendInput(["scroll", String(s.x), String(s.y), String(s.dx), String(s.dy), "--tab", s.tabId]);
-        }
-      });
     } else {
       this.scrollPending.x = x;
       this.scrollPending.y = y;
@@ -161,15 +267,43 @@ export default class HerdrBrowser extends View {
       this.scrollPending.dy += dy;
       this.scrollPending.tabId = tabId;
     }
+    if (!this.scrollTimerScheduled && !this.scrollInFlight) {
+      this.scrollTimerScheduled = true;
+      cx.timer.after(16, () => {
+        this.flushScroll().catch(() => {});
+      });
+    }
+  }
+
+  async flushScroll() {
+    this.scrollTimerScheduled = false;
+    if (this.scrollInFlight || this.closed) return;
+    while (this.scrollPending && !this.closed) {
+      const s = this.scrollPending;
+      this.scrollPending = null;
+      if (s.dx === 0 && s.dy === 0) continue;
+      this.scrollInFlight = true;
+      try {
+        await this.fastRpc(
+          "page.scroll",
+          { tab_id: s.tabId, x: s.x, y: s.y, dx: s.dx, dy: s.dy },
+          ["scroll", String(s.x), String(s.y), String(s.dx), String(s.dy), "--tab", s.tabId],
+        );
+      } catch {
+        // Ignore transient scroll RPC errors
+      } finally {
+        this.scrollInFlight = false;
+      }
+    }
   }
 
   boot(initialUrl, cx) {
     cx.spawn(async (cx) => {
       try {
         const [cfg, profs, list] = await Promise.all([
-          this.rpc(["settings"]).catch(() => null),
-          this.rpc(["profile", "list"]).catch(() => null),
-          this.rpc(["tabs"]),
+          this.fastRpc("settings.get", {}, ["settings"]).catch(() => null),
+          this.fastRpc("profile.list", {}, ["profile", "list"]).catch(() => null),
+          this.fastRpc("tab.list", {}, ["tabs"]),
         ]);
         if (cfg) {
           this.settings = cfg;
@@ -185,7 +319,11 @@ export default class HerdrBrowser extends View {
           this.lastServerActiveId = this.activeTabId;
         } else {
           const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
-          const tab = await this.rpc(["open", startUrl, "--profile", this.profileId]);
+          const tab = await this.fastRpc(
+            "tab.create",
+            { url: normalizeBrowserUrl(startUrl), profile_id: this.profileId, show: false },
+            ["open", startUrl, "--profile", this.profileId],
+          );
           if (tab) {
             this.tabs = [tab];
             this.activeTabId = tab.id;
@@ -216,7 +354,7 @@ export default class HerdrBrowser extends View {
       cx.spawn(async (cx) => {
         try {
           if (checkTabs) {
-            const list = await this.rpc(["tabs"]);
+            const list = await this.fastRpc("tab.list", {}, ["tabs"]);
             if (Array.isArray(list)) {
               const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.zoom}`).join(";");
               if (sig !== this.lastTabsSig) {
@@ -236,7 +374,7 @@ export default class HerdrBrowser extends View {
             }
           }
           if (checkEvents) {
-            const ev = await this.rpc(["events"]).catch(() => null);
+            const ev = await this.fastRpc("page.poll_events", {}, ["events"]).catch(() => null);
             const tab = this.activeTab();
             const pending = ev?.passwords?.find((p) =>
               p.tab_id === tab?.id && !this.ignoredPasswordEvents.has(`${p.tab_id}:${p.submitted_at}`)
@@ -294,7 +432,7 @@ export default class HerdrBrowser extends View {
     this.urlEditing = false;
     this.syncUrlFromActive(cx, true);
     cx.notify();
-    this.rpc(["switch", tabId]).catch(() => {});
+    this.fastRpc("tab.activate", { tab_id: tabId }, ["switch", tabId]).catch(() => {});
   }
 
   navigate(url, cx) {
@@ -305,13 +443,21 @@ export default class HerdrBrowser extends View {
     cx.spawn(async (cx) => {
       try {
         if (!tab) {
-          const created = await this.rpc(["open", target, "--profile", this.profileId]);
+          const created = await this.fastRpc(
+            "tab.create",
+            { url: normalizeBrowserUrl(target), profile_id: this.profileId, show: false },
+            ["open", target, "--profile", this.profileId],
+          );
           if (created) {
             this.tabs.push(created);
             this.activeTabId = created.id;
           }
         } else {
-          await this.rpc(["goto", target, "--tab", tab.id]);
+          await this.fastRpc(
+            "tab.goto",
+            { tab_id: tab.id, url: normalizeBrowserUrl(target) },
+            ["goto", target, "--tab", tab.id],
+          );
         }
       } catch (err) {
         this.error = String(err);
@@ -323,7 +469,12 @@ export default class HerdrBrowser extends View {
   newTab(cx) {
     cx.spawn(async (cx) => {
       try {
-        const created = await this.rpc(["open", this.settings.home_page || "https://www.google.com", "--profile", this.profileId]);
+        const startUrl = this.settings.home_page || "https://www.google.com";
+        const created = await this.fastRpc(
+          "tab.create",
+          { url: normalizeBrowserUrl(startUrl), profile_id: this.profileId, show: false },
+          ["open", startUrl, "--profile", this.profileId],
+        );
         if (created) {
           this.tabs.push(created);
           this.activeTabId = created.id;
@@ -340,7 +491,7 @@ export default class HerdrBrowser extends View {
 
   closeTab(tabId, cx) {
     cx.spawn(async (cx) => {
-      await this.rpc(["close", tabId]).catch(() => {});
+      await this.fastRpc("tab.close", { tab_id: tabId }, ["close", tabId]).catch(() => {});
       this.tabs = this.tabs.filter((t) => t.id !== tabId);
       if (this.activeTabId === tabId) {
         const nextId = this.tabs[this.tabs.length - 1]?.id || null;
@@ -356,9 +507,29 @@ export default class HerdrBrowser extends View {
   tabAction(cmd, extraArgs = [], cx) {
     const tab = this.activeTab();
     if (!tab) return;
+    const cliArgs = [cmd, "--tab", tab.id, ...extraArgs];
     cx.spawn(async (cx) => {
       try {
-        await this.rpc([cmd, "--tab", tab.id, ...extraArgs]);
+        if (cmd === "back" || cmd === "forward" || cmd === "stop" || cmd === "devtools") {
+          await this.fastRpc(`tab.${cmd}`, { tab_id: tab.id }, cliArgs);
+        } else if (cmd === "reload") {
+          await this.fastRpc("tab.reload", { tab_id: tab.id, hard: extraArgs.includes("--hard") }, cliArgs);
+        } else if (cmd === "zoom") {
+          await this.fastRpc("tab.zoom", { tab_id: tab.id, zoom: Number(extraArgs[0]) || 1.0 }, cliArgs);
+        } else if (cmd === "viewport") {
+          await this.fastRpc(
+            "tab.viewport",
+            {
+              tab_id: tab.id,
+              width: Number(extraArgs[0]) || 1280,
+              height: Number(extraArgs[1]) || 800,
+              mobile: extraArgs.includes("--mobile"),
+            },
+            cliArgs,
+          );
+        } else {
+          await this.rpc(cliArgs);
+        }
       } catch (err) {
         this.error = String(err);
       }
@@ -373,7 +544,7 @@ export default class HerdrBrowser extends View {
     cx.spawn(async (cx) => {
       const args = ["find", q, "--tab", tab.id];
       if (!forward) args.push("--prev");
-      await this.rpc(args).catch(() => {});
+      await this.fastRpc("page.find", { tab_id: tab.id, query: q, forward }, args).catch(() => {});
       cx.notify();
     });
   }
@@ -407,7 +578,11 @@ export default class HerdrBrowser extends View {
       return;
     }
     this.lastViewportSync = key;
-    this.rpc(["viewport", String(w), String(h), "--tab", tab.id]).catch(() => {});
+    this.fastRpc(
+      "tab.viewport",
+      { tab_id: tab.id, width: w, height: h, mobile: false },
+      ["viewport", String(w), String(h), "--tab", tab.id],
+    ).catch(() => {});
   }
 
   openExternal(cx) {
@@ -445,15 +620,11 @@ export default class HerdrBrowser extends View {
     });
   }
 
-  sendInput(args) {
-    this.rpc(args).catch(() => {});
-  }
-
   clearFind(cx) {
     const tab = this.activeTab();
     this.findOpen = false;
     if (tab) {
-      this.rpc(["find", "", "--tab", tab.id]).catch(() => {});
+      this.fastRpc("page.find", { tab_id: tab.id, query: "", forward: true }, ["find", "", "--tab", tab.id]).catch(() => {});
     }
     cx.notify();
   }
@@ -816,7 +987,7 @@ export default class HerdrBrowser extends View {
     const tab = this.activeTab();
     if (!tab || this.modal || this.menuOpen || this.drawMode) return;
     if (!ctrlOrCmd && !mod.alt && event.key_char) {
-      this.sendInput(["key", "text", event.key_char, "--tab", tab.id]);
+      this.sendKey("text", event.key_char, tab.id);
       return;
     }
     const keyMap = {
@@ -837,22 +1008,26 @@ export default class HerdrBrowser extends View {
     };
     const mapped = keyMap[event.key] || event.key;
     if (mapped) {
-      this.sendInput(["key", "down", mapped, "--tab", tab.id]);
+      this.sendKey("down", mapped, tab.id);
     }
   }
 
   mapPointer(event) {
     const tab = this.activeTab();
     const box = this.viewSize;
-    if (!tab || !tab.width || !tab.height || box.width <= 0 || box.height <= 0 || !event.local_position) {
+    if (!tab || !box || box.width <= 0 || box.height <= 0 || !event?.local_position) {
       return null;
     }
-    const scale = Math.min(box.width / tab.width, box.height / tab.height);
-    const left = (box.width - tab.width * scale) / 2;
-    const top = (box.height - tab.height * scale) / 2;
-    const x = Math.round((event.local_position.x - left) / scale);
-    const y = Math.round((event.local_position.y - top) / scale);
-    if (x < 0 || y < 0 || x >= tab.width || y >= tab.height) return null;
+    const tabW = tab.width || 1280;
+    const tabH = tab.height || 800;
+    const lx = Math.max(0, Math.min(box.width, event.local_position.x));
+    const ly = Math.max(0, Math.min(box.height, event.local_position.y));
+    const scale = Math.min(box.width / tabW, box.height / tabH);
+    if (!Number.isFinite(scale) || scale <= 0) return null;
+    const left = (box.width - tabW * scale) / 2;
+    const top = (box.height - tabH * scale) / 2;
+    const x = Math.max(0, Math.min(tabW - 1, Math.round((lx - left) / scale)));
+    const y = Math.max(0, Math.min(tabH - 1, Math.round((ly - top) / scale)));
     return { x, y };
   }
 
@@ -1004,8 +1179,12 @@ export default class HerdrBrowser extends View {
           }
           const pt = this.mapPointer(event);
           if (pt && tab) {
+            this.pointerDownInViewport = true;
             this.pointerDownPt = pt;
-            this.sendInput(["mouse", "down", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+            this.pointerDragged = false;
+            if (this.pickingElement) {
+              this.sendMouse("down", pt, 0, tab.id);
+            }
           }
         })
         .on_mouse_down("right", (event, _cx) => {
@@ -1013,7 +1192,7 @@ export default class HerdrBrowser extends View {
           this.viewportFocus.focus();
           const pt = this.mapPointer(event);
           if (pt && tab) {
-            this.sendInput(["mouse", "down", String(pt.x), String(pt.y), "--button", "2", "--tab", tab.id]);
+            this.sendMouse("click", pt, 2, tab.id);
           }
         })
         .on_window_mouse_move((event, cx) => {
@@ -1022,13 +1201,25 @@ export default class HerdrBrowser extends View {
             cx.notify();
             return;
           }
-          if (!this.drawMode && !this.menuOpen && !this.modal && tab && (this.pickingElement || event.pressed_button === "left")) {
-            const now = Date.now();
-            if (now - this.lastMouseMoveAt >= 80) {
+          if (!this.drawMode && !this.menuOpen && !this.modal && tab) {
+            if (this.pointerDownInViewport && this.pointerDownPt && !this.pointerDragged && !this.pickingElement) {
               const pt = this.mapPointer(event);
-              if (pt) {
-                this.lastMouseMoveAt = now;
-                this.sendInput(["mouse", "move", String(pt.x), String(pt.y), "--tab", tab.id]);
+              if (pt && Math.hypot(pt.x - this.pointerDownPt.x, pt.y - this.pointerDownPt.y) >= 8) {
+                this.pointerDragged = true;
+                this.lastMouseMoveAt = Date.now();
+                this.sendMouse("down", this.pointerDownPt, 0, tab.id);
+                this.sendMouseMove(pt, tab.id);
+              }
+              return;
+            }
+            if (this.pickingElement || (this.pointerDownInViewport && this.pointerDragged)) {
+              const now = Date.now();
+              if (now - this.lastMouseMoveAt >= 80) {
+                const pt = this.mapPointer(event);
+                if (pt) {
+                  this.lastMouseMoveAt = now;
+                  this.sendMouseMove(pt, tab.id);
+                }
               }
             }
           }
@@ -1039,14 +1230,27 @@ export default class HerdrBrowser extends View {
             cx.notify();
             return;
           }
+          if (!this.pointerDownInViewport) {
+            return;
+          }
+          this.pointerDownInViewport = false;
+          const down = this.pointerDownPt;
+          const dragged = this.pointerDragged;
+          this.pointerDownPt = null;
+          this.pointerDragged = false;
           if (!this.drawMode && !this.menuOpen && !this.modal && tab) {
-            const pt = this.mapPointer(event);
-            const down = this.pointerDownPt;
-            this.pointerDownPt = null;
+            const pt = this.mapPointer(event) || down;
             if (pt) {
-              this.sendInput(["mouse", "up", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
-              if (this.pickingElement || (down && Math.hypot(pt.x - down.x, pt.y - down.y) < 8)) {
-                this.sendInput(["mouse", "click", String(pt.x), String(pt.y), "--button", "0", "--tab", tab.id]);
+              if (this.pickingElement) {
+                this.sendMouse("up", pt, 0, tab.id);
+                this.sendMouse("click", pt, 0, tab.id);
+              } else if (dragged || (down && Math.hypot(pt.x - down.x, pt.y - down.y) >= 8)) {
+                if (!dragged && down) {
+                  this.sendMouse("down", down, 0, tab.id);
+                }
+                this.sendMouse("up", pt, 0, tab.id);
+              } else {
+                this.sendMouse("click", pt, 0, tab.id);
               }
             }
           }

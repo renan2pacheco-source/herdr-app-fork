@@ -83,7 +83,7 @@ struct WebKitTab {
 
 #[derive(Clone)]
 struct SignalCtx {
-    base_dir: PathBuf,
+    shm_dir: PathBuf,
     next_id: Rc<Cell<u64>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
     pending_picks: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -94,6 +94,7 @@ struct SignalCtx {
 
 pub struct WebKitEngine {
     base_dir: PathBuf,
+    shm_dir: PathBuf,
     tabs: HashMap<String, WebKitTab>,
     tab_order: Vec<String>,
     active_tab_id: Option<String>,
@@ -117,8 +118,10 @@ impl WebKitEngine {
         }
         gtk::init().context("initializing GTK for WebKitGTK")?;
         secure_private_dir(base_dir)?;
+        let shm_dir = resolve_shm_dir(base_dir);
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
+            shm_dir,
             tabs: HashMap::new(),
             tab_order: Vec::new(),
             active_tab_id: None,
@@ -135,7 +138,7 @@ impl WebKitEngine {
 
     fn signal_ctx(&self) -> SignalCtx {
         SignalCtx {
-            base_dir: self.base_dir.clone(),
+            shm_dir: self.shm_dir.clone(),
             next_id: self.next_id.clone(),
             pending_passwords: self.pending_passwords.clone(),
             pending_picks: self.pending_picks.clone(),
@@ -459,7 +462,9 @@ impl WebKitEngine {
         let state = Rc::new(RefCell::new(TabRuntimeState::new(initial_url)));
         Self::wire_webview_signals(&id, &profile_id, &webview, &state, width, height, ctx);
 
-        let shm_path = ctx.base_dir.join(format!("{id}.bgra"));
+        let shm_path = ctx
+            .shm_dir
+            .join(format!("{}-{id}.bgra", std::process::id()));
         WebKitTab {
             id,
             profile_id,
@@ -984,20 +989,8 @@ impl BrowserEngine for WebKitEngine {
     fn mouse_event(&mut self, tab_id: &str, kind: &str, x: f64, y: f64, button: u32) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
-        let js = match kind {
-            "click" => format!(
-                "(() => {{ const el = document.elementFromPoint({x}, {y}); if (!el) return; if (window.__herdrPickerActive) {{ el.dispatchEvent(new MouseEvent('click', {{ clientX: {x}, clientY: {y}, button: {button}, bubbles: true, cancelable: true }})); }} else {{ el.focus?.(); el.click(); }} }})()"
-            ),
-            "move" => format!(
-                "document.elementFromPoint({x}, {y})?.dispatchEvent(new MouseEvent('mousemove', {{ clientX: {x}, clientY: {y}, bubbles: true }}))"
-            ),
-            "down" => format!(
-                "(() => {{ const el = document.elementFromPoint({x}, {y}); if (el) {{ el.focus?.(); el.dispatchEvent(new MouseEvent('mousedown', {{ clientX: {x}, clientY: {y}, button: {button}, bubbles: true }})); }} }})()"
-            ),
-            "up" => format!(
-                "document.elementFromPoint({x}, {y})?.dispatchEvent(new MouseEvent('mouseup', {{ clientX: {x}, clientY: {y}, button: {button}, bubbles: true }}))"
-            ),
-            _ => return Ok(()),
+        let Some(js) = build_mouse_event_js(kind, x, y, tab.webview.zoom_level(), button) else {
+            return Ok(());
         };
         tab.webview
             .evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
@@ -1007,9 +1000,9 @@ impl BrowserEngine for WebKitEngine {
     fn scroll_event(&mut self, tab_id: &str, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
-        let js = format!(
-            "(() => {{ let el = document.elementFromPoint({x}, {y}); while (el && el !== document.body && el !== document.documentElement) {{ if (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) {{ const prevY = el.scrollTop, prevX = el.scrollLeft; el.scrollBy({dx}, {dy}); if (el.scrollTop !== prevY || el.scrollLeft !== prevX) return; }} el = el.parentElement; }} window.scrollBy({dx}, {dy}); }})()"
-        );
+        let Some(js) = build_scroll_event_js(x, y, dx, dy, tab.webview.zoom_level()) else {
+            return Ok(());
+        };
         tab.webview
             .evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
         Ok(())
@@ -1017,15 +1010,8 @@ impl BrowserEngine for WebKitEngine {
 
     fn key_event(&mut self, tab_id: &str, kind: &str, key: &str, _mods: u32) -> Result<()> {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
-        let escaped = serde_json::to_string(key)?;
-        let js = match kind {
-            "text" => format!(
-                "(() => {{ const el = document.activeElement; if (el && 'value' in el) {{ const s = el.selectionStart ?? el.value.length; const e = el.selectionEnd ?? s; el.value = el.value.slice(0, s) + {escaped} + el.value.slice(e); el.selectionStart = el.selectionEnd = s + {escaped}.length; el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if (el?.isContentEditable) {{ document.execCommand('insertText', false, {escaped}); }} }})()"
-            ),
-            "down" | "press" => format!(
-                "(() => {{ const el = document.activeElement || document.body; el.dispatchEvent(new KeyboardEvent('keydown', {{ key: {escaped}, bubbles: true, cancelable: true }})); if ({escaped} === 'Backspace' && el && 'value' in el) {{ const s = el.selectionStart ?? el.value.length; const e = el.selectionEnd ?? s; if (s !== e) {{ el.value = el.value.slice(0, s) + el.value.slice(e); el.selectionStart = el.selectionEnd = s; }} else if (s > 0) {{ el.value = el.value.slice(0, s - 1) + el.value.slice(s); el.selectionStart = el.selectionEnd = s - 1; }} el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if ({escaped} === 'Delete' && el && 'value' in el) {{ const s = el.selectionStart ?? el.value.length; const e = el.selectionEnd ?? s; if (s !== e) {{ el.value = el.value.slice(0, s) + el.value.slice(e); el.selectionStart = el.selectionEnd = s; }} else if (s < el.value.length) {{ el.value = el.value.slice(0, s) + el.value.slice(s + 1); el.selectionStart = el.selectionEnd = s; }} el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if ({escaped} === 'Enter' && el?.form) {{ el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); }} }})()"
-            ),
-            _ => return Ok(()),
+        let Some(js) = build_key_event_js(kind, key)? else {
+            return Ok(());
         };
         tab.webview
             .evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |_| {});
@@ -1038,6 +1024,181 @@ impl BrowserEngine for WebKitEngine {
         }
         self.flush_pending_tabs();
     }
+}
+
+const DEEP_ELEMENT_FROM_POINT_JS: &str = r#"
+const deepElementFromPoint = (x, y) => {
+  let doc = document;
+  let cx = x;
+  let cy = y;
+  let el = doc.elementFromPoint(cx, cy);
+  for (let i = 0; i < 32 && el; i++) {
+    if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+      const sub = el.shadowRoot.elementFromPoint(cx, cy);
+      if (sub && sub !== el) {
+        el = sub;
+        continue;
+      }
+    }
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      try {
+        const subDoc = el.contentDocument;
+        if (subDoc && typeof subDoc.elementFromPoint === 'function') {
+          const rect = el.getBoundingClientRect();
+          const ix = cx - rect.left - (el.clientLeft || 0);
+          const iy = cy - rect.top - (el.clientTop || 0);
+          const sub = subDoc.elementFromPoint(ix, iy);
+          if (sub) {
+            doc = subDoc;
+            cx = ix;
+            cy = iy;
+            el = sub;
+            continue;
+          }
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+  return el ? { doc, el, x: cx, y: cy } : null;
+};
+"#;
+
+const DEEP_ACTIVE_ELEMENT_JS: &str = r#"
+const deepActiveElement = () => {
+  let doc = document;
+  let el = doc.activeElement;
+  for (let i = 0; i < 32 && el; i++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      try {
+        if (el.contentDocument && el.contentDocument.activeElement) {
+          doc = el.contentDocument;
+          el = doc.activeElement;
+          continue;
+        }
+      } catch (_) {}
+    }
+    break;
+  }
+  return { doc, el };
+};
+const setNativeValue = (el, win, next) => {
+  const prev = el.value;
+  const proto = el instanceof win.HTMLTextAreaElement
+    ? win.HTMLTextAreaElement.prototype
+    : el instanceof win.HTMLInputElement
+    ? win.HTMLInputElement.prototype
+    : Object.getPrototypeOf(el);
+  const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+  if (desc && desc.set) {
+    desc.set.call(el, next);
+  } else {
+    el.value = next;
+  }
+  if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+    el._valueTracker.setValue(prev === next ? '' : String(prev ?? ''));
+  }
+};
+"#;
+
+fn zoom_coords(x: f64, y: f64, zoom: f64) -> Option<(f64, f64, f64)> {
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom.max(0.1)
+    } else {
+        1.0
+    };
+    let cx = x / z;
+    let cy = y / z;
+    (cx.is_finite() && cy.is_finite()).then_some((cx, cy, z))
+}
+
+fn build_mouse_event_js(kind: &str, x: f64, y: f64, zoom: f64, button: u32) -> Option<String> {
+    let (cx, cy, _) = zoom_coords(x, y, zoom)?;
+    let js = match kind {
+        "click" => format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} if (window.__herdrPickerActive) {{ const pe = document.elementFromPoint({cx}, {cy}); if (pe) pe.dispatchEvent(new MouseEvent('click', {{ clientX: {cx}, clientY: {cy}, button: {button}, buttons: 0, bubbles: true, cancelable: true, composed: true, view: window }})); return; }} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const doc = hit.doc; const win = doc.defaultView || window; const hx = hit.x; const hy = hit.y; const target = hit.el.closest?.('a,button,input,select,textarea,label,summary,[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],[role=\"checkbox\"],[role=\"radio\"],[onclick]') || hit.el; const downButtons = {button} === 2 ? 2 : {button} === 1 ? 4 : 1; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hx, clientY: hy, button: {button} }}; if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerover', {{ ...common, buttons: downButtons }})); }} target.dispatchEvent(new win.MouseEvent('mouseover', {{ ...common, buttons: downButtons }})); if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerdown', {{ ...common, buttons: downButtons }})); }} const mdOk = target.dispatchEvent(new win.MouseEvent('mousedown', {{ ...common, buttons: downButtons }})); if (mdOk && doc.activeElement !== target) {{ try {{ target.focus?.({{ preventScroll: true }}); }} catch (_) {{}} }} if (target.isContentEditable && doc.caretRangeFromPoint) {{ try {{ const range = doc.caretRangeFromPoint(hx, hy); if (range) {{ const sel = win.getSelection?.(); sel?.removeAllRanges(); sel?.addRange(range); }} }} catch (_) {{}} }} if (typeof win.PointerEvent === 'function') {{ target.dispatchEvent(new win.PointerEvent('pointerup', {{ ...common, buttons: 0 }})); }} target.dispatchEvent(new win.MouseEvent('mouseup', {{ ...common, buttons: 0 }})); if ({button} === 2) {{ target.dispatchEvent(new win.MouseEvent('contextmenu', {{ ...common, buttons: 0 }})); }} else if ({button} === 1) {{ target.dispatchEvent(new win.MouseEvent('auxclick', {{ ...common, buttons: 0 }})); }} else if (typeof target.click === 'function') {{ target.click(); }} else {{ target.dispatchEvent(new win.MouseEvent('click', {{ ...common, buttons: 0 }})); }} }})()"
+        ),
+        "move" => format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} if (window.__herdrPickerActive) {{ const pe = document.elementFromPoint({cx}, {cy}); if (pe) pe.dispatchEvent(new MouseEvent('mousemove', {{ clientX: {cx}, clientY: {cy}, bubbles: true, cancelable: true, composed: true, view: window }})); return; }} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const win = hit.doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: 0, buttons: 0 }}; if (typeof win.PointerEvent === 'function') {{ hit.el.dispatchEvent(new win.PointerEvent('pointermove', common)); }} hit.el.dispatchEvent(new win.MouseEvent('mousemove', common)); }})()"
+        ),
+        "down" => format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const doc = hit.doc; const win = doc.defaultView || window; const downButtons = {button} === 2 ? 2 : {button} === 1 ? 4 : 1; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: {button}, buttons: downButtons }}; if (typeof win.PointerEvent === 'function') {{ hit.el.dispatchEvent(new win.PointerEvent('pointerdown', common)); }} const mdOk = hit.el.dispatchEvent(new win.MouseEvent('mousedown', common)); if (mdOk) {{ const focusTarget = hit.el.closest?.('a,button,input,select,textarea,label,summary,[tabindex],[contenteditable]') || hit.el; if (doc.activeElement !== focusTarget) {{ try {{ focusTarget.focus?.({{ preventScroll: true }}); }} catch (_) {{}} }} }} if ({button} === 2) {{ hit.el.dispatchEvent(new win.MouseEvent('contextmenu', {{ ...common, buttons: 0 }})); }} }})()"
+        ),
+        "up" => format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) return; const win = hit.doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: hit.x, clientY: hit.y, button: {button}, buttons: 0 }}; if (typeof win.PointerEvent === 'function') {{ hit.el.dispatchEvent(new win.PointerEvent('pointerup', common)); }} hit.el.dispatchEvent(new win.MouseEvent('mouseup', common)); }})()"
+        ),
+        _ => return None,
+    };
+    Some(js)
+}
+
+fn build_scroll_event_js(x: f64, y: f64, dx: f64, dy: f64, zoom: f64) -> Option<String> {
+    let (cx, cy, z) = zoom_coords(x, y, zoom)?;
+    let sdx = dx / z;
+    let sdy = dy / z;
+    if !sdx.is_finite() || !sdy.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} const hit = deepElementFromPoint({cx}, {cy}); if (!hit) {{ window.scrollBy({sdx}, {sdy}); return; }} let cur = hit.el; let curDoc = hit.doc; while (cur) {{ if (cur !== curDoc.documentElement && cur !== curDoc.scrollingElement) {{ const cs = (curDoc.defaultView || window).getComputedStyle?.(cur); const ox = cs?.overflowX; const oy = cs?.overflowY; const canX = (ox === 'auto' || ox === 'scroll' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 1; const canY = (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 1; if (canX || canY) {{ const prevX = cur.scrollLeft; const prevY = cur.scrollTop; cur.scrollBy(canX ? {sdx} : 0, canY ? {sdy} : 0); if (cur.scrollLeft !== prevX || cur.scrollTop !== prevY) return; }} }} if (cur.parentElement) {{ cur = cur.parentElement; continue; }} const root = cur.getRootNode?.(); if (root && root.host) {{ cur = root.host; continue; }} const curWin = curDoc.defaultView; if (curWin) {{ const prevWX = curWin.scrollX; const prevWY = curWin.scrollY; curWin.scrollBy({sdx}, {sdy}); if (curWin.scrollX !== prevWX || curWin.scrollY !== prevWY) return; const frame = curWin.frameElement; if (frame) {{ curDoc = frame.ownerDocument; cur = frame; continue; }} }} break; }} window.scrollBy({sdx}, {sdy}); }})()"
+    ))
+}
+
+fn build_key_event_js(kind: &str, key: &str) -> Result<Option<String>> {
+    let escaped = serde_json::to_string(key)?;
+    let js = match kind {
+        "text" => format!(
+            "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); if (!el) return; const win = doc.defaultView || window; const text = {escaped}; const InputEv = typeof win.InputEvent === 'function' ? win.InputEvent : win.Event; if ('value' in el && !el.isContentEditable && !el.readOnly && !el.disabled) {{ const s = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length; const e = typeof el.selectionEnd === 'number' ? el.selectionEnd : s; const next = el.value.slice(0, s) + text + el.value.slice(e); setNativeValue(el, win, next); try {{ el.selectionStart = el.selectionEnd = s + text.length; }} catch (_) {{}} el.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertText', data: text }})); }} else if (el.isContentEditable) {{ if (!doc.execCommand?.('insertText', false, text)) {{ const sel = win.getSelection?.(); if (sel && sel.rangeCount > 0) {{ const range = sel.getRangeAt(0); range.deleteContents(); const node = doc.createTextNode(text); range.insertNode(node); range.setStartAfter(node); range.collapse(true); sel.removeAllRanges(); sel.addRange(range); }} else {{ el.textContent = (el.textContent || '') + text; }} el.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertText', data: text }})); }} }} }})()"
+        ),
+        "down" | "press" => {
+            let keyup = if kind == "press" {
+                "target.dispatchEvent(new win.KeyboardEvent('keyup', { key: k, bubbles: true, cancelable: true, composed: true, view: win }));"
+            } else {
+                ""
+            };
+            format!(
+                "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; const k = {escaped}; const InputEv = typeof win.InputEvent === 'function' ? win.InputEvent : win.Event; const notCancelled = target.dispatchEvent(new win.KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true, composed: true, view: win }})); if (notCancelled) {{ const editableVal = 'value' in target && !target.isContentEditable && !target.readOnly && !target.disabled; if (k === 'Backspace') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s > 0) {{ setNativeValue(target, win, target.value.slice(0, s - 1) + target.value.slice(s)); try {{ target.selectionStart = target.selectionEnd = s - 1; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentBackward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('delete'); }} }} else if (k === 'Delete') {{ if (editableVal) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; if (s !== e) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} else if (s < target.value.length) {{ setNativeValue(target, win, target.value.slice(0, s) + target.value.slice(s + 1)); try {{ target.selectionStart = target.selectionEnd = s; }} catch (_) {{}} }} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'deleteContentForward', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('forwardDelete'); }} }} else if (k === 'Enter') {{ if (target.tagName === 'TEXTAREA' && !target.readOnly && !target.disabled) {{ const s = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length; const e = typeof target.selectionEnd === 'number' ? target.selectionEnd : s; setNativeValue(target, win, target.value.slice(0, s) + '\\n' + target.value.slice(e)); try {{ target.selectionStart = target.selectionEnd = s + 1; }} catch (_) {{}} target.dispatchEvent(new InputEv('input', {{ bubbles: true, composed: true, inputType: 'insertLineBreak', data: null }})); }} else if (target.isContentEditable) {{ doc.execCommand?.('insertLineBreak'); }} else if (target.form) {{ target.form.requestSubmit ? target.form.requestSubmit() : target.form.submit(); }} }} }} {keyup} }})()"
+            )
+        }
+        "up" => format!(
+            "(() => {{ {DEEP_ACTIVE_ELEMENT_JS} const {{ doc, el }} = deepActiveElement(); const target = el || document.body || document.documentElement; if (!target) return; const win = doc.defaultView || window; target.dispatchEvent(new win.KeyboardEvent('keyup', {{ key: {escaped}, bubbles: true, cancelable: true, composed: true, view: win }})); }})()"
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(js))
+}
+
+#[cfg(unix)]
+fn resolve_shm_dir(fallback_base_dir: &Path) -> PathBuf {
+    resolve_shm_dir_with_root(Path::new("/dev/shm"), unsafe { libc::geteuid() }, fallback_base_dir)
+}
+
+#[cfg(unix)]
+fn resolve_shm_dir_with_root(shm_root: &Path, uid: u32, fallback_base_dir: &Path) -> PathBuf {
+    if !shm_root.is_dir() {
+        return fallback_base_dir.to_path_buf();
+    }
+    let candidate = shm_root.join(format!("herdr-browser-{uid}"));
+    if secure_private_dir(&candidate).is_err() {
+        return fallback_base_dir.to_path_buf();
+    }
+    if tempfile::Builder::new()
+        .prefix(".probe-")
+        .tempfile_in(&candidate)
+        .is_err()
+    {
+        return fallback_base_dir.to_path_buf();
+    }
+    candidate
+}
+
+#[cfg(not(unix))]
+fn resolve_shm_dir(fallback_base_dir: &Path) -> PathBuf {
+    fallback_base_dir.to_path_buf()
 }
 
 pub fn start_picker_script(engine: &mut WebKitEngine, tab_id: &str) -> Result<()> {
@@ -1082,4 +1243,81 @@ fn secure_private_dir(path: &Path) -> Result<()> {
 fn secure_private_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_dir_uses_private_dir_when_writable_and_falls_back_otherwise() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shm_root = tmp.path().join("shm");
+        let fallback = tmp.path().join("fallback");
+        std::fs::create_dir_all(&shm_root).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        let uid = unsafe { libc::geteuid() };
+        let resolved = resolve_shm_dir_with_root(&shm_root, uid, &fallback);
+        assert_eq!(resolved, shm_root.join(format!("herdr-browser-{uid}")));
+        let mode = std::fs::metadata(&resolved).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Missing shm_root falls back to fallback_base_dir without creating it.
+        let missing = tmp.path().join("does-not-exist");
+        assert_eq!(resolve_shm_dir_with_root(&missing, uid, &fallback), fallback);
+        assert!(!missing.exists());
+
+        // Symlinked target inside shm_root is rejected and falls back.
+        let sym_root = tmp.path().join("sym-shm");
+        std::fs::create_dir_all(&sym_root).unwrap();
+        std::os::unix::fs::symlink(&fallback, sym_root.join(format!("herdr-browser-{uid}"))).unwrap();
+        assert_eq!(resolve_shm_dir_with_root(&sym_root, uid, &fallback), fallback);
+
+        // Unwritable shm_root falls back (skip when running as root).
+        if uid != 0 {
+            let ro_root = tmp.path().join("ro-shm");
+            std::fs::create_dir_all(&ro_root).unwrap();
+            std::fs::set_permissions(&ro_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let got = resolve_shm_dir_with_root(&ro_root, uid, &fallback);
+            std::fs::set_permissions(&ro_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(got, fallback);
+        }
+    }
+
+    #[test]
+    fn mouse_scroll_and_key_js_cover_zoom_deep_hit_and_native_setters() {
+        let click = build_mouse_event_js("click", 300.0, 150.0, 1.5, 0).unwrap();
+        assert!(click.contains("deepElementFromPoint(200, 100)"));
+        assert!(click.contains("el.shadowRoot"));
+        assert!(click.contains("el.contentDocument"));
+        assert!(click.contains("pointerover"));
+        assert!(click.contains("pointerdown"));
+        assert!(click.contains("pointerup"));
+        assert!(click.contains("composed: true"));
+        assert!(click.contains("target.click()"));
+        assert!(!click.contains("new win.MouseEvent('click'") || click.contains("typeof target.click === 'function'"));
+
+        let move_js = build_mouse_event_js("move", 100.0, 50.0, 2.0, 0).unwrap();
+        assert!(move_js.contains("deepElementFromPoint(50, 25)"));
+        assert!(move_js.contains("pointermove"));
+
+        let scroll = build_scroll_event_js(200.0, 100.0, 0.0, 120.0, 2.0).unwrap();
+        assert!(scroll.contains("deepElementFromPoint(100, 50)"));
+        assert!(scroll.contains("scrollBy"));
+        assert!(scroll.contains("root.host"));
+        assert!(scroll.contains("curWin.frameElement"));
+        assert!(scroll.contains("60"));
+
+        let text = build_key_event_js("text", "hi").unwrap().unwrap();
+        assert!(text.contains("HTMLInputElement.prototype"));
+        assert!(text.contains("HTMLTextAreaElement.prototype"));
+        assert!(text.contains("_valueTracker"));
+        assert!(text.contains("inputType: 'insertText'"));
+        assert!(text.contains("execCommand?.('insertText'"));
+        assert!(text.contains("deepActiveElement"));
+    }
 }

@@ -12,6 +12,7 @@
 use rquickjs::{Ctx, Result, loader::BuiltinResolver, loader::ModuleLoader};
 
 mod android_video;
+mod browser_rpc;
 mod connect;
 mod console;
 mod fetch;
@@ -73,5 +74,6 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     console::install(ctx)?;
     super::sandbox::install_process(ctx)?;
     fetch::install(ctx)?;
+    browser_rpc::install(ctx)?;
     Ok(())
 }
