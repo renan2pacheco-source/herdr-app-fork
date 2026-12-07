@@ -7,6 +7,128 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 
+const SLEEPING_KEY = "spaces.sleeping";
+const AUTO_SLEEP_KEY = "spaces.autoSleep";
+
+function getSleepingSpaces() {
+  const list = shared(SLEEPING_KEY);
+  return Array.isArray(list) ? list : [];
+}
+
+function getAutoSleepConfig() {
+  const cfg = shared(AUTO_SLEEP_KEY);
+  return {
+    enabled: Boolean(cfg?.enabled),
+    idleMinutes: typeof cfg?.idleMinutes === "number" && cfg.idleMinutes >= 1 ? cfg.idleMinutes : 30,
+  };
+}
+
+function setAutoSleepConfig(next) {
+  const cur = getAutoSleepConfig();
+  setShared(AUTO_SLEEP_KEY, {
+    enabled: next.enabled !== undefined ? Boolean(next.enabled) : cur.enabled,
+    idleMinutes: typeof next.idleMinutes === "number" && next.idleMinutes >= 1 ? next.idleMinutes : cur.idleMinutes,
+  });
+}
+
+function agentResumeArgv(pane) {
+  const key = pane?.program?.key;
+  const app = pane?.app || key;
+  if (key === "claude" || app === "claude-code") return ["claude", "--continue"];
+  if (key === "codex" || app === "codex") return ["codex", "resume", "--last"];
+  if (key === "opencode" || app === "opencode") return ["opencode", "--continue"];
+  return null;
+}
+
+function sleepSpace(spaceId) {
+  const space = spaces().find((s) => s.id === spaceId);
+  if (!space) return false;
+  const allPanes = panes();
+  const colors = shared("space.colors") ?? {};
+  const folder = place(space, allPanes) || "";
+  const tabs = (space.tabs ?? []).map((tab) => ({
+    name: tab.named ? tab.name : "",
+    panes: allPanes
+      .filter((p) => p.tab === tab.id)
+      .map((p) => ({
+        cwd: p.cwd || folder,
+        mod: p.mod ?? null,
+        name: p.name ?? null,
+        argv: agentResumeArgv(p),
+      })),
+  }));
+  const snap = {
+    id: `${space.id}:${Date.now()}`,
+    name: space.name,
+    named: Boolean(space.named),
+    folder,
+    machine: space.machine ?? null,
+    branch: space.branch ?? null,
+    color: colors[space.id] ?? null,
+    sleptAt: Date.now(),
+    tabs,
+  };
+  setShared(SLEEPING_KEY, [snap, ...getSleepingSpaces()].slice(0, 50));
+  run("space.close", { id: space.id });
+  return true;
+}
+
+function wakeSpace(snapId) {
+  const list = getSleepingSpaces();
+  const snap = list.find((item) => item.id === snapId);
+  if (!snap) return false;
+  const beforeIds = new Set(spaces().map((s) => s.id));
+  const firstTab = snap.tabs?.[0];
+  const firstPane = firstTab?.panes?.[0];
+  const spaceArgs = {
+    folder: firstPane?.cwd || snap.folder || undefined,
+    machine: snap.machine ?? "",
+    focus: true,
+  };
+  if (snap.named && snap.name) spaceArgs.name = snap.name;
+  if (firstTab?.name) spaceArgs.tab = firstTab.name;
+  if (firstPane?.argv) spaceArgs.argv = firstPane.argv;
+  run("space.new", spaceArgs);
+  const created = spaces().find((s) => !beforeIds.has(s.id));
+  if (created) {
+    if (snap.color) {
+      const colors = shared("space.colors") ?? {};
+      setShared("space.colors", { ...colors, [created.id]: snap.color });
+    }
+    for (let i = 1; i < (snap.tabs?.length ?? 0); i++) {
+      const tab = snap.tabs[i];
+      const pane0 = tab?.panes?.[0];
+      const tabArgs = {
+        space: created.id,
+        folder: pane0?.cwd || snap.folder || undefined,
+        focus: false,
+      };
+      if (tab?.name) tabArgs.name = tab.name;
+      if (pane0?.mod) tabArgs.mod = pane0.mod;
+      else if (pane0?.argv) tabArgs.argv = pane0.argv;
+      run("tab.new", tabArgs);
+    }
+  }
+  setShared(SLEEPING_KEY, list.filter((item) => item.id !== snapId));
+  return true;
+}
+
+function discardSleepingSpace(snapId) {
+  const list = getSleepingSpaces();
+  const next = list.filter((item) => item.id !== snapId);
+  if (next.length !== list.length) setShared(SLEEPING_KEY, next);
+}
+
+function formatSleptAge(ts) {
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return "agora";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return `${hrs}h`;
+  return `${Math.floor(hrs / 24)}d`;
+}
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -93,6 +215,10 @@ export default class Spaces extends View {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.lastActivity = {};
+    this.lastAutoSleepCheck = 0;
+    this.sleepingFolded = false;
+    this.autoSleepMenu = false;
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -111,10 +237,34 @@ export default class Spaces extends View {
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    this.lastActivity ??= {};
+    this.lastAutoSleepCheck ??= 0;
+    for (const s of sp) {
+      if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+      if (s.active || s.status === "working" || s.status === "blocked" || !(s.id in this.lastActivity)) {
+        this.lastActivity[s.id] = now;
+      }
+    }
+    if (now - this.lastAutoSleepCheck >= 15000) {
+      this.lastAutoSleepCheck = now;
+      this.checkAutoSleep(now, sp);
+    }
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+  }
+
+  checkAutoSleep(now, sp) {
+    const cfg = getAutoSleepConfig();
+    if (!cfg.enabled) return;
+    const cutoff = cfg.idleMinutes * 60000;
+    for (const s of sp) {
+      if (s.active || s.status === "working" || s.status === "blocked") continue;
+      const last = this.lastActivity[s.id] ?? now;
+      if (now - last >= cutoff) {
+        if (sleepSpace(s.id)) delete this.lastActivity[s.id];
+      }
+    }
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -535,9 +685,125 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  render() {
+  sleepingSection(t, cx) {
+    const sleeping = getSleepingSpaces();
+    if (!sleeping.length) return [];
+    const header = h_flex()
+      .id("sleeping-header")
+      .mt(10)
+      .px(8)
+      .h(24)
+      .items_center()
+      .justify_between()
+      .rounded(6)
+      .text_size(11)
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, c) => {
+        this.sleepingFolded = !this.sleepingFolded;
+        c.notify();
+      })
+      .child(
+        h_flex().gap(5).items_center()
+          .child(svg(`mods/workspace-chrome/${this.sleepingFolded ? "chevron-right" : "chevron-down"}.svg`).size(12).flex_none())
+          .child(`Dormindo (${sleeping.length})`),
+      );
+    if (this.sleepingFolded) return [header];
+    const rows = sleeping.map((snap) => {
+      const color = snap.color ?? "ansi6";
+      const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+      const meta = [formatSleptAge(snap.sleptAt), snap.tabs?.length > 1 ? `${snap.tabs.length}a` : ""].filter(Boolean).join(" · ");
+      return h_flex()
+        .id(`sleeping-${snap.id}`)
+        .px(8)
+        .h(28)
+        .gap(8)
+        .items_center()
+        .rounded(8)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(`Acordar ${snap.name}${snap.folder ? ` (${snap.folder})` : ""}`)
+        .on_click(() => wakeSpace(snap.id))
+        .child(h_flex().size(18).flex_none().rounded(5).bg(fill).opacity(0.55).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(snap.name)))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(snap.name))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(meta))
+        .child(
+          div()
+            .id(`sleeping-drop-${snap.id}`)
+            .size(18)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .text_color(t.dim)
+            .hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip("Descartar")
+            .on_click((_e, c) => {
+              c.stop_propagation();
+              discardSleepingSpace(snap.id);
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/x.svg").size(11)),
+        );
+    });
+    return [header, ...rows];
+  }
+
+  autoSleepBar(t, cx) {
+    const cfg = getAutoSleepConfig();
+    return h_flex()
+      .mx(8)
+      .mb(6)
+      .px(8)
+      .h(28)
+      .gap(6)
+      .items_center()
+      .justify_between()
+      .rounded(7)
+      .bg(t.raised)
+      .text_size(11)
+      .child(
+        h_flex()
+          .id("auto-sleep-toggle")
+          .gap(5)
+          .items_center()
+          .cursor_pointer()
+          .text_color(cfg.enabled ? t.foreground : t.dim)
+          .on_click(() => {
+            setAutoSleepConfig({ enabled: !cfg.enabled });
+            cx.notify();
+          })
+          .child(svg("mods/workspace-chrome/moon.svg").size(12).text_color(cfg.enabled ? t.accent : t.dim))
+          .child(cfg.enabled ? "Auto-sleep on" : "Auto-sleep off"),
+      )
+      .child(
+        h_flex().gap(3).items_center().children(
+          [15, 30, 60].map((m) =>
+            div()
+              .id(`auto-sleep-${m}`)
+              .px(5)
+              .py(2)
+              .rounded(4)
+              .cursor_pointer()
+              .text_color(cfg.idleMinutes === m ? t.foreground : t.dim)
+              .when(cfg.idleMinutes === m, (el) => el.bg(t.selected))
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => {
+                setAutoSleepConfig({ enabled: true, idleMinutes: m });
+                cx.notify();
+              })
+              .child(`${m}m`),
+          ),
+        ),
+      );
+  }
+
+  render(cx) {
     const t = theme();
     const collapsed = narrow();
+    const autoSleep = getAutoSleepConfig();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ids = new Set(sp.map(p => p.id));
@@ -551,6 +817,7 @@ export default class Spaces extends View {
     }
     if (changed) setShared("space.colors", kept);
     const list = this.grouped(t, collapsed);
+    const sleepingRows = collapsed ? [] : this.sleepingSection(t, cx);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {
@@ -562,12 +829,35 @@ export default class Spaces extends View {
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("Spaces"))
-        .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+        .child(h_flex().gap(2).items_center()
+          .when(!collapsed, (el) =>
+            el.child(
+              div()
+                .id("space-auto-sleep")
+                .size(24)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(6)
+                .cursor_pointer()
+                .text_color(autoSleep.enabled ? t.accent : t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(autoSleep.enabled ? `Auto-sleep ativo (${autoSleep.idleMinutes}m)` : "Configurar auto-sleep")
+                .on_click(() => {
+                  this.autoSleepMenu = !this.autoSleepMenu;
+                  cx.notify();
+                })
+                .child(svg("mods/workspace-chrome/moon.svg").size(13)),
+            ),
+          )
+          .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
+      .when(!collapsed && this.autoSleepMenu, (el) => el.child(this.autoSleepBar(t, cx)))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children(list));
+        .children([...list, ...sleepingRows]));
   }
 }
