@@ -63,6 +63,8 @@ function shownPanel(panel, body) {
 export default class Tabs extends View {
   init() {
     this.pressed = null;
+    this.pressedIndex = null;
+    this.hoverIndex = null;
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
@@ -248,25 +250,31 @@ export default class Tabs extends View {
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-        .on_mouse_up("left", () => {
-          const from = this.pressed; this.pressed = null;
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; this.pressedIndex = i; this.hoverIndex = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .on_hover((hovered, cx) => { if (hovered && this.pressed && this.hoverIndex !== i) { this.hoverIndex = i; cx.notify(); } })
+        .on_mouse_up("left", (_e, cx) => {
+          const from = this.pressed; const hadHover = this.hoverIndex !== null;
+          this.pressed = null; this.pressedIndex = null; this.hoverIndex = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else run("tab.select", { id: c.id });
+          if (hadHover) cx.notify();
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(!squeeze && Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
-          .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
+        .when(!squeeze && Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.8)
+          .child(program.tint ? svg(program.icon).size(14).text_color(c.active ? ink : t.foreground) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(squeeze ? 7 : 6).rounded(squeeze ? 3.5 : 3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
+        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(7).flex_none().rounded_full().bg(t[c.status])))
+        .when(c.active, el => el.child(div().id(`close-${c.id}`).size(20).p(4).rounded(5).flex_none().text_color(closeInk ?? t.dim).hover(s => s.bg(t.hover).text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, _cx) => { this.scroll.scroll_to_item(active); }))
+        // Drop lands after this tab (mouse_up moves to i + 1): the line marks that edge.
+        .when(this.pressed && this.hoverIndex === i && this.hoverIndex !== this.pressedIndex, el => el.child(
+          div().absolute().right(-2).top(2).bottom(2).w(2).rounded(1).bg(t.accent)))
         .child(tab);
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
@@ -288,10 +296,18 @@ export default class Tabs extends View {
         this.rowWidth = width;
         cx.notify();
       })
-      .on_window_mouse_move(e => { if (e.pressed_button !== "left") this.pressed = null; })
-      .on_mouse_up("left", () => { this.pressed = null; })
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left" && (this.pressed || this.hoverIndex !== null)) {
+          this.pressed = null; this.pressedIndex = null; this.hoverIndex = null; cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        const hadHover = this.hoverIndex !== null;
+        this.pressed = null; this.pressedIndex = null; this.hoverIndex = null;
+        if (hadHover) cx.notify();
+      })
       .on_scroll_wheel(e => this.wheel(e))
-      .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+      .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_center().flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
           .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected))
           .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
