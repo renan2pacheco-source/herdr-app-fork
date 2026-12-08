@@ -66,7 +66,7 @@ export default class Tabs extends View {
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
-    this.sidebarHidden = null;
+    this.sidebarSyncKey = null;
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
   }
 
@@ -191,11 +191,13 @@ export default class Tabs extends View {
     // (layout.toggle), so this gated check in render is the hook: side-effects
     // fire only on mode/visibility/margin transitions, never per paint.
     const leftMargin = findNode(root, "sheet-left-margin");
-    const marginMismatch = Boolean(leftMargin) && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden);
-    if (sidebarMode() !== this.sidebarMode || Boolean(sidebar?.hidden) !== this.sidebarHidden || marginMismatch) {
+    // Latched on the (sidebar, margin) visibility combo: if a margin show/hide
+    // is rejected, the mismatch persists but sync must not re-fire every paint.
+    const syncKey = `${Boolean(sidebar?.hidden)}|${leftMargin ? Boolean(leftMargin.hidden) : ""}`;
+    if (sidebarMode() !== this.sidebarMode || syncKey !== this.sidebarSyncKey) {
       rememberWidth(root, sidebar);
       this.syncSidebar(sidebar, leftMargin);
-      this.sidebarHidden = Boolean(sidebar?.hidden);
+      this.sidebarSyncKey = syncKey;
     }
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
