@@ -371,7 +371,7 @@ struct PendingTerminalChange {
 }
 
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
-const SWAP: &str = "#swap";
+pub(crate) const SWAP: &str = "#swap";
 
 /// The share of the script VM's heap ceiling past which a mod edit starts a
 /// new VM instead of reloading into the old one (`files_changed`).
@@ -1829,7 +1829,7 @@ impl AppWindow {
                 TerminalEvent::Link(click) => this.handle_link(&block, &addr, click, window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::ScrollChanged => {
-                    mods::panes_scrolled();
+                    mods::panes_scrolled(&block);
                     this.refresh_snapshot_mods(cx);
                 }
                 TerminalEvent::SelectionChanged => this.publish_selection(&addr, window, cx),

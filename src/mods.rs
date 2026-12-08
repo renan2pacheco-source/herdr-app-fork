@@ -714,6 +714,11 @@ thread_local! {
     /// not act on the person's keys).
     static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
+    /// Scroll metrics read off each pane's view, by snapshot pane id. Reading
+    /// every view on every `panes()` call is what made a read cost grow with
+    /// the panes of hidden spaces; only the pane that scrolled invalidates its
+    /// own entry.
+    static SCROLLS: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
     /// Per-entity revisions for list keys (`panes`, `spaces`, `agents`):
     /// a copy is only dirtied by an entity it actually read. Shape revisions
@@ -855,17 +860,33 @@ pub fn publish_spaces(v: Value) -> bool {
 pub fn publish_agents(v: Value) -> bool {
     publish_list("agents", v, |s| &mut s.agents)
 }
-pub fn panes_scrolled() {
-    REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
-    // Which pane scrolled is not tracked here; dirty every panes reader.
-    SHAPE_REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+/// One pane's scroll offset moved: forget its cached metrics and dirty only
+/// readers of that pane, not every `panes()` reader.
+pub fn panes_scrolled(pane: &str) {
+    forget_scroll(pane);
+    bump_entity("panes", strip_swap(pane));
+}
+
+fn strip_swap(pane: &str) -> &str {
+    pane.strip_suffix(crate::window::SWAP).unwrap_or(pane)
+}
+
+fn forget_scroll(pane: &str) {
+    let base = strip_swap(pane);
+    SCROLLS.with_borrow_mut(|cache| {
+        cache.remove(base);
+        cache.remove(pane);
+    });
 }
 
 pub fn track_pane_view(pane: String, view: &gpui::Entity<crate::terminal::TerminalView>) {
+    // A new view starts with metrics nobody has read yet.
+    forget_scroll(&pane);
     PANE_VIEWS.with_borrow_mut(|views| { views.insert(pane, view.downgrade()); });
 }
 
 pub fn untrack_pane_view(pane: &str) {
+    forget_scroll(pane);
     PANE_VIEWS.with_borrow_mut(|views| { views.remove(pane); });
 }
 
@@ -912,7 +933,16 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
 }
 
 pub fn publish_panes(v: Value) -> bool {
-    publish_list("panes", v, |s| &mut s.panes)
+    let changed = publish_list("panes", v, |s| &mut s.panes);
+    if changed {
+        // Panes that left the list must not keep cached metrics alive.
+        SNAPSHOT.with_borrow(|s| {
+            let live: std::collections::HashSet<&str> = s.panes.as_array().into_iter().flatten()
+                .filter_map(|pane| pane["pane"].as_str()).collect();
+            SCROLLS.with_borrow_mut(|cache| cache.retain(|id, _| live.contains(id.as_str())));
+        });
+    }
+    changed
 }
 pub fn publish_terminals(mut v: Value) -> bool {
     publish("terminals", |s| {
@@ -1046,20 +1076,31 @@ fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot)
             return to_host(value);
         }
         // Output and resizing change these numbers without invalidating mods.
+        let _panes_timer = crate::bench::timed(&crate::bench::PANES_READ_US);
         let mut panes = snapshot.panes.clone();
         for pane in panes.as_array_mut().into_iter().flatten() {
-            let id = pane["pane"].as_str().unwrap_or_default();
-            let background = snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
+            let id = pane["pane"].as_str().unwrap_or_default().to_owned();
+            let background = snapshot.program_backgrounds.get(&id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
             pane["program_background"] = json!(background);
+            // Cached: only a scroll on that pane, a new view or a departure
+            // drops an entry, so a read does not walk every terminal view.
+            if let Some(scroll) = SCROLLS.with_borrow(|cache| cache.get(&id).cloned()) {
+                pane["scroll"] = scroll;
+            }
         }
         herdr_shell::with_current_app(|cx| {
             PANE_VIEWS.with_borrow(|views| {
                 for pane in panes.as_array_mut().into_iter().flatten() {
-                    let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
+                    let id = pane["pane"].as_str().unwrap_or_default().to_owned();
+                    if SCROLLS.with_borrow(|cache| cache.contains_key(&id)) {
+                        continue;
+                    }
+                    let view = views.get(&format!("{id}{}", crate::window::SWAP)).and_then(|v| v.upgrade())
+                        .or_else(|| views.get(&id).and_then(|v| v.upgrade()));
                     if let Some(view) = view {
-                        pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
+                        let metrics = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
+                        SCROLLS.with_borrow_mut(|cache| { cache.insert(id, metrics.clone()); });
+                        pane["scroll"] = metrics;
                     }
                 }
             });

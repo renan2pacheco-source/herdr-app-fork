@@ -2134,3 +2134,75 @@ fn republished_pane_entry_reaches_readers_with_new_value() {
         assert_eq!(second, to_host(&json!([{"pane": "p1", "cwd": "/new", "program_background": null}])));
     }).join().unwrap();
 }
+
+/// A scroll dirties only the pane that moved: a copy that read another pane
+/// must not rebuild its header because a hidden space's terminal scrolled.
+#[test]
+fn pane_scroll_dirties_only_its_readers() {
+    std::thread::spawn(|| {
+        use super::{panes_scrolled, publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_601, Rc::downgrade(&a));
+            copies.insert(9_602, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        // A subscribes to another key, so nothing in `panes` dirties it.
+        read(&a, "window", |s| &s.window);
+        read(&b, "panes", |s| &s.panes);
+        assert!(!snapshot_changed(9_601));
+        assert!(!snapshot_changed(9_602));
+        panes_scrolled("p2");
+        assert!(!snapshot_changed(9_601), "A never read p2");
+        assert!(snapshot_changed(9_602), "B read p2");
+        assert!(!snapshot_changed(9_602));
+    }).join().unwrap();
+}
+
+/// Cached scroll metrics are served to reads and dropped for the pane that
+/// scrolled (its view is not under a test app, so a fresh read has none).
+#[test]
+fn cached_scroll_metrics_are_dropped_on_scroll_and_new_view() {
+    std::thread::spawn(|| {
+        use super::{panes_scrolled, publish_panes, read, LiveReads, LIVE_READS, SCROLLS};
+        let reads = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| { copies.insert(9_701, Rc::downgrade(&reads)); });
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        SCROLLS.with_borrow_mut(|cache| {
+            cache.insert("p1".into(), json!({"from_bottom": 4}));
+            cache.insert("p2".into(), json!({"from_bottom": 9}));
+        });
+        let first = read(&reads, "panes", |s| &s.panes);
+        assert!(first.as_array().is_some_and(|list| list.len() == 2), "{first:?}");
+        let json = super::from_host(&first);
+        assert_eq!(json[0]["scroll"]["from_bottom"], 4);
+        assert_eq!(json[1]["scroll"]["from_bottom"], 9);
+        // A swap slot names the same pane.
+        panes_scrolled("p1#swap");
+        let second = super::from_host(&read(&reads, "panes", |s| &s.panes));
+        assert!(second[0].get("scroll").is_none(), "p1 was invalidated: {second:?}");
+        assert_eq!(second[1]["scroll"]["from_bottom"], 9, "p2 keeps its cache");
+        super::untrack_pane_view("p2");
+        let third = super::from_host(&read(&reads, "panes", |s| &s.panes));
+        assert!(third[1].get("scroll").is_none(), "a detached view drops its cache");
+    }).join().unwrap();
+}
+
+/// Panes that leave the list take their cached metrics with them.
+#[test]
+fn leaving_panes_drop_their_cached_scroll() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, SCROLLS};
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        SCROLLS.with_borrow_mut(|cache| {
+            cache.insert("p1".into(), json!({"from_bottom": 1}));
+            cache.insert("p2".into(), json!({"from_bottom": 2}));
+        });
+        publish_panes(json!([{"pane": "p1"}]));
+        SCROLLS.with_borrow(|cache| {
+            assert!(cache.contains_key("p1"));
+            assert!(!cache.contains_key("p2"), "gone pane kept its cache");
+        });
+    }).join().unwrap();
+}
