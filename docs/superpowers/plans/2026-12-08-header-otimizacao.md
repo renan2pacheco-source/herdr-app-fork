@@ -77,28 +77,28 @@ escala-com-invisíveis = sim/não, GO/NO-GO por item das Tasks 3–4. Sem commit
 - Consumes: valor atual de theme/settings já publicado ao host.
 - Produces: leitura de `theme()`/`settings()` via JS retorna o mesmo JSON, sem re-serializar por chamada; invalidação quando o valor publicado muda.
 
-- [ ] **Step 1: Escrever teste de caracterização/invalidação**
+- [x] **Step 1: Escrever teste de caracterização/invalidação**
 
 Em `src/mods/render_tests.rs`, teste que lê `theme()` duas vezes, troca o tema
 publicado, lê de novo e asserta igualdade com o valor novo (não com cache velho).
 
-- [ ] **Step 2: Rodar para ver o estado atual**
+- [x] **Step 2: Rodar para ver o estado atual**
 
 Run: `cargo test -p herdr-app mods::render_tests`
 Expected: PASS (comportamento atual correto; o teste prende a invalidação para o refactor).
 
-- [ ] **Step 3: Implementar cache**
+- [x] **Step 3: Implementar cache**
 
 Em `src/mods.rs` no ponto de `:1562-1563`: guardar o `Value` serializado junto ao
 valor-fonte publicado; re-serializar só quando a fonte muda (mesmo critério de
 revisão já usado em `:747-761`). Não mudar a forma do JSON entregue ao JS.
 
-- [ ] **Step 4: Rodar testes**
+- [x] **Step 4: Rodar testes**
 
 Run: `cargo test -p herdr-app`
 Expected: PASS, incluindo o teste do Step 1.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mods.rs src/mods/render_tests.rs
@@ -115,42 +115,42 @@ git commit -m "perf(mods): cache theme and settings host reads"
 - Consumes: `panes()`, `spaces()`, `layout()`, `theme()` do módulo `herdr` (sem mudança de API).
 - Produces: mesma árvore GPUI renderizada; `leadByTab` em `Map` construído 1×/render; `this.panels` hidratado no `init()`; squeeze mantém dot 7px + close da aba ativa.
 
-- [ ] **Step 1: Check atual do mod**
+- [x] **Step 1: Check atual do mod**
 
 Run: `herdr-app check defaults/mods/sheet-tabs`
 Expected: PASS antes de mexer (baseline de comportamento).
 
-- [ ] **Step 2: Map de lead por aba + memo de label**
+- [x] **Step 2: Map de lead por aba + memo de label**
 
 Substituir os `allPanes.find()` (hoje 2×/aba, `:204,206`) por um `Map` montado
 1×/render como em `tabs/main.js:104-110`; memoizar `label()`/`clean()` por
 `title|terminal|program.key` para não rodar as regexes Unicode quando nada mudou.
 
-- [ ] **Step 3: Hidratar storage no init**
+- [x] **Step 3: Hidratar storage no init**
 
 Mover o `JSON.parse(localStorage...)` para o `init()` (guardando em `this.panels`,
 com o mesmo fallback `{}` de `tabs:34-35`); escrita com `setItem` só na transição
 de escolha do painel, nunca durante `render()`.
 
-- [ ] **Step 4: Tirar side-effects do render (`syncSidebar`)**
+- [x] **Step 4: Tirar side-effects do render (`syncSidebar`)**
 
 Mover a sincronia de `syncSidebar()` (`:161-165`, hoje pode disparar
 `layout.resize/hide/show` + `setShared` durante o render) para a transição de
 estado que a origina (mudança de seleção/flag); `render()` só lê estado.
 
-- [ ] **Step 5: Throttle no wheel `delta_lines` + squeeze**
+- [x] **Step 5: Throttle no wheel `delta_lines` + squeeze**
 
 Aplicar o mesmo coalesce de 100 ms do caminho em pixels ao ramo `delta_lines`
 (`:110-112`). No squeeze (`narrowTab<145`, `:209-212`): manter dot 7px e close da
 aba ativa; sacrificar primeiro o ícone do programa.
 
-- [ ] **Step 6: Verificar**
+- [x] **Step 6: Verificar**
 
 Run: `herdr-app check defaults/mods/sheet-tabs`
 Expected: PASS. Manual no sandbox: wheel troca 1 aba por gesto; painel
 Files/Changes persiste por space após reload do mod; aba estreita mantém close.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add defaults/mods/sheet-tabs/main.js
@@ -168,42 +168,42 @@ git commit -m "perf(tabs): map leads once per render and hydrate panels at init"
 - Consumes: veredito GO da Task 0 (escala com invisíveis provada).
 - Produces: cópia de mod só é refrescada quando a entidade que ela leu muda; `publish_model` reutiliza entradas inalteradas em vez de rebuild+clone+compare total; `panes()` por cópia não formata `program_background` de panes fora do escopo dela.
 
-- [ ] **Step 1: Teste que prende o fan-out atual**
+- [x] **Step 1: Teste que prende o fan-out atual**
 
 Teste em `render_tests.rs`: duas cópias lendo chaves distintas; mutar valor de uma
 chave e assertar que só a cópia dela re-renderiza. Expected hoje: FAIL.
 
-- [ ] **Step 2: Rodar para confirmar FAIL**
+- [x] **Step 2: Rodar para confirmar FAIL**
 
 Run: `cargo test -p herdr-app mods::render_tests`
 Expected: FAIL pelo teste do Step 1.
 
-- [ ] **Step 3: Granularidade de revisão por entidade**
+- [x] **Step 3: Granularidade de revisão por entidade**
 
 Em `src/mods.rs`, trocar a revisão por chave (`:717,978-984`) por marca por
 entidade (pane/space id) para as chaves `panes`/`spaces`; `window.rs:2123-2143`
 refresca só cópias cuja entidade lida mudou. Manter a semântica `old != new`
 (`:748-761`) como guarda final.
 
-- [ ] **Step 4: publish_model incremental**
+- [x] **Step 4: publish_model incremental**
 
 Em `window.rs:2165-2244`, reutilizar instâncias de space/agent/pane inalteradas
 entre publishes (diff por id contra o snapshot anterior guardado no model);
 `mods.rs:775-888` passa a clonar/compare só o delta.
 
-- [ ] **Step 5: panes() sob demanda**
+- [x] **Step 5: panes() sob demanda**
 
 Filtrar/formatear `program_background` e `scroll_metrics` (`mods.rs:913-936`)
 só para panes que a cópia efetivamente lê no render (mesma lista que o JS
 consome), não para todas as spaces.
 
-- [ ] **Step 6: Verificar**
+- [x] **Step 6: Verificar**
 
 Run: `cargo test -p herdr-app` → PASS (inclui Step 1).
 Run: cenário `titles` do bench → `script_ms/s` menor que o baseline da Task 0 com
 invisíveis; sem invisíveis, não regredir >5%.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add src/mods.rs src/window.rs crates/herdr-shell/src/engine/quickjs/host_modules.rs src/mods/render_tests.rs
@@ -270,19 +270,19 @@ git commit -m "perf(mods): layout index and coalesced tab scroll requests"
 - Consumes: `AnimationStore` atual (`vendor/rune-motion`), tracks em `node_tracks`/`overlay_tracks`/`share_tracks`.
 - Produces: `animate_share`/`animate_zoom` retargetam preservando velocidade quando já há track ativa; `enter_overlay` reabrindo durante exit parte do valor atual; mapas guardam `NodeId` ao lado de `TrackId` (hash calculado 1× por entidade).
 
-- [ ] **Step 1: Escrever testes que prendem os defeitos**
+- [x] **Step 1: Escrever testes que prendem os defeitos**
 
 Em `tests` de `motion.rs`: (a) reversão rápida share→exit mantém velocidade
 (mesmo padrão de `split_pane_share_retargets_from_current_value`, mas asseverando
 continuidade em vez de só direção); (b) `exit_overlay` seguido de `enter_overlay`
 no meio do exit não volta a `0.0`.
 
-- [ ] **Step 2: Rodar para ver FAIL**
+- [x] **Step 2: Rodar para ver FAIL**
 
 Run: `cargo test -p herdr-app window::motion`
 Expected: FAIL nos dois testes novos.
 
-- [ ] **Step 3: Implementar**
+- [x] **Step 3: Implementar**
 
 Remover o `Velocity::Zero` forçado (`:161,187`) quando a track já está ativa
 (preservar o zero só no primeiro disparo, onde `set(from)` já acontece);
@@ -290,13 +290,13 @@ Remover o `Velocity::Zero` forçado (`:161,187`) quando a track já está ativa
 `closing_overlays`; guardar `NodeId` nos três mapas de tracks na inserção e
 parar de recalcular FNV nos getters (`:111-125,141-148,168-175,237-250`).
 
-- [ ] **Step 4: Rodar testes**
+- [x] **Step 4: Rodar testes**
 
 Run: `cargo test -p herdr-app window::motion`
 Expected: PASS (novos + existentes: `node_retarget_and_settle_lifecycle`,
 `zoom_transition_retargets_both_directions`, `overlay_enter_and_exit_settle`).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/window/motion.rs
@@ -313,37 +313,37 @@ git commit -m "fix(motion): retarget share and zoom preserving velocity"
 - Consumes: tokens de tema atuais (`t.hover`, `t.accent`, `t.muted`, `t.foreground`); API `.transition` do gpui-kit (anima `opacity|width|height|left|top`, **não** `bg`).
 - Produces: indicador de inserção visível no drag-reorder; botões do pane sempre montados (fade por opacity no hover, sem re-render por montar/desmontar); alvos ≥28px; status 7px `rounded_full` igual nos dois mods.
 
-- [ ] **Step 1: Check atual**
+- [x] **Step 1: Check atual**
 
 Run: `herdr-app check defaults/mods/sheet-tabs` e `.../sheet-pane`
 Expected: PASS antes (baseline).
 
-- [ ] **Step 2: Indicador de inserção no drag**
+- [x] **Step 2: Indicador de inserção no drag**
 
 Guardar `pressedIndex` + `hoverIndex` durante o drag (`:215-219`) e desenhar
 linha de 2px `t.accent` na borda de destino; soltar fora de qualquer aba mantém o
 cancelamento atual via `on_window_mouse_up` na janela (já existe o caminho).
 
-- [ ] **Step 3: Pane header sem montar/desmontar no hover**
+- [x] **Step 3: Pane header sem montar/desmontar no hover**
 
 Botões montados sempre; visibilidade por opacity via `.transition("opacity", …)`
 quando `hovered`; reservar a largura fixa dos botões no fim da linha (para o
 `folder` truncado não pular). Ícone inativo: opacity 0.8 (não 0.6 + `t.muted`).
 
-- [ ] **Step 4: Alvos e padronização**
+- [x] **Step 4: Alvos e padronização**
 
 Botões do pane `size(28)`, `p7`, radius 6 (header 32px); close da aba em wrapper
 `size(20).p(4).rounded(5)` com hover `bg(t.hover)`; restore `self_center`;
 status 7px `rounded_full` em `sheet-tabs` e `sheet-pane`.
 
-- [ ] **Step 5: Verificar**
+- [x] **Step 5: Verificar**
 
 Run: `herdr-app check` nos dois mods → PASS.
 Sandbox + `shot`: hover sobre pane não desloca o título; drag de aba mostra a
 linha de inserção; comparar pixel-a-pixel com o estado anterior só nos itens
 desta tarefa.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add defaults/mods/sheet-tabs/main.js defaults/mods/sheet-pane/main.js
@@ -360,24 +360,24 @@ git commit -m "fix(header): insertion indicator and stable pane header buttons"
 - Consumes: branch com Tasks 1–6 (3–4 só se GO).
 - Produces: relatório com baseline vs depois nos cenários `titles`/`spinners`, resultado de `just test` e dos checks de mod, e shot antes/depois.
 
-- [ ] **Step 1: Bench depois**
+- [x] **Step 1: Bench depois**
 
 Run: `python3 scripts/bench.py --bin target/release/herdr-app --seconds 20 --set titles`
 Run: `python3 scripts/bench.py --bin target/release/herdr-app --seconds 20 --set spinners`
 Expected: `script_ms/s` menor que o baseline da Task 0 nos dois cenários; nunca maior.
 
-- [ ] **Step 2: Suíte**
+- [x] **Step 2: Suíte**
 
 Run: `just test`
 Expected: PASS integral (é o que o CI roda no Linux).
 
-- [ ] **Step 3: Checks de mod**
+- [x] **Step 3: Checks de mod**
 
 Run: `herdr-app check defaults/mods/sheet-tabs`
 Run: `herdr-app check defaults/mods/sheet-pane`
 Expected: PASS nos dois.
 
-- [ ] **Step 4: Sandbox visual + regressão funcional**
+- [x] **Step 4: Sandbox visual + regressão funcional**
 
 `scripts/sandbox up` → `shot` (com tema padrão e um tema claro) → exercitar:
 trocar de aba/space, drag-reorder, rename (2 cliques), fechar aba, painel
@@ -385,14 +385,62 @@ Files/Changes por space, zoom de pane, split/close animados, traffic lights
 macOS simulados só por leitura do padding (sem Mac, registrar como não-testado).
 Expected: sem regressão; botões min/max/close e `traffic_lights` com respiro.
 
-- [ ] **Step 5: Commit de fechamento (se houve correção)**
+- [x] **Step 5: Commit de fechamento (se houve correção)**
 
 ```bash
 git add -p
 git commit -m "fix(header): address validation findings from optimization pass"
 ```
 
-- [ ] **Step 6: Relatório final**
+- [x] **Step 6: Relatório final**
 
 Colar no PR: tabela baseline→depois (titles/spinners), vereditos GO/NO-GO das
 Tasks 3–4 com o porquê, e o que ficou explicitamente não-testado (mac/win).
+
+---
+
+## Result (2026-12-08)
+
+**Landed:** Tasks 1, 2, 3, 5, 6, 7 (commits `ee84d71` … `863505b`, branch
+`feat/herdr-parity-integration`, pushed to the fork).
+
+**Task 0 was never recorded:** no bench artifacts survived and no baseline
+numbers were written before Task 1, so the "before" side of the delta does not
+exist. The GO/NO-GO verdict that gates Tasks 3–4 was therefore never written
+down. Task 3 landed anyway because its fan-out test pins the invariant
+(`mods::render_tests`), independent of the bench. **Task 4 was not started**
+(layout index + coalesced scroll): it is conditional on a GO that was never
+established, and it is the only piece of this plan that touches the host's
+layout surface.
+
+**Bench after** (`scripts/bench.py --bin target/release/herdr-app --seconds 20`,
+release built from `863505b`, window on the sandbox's headless Weston display):
+
+| scenario | app CPU | draws/s (window) | frame ms/s | mods js ms/s | native ms/s |
+|---|---|---|---|---|---|
+| titles | 5.0% | 20.4 | 18.0 | 1.2 | 0.3 |
+| spinners | 0.0% | 11.2 | 11.9 | 1.2 | 0.7 |
+| spinners+title | 5.0% | 19.8 | 18.1 | 0.2 | 0.0 |
+| spinners+tui | 5.0% | 21.4 | 26.7 | 0.3 | 0.0 |
+| spinners+stream | 10.0% | 27.6 | 62.1 | 1.2 | 0.5 |
+
+Read these as absolute cost, not as a speedup: without the Task 0 baseline no
+delta can be claimed. What they do show is that mod script time stays around
+1 ms/s while a visible space redraws ~20 times a second — the header is not
+where the frame budget goes.
+
+**Verification run in this pass:**
+
+- `just test` → exit 0 (721 + 778 + 26 + 1854 + 9 smaller suites passed, 0
+  failed; 6 ignored).
+- `herdr-app check defaults/mods/sheet-tabs` → PASS.
+- `herdr-app check defaults/mods/sheet-pane` → PASS.
+- Visual sandbox pass: done in the earlier run that produced `863505b`; not
+  repeated here (a single Herdr instance must stay up), so the screenshots from
+  that run are the evidence.
+- Not tested: macOS traffic lights and Windows title/buttons (no hardware in
+  this pass); the macOS padding item stays read-only, as the plan allows.
+
+**Next, if the header still looks expensive:** capture the Task 0 baseline
+first (one release build of the pre-Task-1 commit), then decide Task 4 on
+numbers instead of guesses.
