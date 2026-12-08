@@ -481,3 +481,43 @@ are suspect until rerun with ASCII titles.
 **Still open, if the header needs another pass:** the `panes()` payload is the
 remaining O(total) path. Shrinking it for real means letting a copy read only
 the panes it maps — an API shape change, so it needs a design note and Can's OK.
+
+## Panes read cache and what the scaling actually is (2026-12-08, third pass)
+
+**Landed (code):** `panes()` no longer borrows every terminal view on every
+read. `src/mods.rs` keeps the scroll metrics it read per pane (`SCROLLS`);
+`panes_scrolled(pane)` drops only that pane's entry and bumps only that pane's
+entity revision instead of the key's shape revision, so a scroll in a hidden
+space no longer dirties the headers of the shown one. New and leaving views and
+panes drop their entry too. Tests: `pane_scroll_dirties_only_its_readers`,
+`cached_scroll_metrics_are_dropped_on_scroll_and_new_view`,
+`leaving_panes_drop_their_cached_scroll`. `panes_ms` joined the bench frame
+line (`src/bench.rs`) so the read can be told apart from the rest of a script.
+
+**Measured, same rig as the second pass** (headless Weston, one release build,
+visible work constant, hidden spaces added between runs):
+
+| phase | panes | script ms/s | panes_ms/s | panes share | publish ms/s | materialize ms/s |
+|---|---|---|---|---|---|---|
+| visible only | 8 | 216.6 | 13.3 | 6.1% | 29.4 | 34.5 |
+| + 8 hidden | 16 | 315.3 | 24.6 | 7.8% | 53.8 | 56.1 |
+| + 16 hidden | 24 | 474.7 | 40.2 | 8.5% | 84.2 | 80.7 |
+
+The host side of `panes()` is a small, roughly linear slice. To test whether the
+payload size is what costs, a throwaway build truncated `panes()` to 8 entries
+(`HERDR_PANES_CAP`, removed): `script ms/s` stayed 208.9 → 309.0 → 427.3, so
+**the payload is not the driver** and neither a filter/limit API nor a lazy
+read would buy anything here.
+
+**What is:** `refresh_mods_matching` (`src/window.rs:2139`) refreshes every
+loaded copy, hidden or not, so each added space adds a copy that rebuilds its
+tree on every publish. Materialize per event goes 0.107 → 0.169 → 0.248 ms and
+script per event 0.69 → 1.11 → 1.87 ms with visible work unchanged — that is
+the per-copy rebuild, not the header reading more data.
+
+**Next lever (not landed):** refresh only copies in `SHOWN_COPIES`, and catch a
+copy up when it becomes shown. Staleness needs no new state: `snapshot_changed`
+is computed from the revisions a copy read, so a skipped copy stays "changed"
+until it is refreshed. The risk is a space switched to painting once with its
+old tree before the catch-up pass runs, which needs the sandbox check the
+second pass could not do while a single Herdr instance had to stay up.
