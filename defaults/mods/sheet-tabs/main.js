@@ -5,20 +5,39 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
-const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+// Memoized: titles repeat across renders, the Unicode regexes do not need to.
+const cleanCache = new Map();
+const clean = (s) => {
+  const key = s ?? "";
+  const hit = cleanCache.get(key);
+  if (hit !== undefined) return hit;
+  const out = key.replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+  if (cleanCache.size > 512) cleanCache.clear();
+  cleanCache.set(key, out);
+  return out;
+};
 const TAB_HEIGHT = 35;
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
+const labelCache = new Map();
 function label(tab, lead) {
+  const key = `${lead?.title}|${lead?.terminal}|${lead?.program?.key}|${tab.named}|${tab.name}|${lead?.program?.name}|${lead?.program?.agent}`;
+  const hit = labelCache.get(key);
+  if (hit !== undefined) return hit;
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
-  if (!lead?.program?.agent) return base;
-  const live = clean(lead.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
-  return (tab.name === prog || !tab.named) && telling ? live : base;
+  let result = base;
+  if (lead?.program?.agent) {
+    const live = clean(lead.title);
+    // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+    const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+    const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+    if ((tab.name === prog || !tab.named) && telling) result = live;
+  }
+  if (labelCache.size > 512) labelCache.clear();
+  labelCache.set(key, result);
+  return result;
 }
 
 // Black or white text, whichever reads better on a program's background.
@@ -41,25 +60,21 @@ function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
-function savedPanels() {
-  try {
-    const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
-  } catch {}
-  return {};
-}
-
 export default class Tabs extends View {
   init() {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
+    try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
+    if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
+    this.sidebarHidden = null;
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
   }
 
+  // Writes only on an actual choice change; init hydrated the cache once.
   savePanel(space, value) {
-    const panels = savedPanels();
-    if (checking() || panels[space] === value) return;
-    localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
+    if (checking() || this.panels[space] === value) return;
+    this.panels[space] = value;
+    localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
   showPanel(value, cx) {
@@ -84,9 +99,13 @@ export default class Tabs extends View {
     this.showPanel(value, cx);
   }
 
-  syncSidebar(sidebar) {
+  // Called only on a sidebar mode/visibility transition (see render), never per paint.
+  syncSidebar(sidebar, leftMargin) {
     const previous = this.sidebarMode;
     const mode = this.sidebarMode = sidebarMode();
+    // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
+    if (leftMargin && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden))
+      run(sidebar?.hidden ? "layout.show" : "layout.hide", { id: "sheet-left-margin" });
     if (!sidebar) return;
 
     const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
@@ -108,7 +127,12 @@ export default class Tabs extends View {
   // most one every 100 ms so each shows.
   wheel(e) {
     if (e.delta_lines) {
-      if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      if (e.delta_lines.y) {
+        const now = Date.now();
+        if (now - this.swipe.last < 100) return;
+        this.swipe.last = now;
+        run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
+      }
       return;
     }
     const s = this.swipe, now = Date.now();
@@ -130,7 +154,7 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
-    const stored = savedPanels()[space.id];
+    const stored = this.panels[space.id];
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
       this.space = space.id;
@@ -156,13 +180,18 @@ export default class Tabs extends View {
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     const allPanes = panes();
+    const leadByTab = new Map();
+    for (const p of allPanes) {
+      const cur = leadByTab.get(p.tab);
+      if (!cur || (!cur.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
+    }
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
-    this.syncSidebar(sidebar);
-    // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
-    const leftMargin = findNode(root, "sheet-left-margin");
-    if (leftMargin && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden))
-      run(sidebar?.hidden ? "layout.show" : "layout.hide", { id: "sheet-left-margin" });
+    // Sidebar side-effects fire on the mode/visibility transition that originates them, not every paint.
+    if (sidebarMode() !== this.sidebarMode || Boolean(sidebar?.hidden) !== this.sidebarHidden) {
+      this.syncSidebar(sidebar, findNode(root, "sheet-left-margin"));
+      this.sidebarHidden = Boolean(sidebar?.hidden);
+    }
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(0, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
@@ -201,7 +230,7 @@ export default class Tabs extends View {
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const item = (c, i) => {
-      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
+      const lead = leadByTab.get(c.id);
       const program = lead?.program;
       const name = label(c, lead);
       const programSheet = c.active && sheetColor;
@@ -219,13 +248,13 @@ export default class Tabs extends View {
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
+        .when(!squeeze && Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
+        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(squeeze ? 7 : 6).rounded(squeeze ? 3.5 : 3).bg(t[c.status])))
+        .when(c.active, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
