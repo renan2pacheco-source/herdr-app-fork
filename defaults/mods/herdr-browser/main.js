@@ -1721,7 +1721,7 @@ export default class HerdrBrowser extends View {
 
       // Modals for Cookies / Profiles / Extensions / History / Settings
       .when(Boolean(this.modal), (el) => el.child(
-        div().absolute().inset_0().flex().items_center().justify_center().bg("rgba(0,0,0,0.45)")
+        div().absolute().inset_0().flex().items_center().justify_center().bg("#00000073")
           .on_mouse_down("left", (_e, cx) => {
             cx.stop_propagation();
             this.modal = null;
