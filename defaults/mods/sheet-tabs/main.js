@@ -65,7 +65,6 @@ export default class Tabs extends View {
     this.pressed = null;
     this.pressedIndex = null;
     this.hoverIndex = null;
-    this.slotW = {};
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
@@ -252,7 +251,16 @@ export default class Tabs extends View {
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; this.pressedIndex = i; this.hoverIndex = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-        .on_hover((hovered, cx) => { if (hovered && this.pressed && this.hoverIndex !== i) { this.hoverIndex = i; cx.notify(); } })
+        // Track the drag here, not in on_hover/on_window_mouse_move: in the
+        // sandbox GPUI delivered moves under press to every tab passed over
+        // while on_mouse_down at drag start and window-move handlers never
+        // fired with a drag active. A left-held move over a tab therefore
+        // also adopts it as the source when the press itself was missed.
+        .on_mouse_move((e, cx) => {
+          if (e.pressed_button !== "left") return;
+          if (!this.pressed) { this.pressed = c.id; this.pressedIndex = i; }
+          if (this.hoverIndex !== i) { this.hoverIndex = i; cx.notify(); }
+        })
         .on_mouse_up("left", (_e, cx) => {
           const from = this.pressed; const hadHover = this.hoverIndex !== null;
           this.pressed = null; this.pressedIndex = null; this.hoverIndex = null;
@@ -272,8 +280,7 @@ export default class Tabs extends View {
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
         // A rename or status dot on this or an earlier tab can push the active one out.
-        // Widths feed the drag hover tracking below (on_hover does not fire while pressed).
-        .on_size_change(({ width }, _cx) => { this.slotW[c.id] = width / settings().zoom; if (i <= active) this.scroll.scroll_to_item(active); })
+        .on_size_change((_size, _cx) => { if (i <= active) this.scroll.scroll_to_item(active); })
         // Drop lands after this tab (mouse_up moves to i + 1): the line marks that edge.
         .when(this.pressed && this.hoverIndex === i && this.hoverIndex !== this.pressedIndex, el => el.child(
           div().absolute().right(-2).top(2).bottom(2).w(2).rounded(1).bg(t.accent)))
@@ -316,20 +323,6 @@ export default class Tabs extends View {
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
       .child(div().relative().flex_initial().min_w(0).h_full()
         .child(h_flex().id("tab-scroll").h_full().gap(4).items_center().overflow_x_scroll().track_scroll(this.scroll)
-          .on_window_mouse_move((e, cx) => {
-            // While a tab is pressed, on_hover never fires on the tabs passed over;
-            // derive the hovered slot from the pointer position instead. The
-            // container's gap(4) and recorded slot widths give each slot's span.
-            if (!this.pressed || !e.local_position) return;
-            const x = e.local_position.x / settings().zoom + (this.scroll.offset()?.x ?? 0);
-            let start = 0, idx = shown.length - 1;
-            for (let k = 0; k < shown.length; k++) {
-              const w = this.slotW[shown[k].id] ?? 0;
-              if (x < start + w) { idx = k; break; }
-              start += w + 4;
-            }
-            if (idx !== this.hoverIndex) { this.hoverIndex = idx; cx.notify(); }
-          })
           .on_size_change((_size, _cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); } })
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
