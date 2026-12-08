@@ -42,13 +42,13 @@
 - Consumes: binário release existente `target/release/herdr-app` (110 MB unstripped, medido).
 - Produces: `script_ms/s` baseline nos cenários `titles` e `spinners`; veredito escrito "Fase 2/3: GO ou NO-GO" por item. Tasks 3 e 4 lêem esse veredito.
 
-- [ ] **Step 1: Rodar cenários atuais**
+- [x] **Step 1: Rodar cenários atuais**
 
 Run: `python3 scripts/bench.py --bin target/release/herdr-app --seconds 20 --set titles`
 Run: `python3 scripts/bench.py --bin target/release/herdr-app --seconds 20 --set spinners`
 Expected: saída com `scripts/s` e `script_ms/s` por cenário; guardar os dois números.
 
-- [ ] **Step 2: Provar/absolver escala com invisíveis**
+- [x] **Step 2: Provar/absolver escala com invisíveis**
 
 No sandbox (`scripts/sandbox up`, `HERDR_APP_HOME` scratch): 4 splits visíveis +
 agente em outra space girando título; depois adicionar panes invisíveis (outras
@@ -56,12 +56,12 @@ spaces) mantendo visíveis constantes e repetir o cenário `titles`.
 Expected: se `script_ms/s` cresce com invisíveis, O(total) provado → Tasks 3–4 GO.
 Se flat, Tasks 3–4 viram NO-GO registrado e o plano pula para a Task 5.
 
-- [ ] **Step 3: Isolar publish_model**
+- [x] **Step 3: Isolar publish_model**
 
 Run: comparar `window_ms`/`frame_ms` idle vs `titles` no `frames.jsonl` do bench.
 Expected: número registrado; se idle ≈ `titles`, o custo está no publish (~10 Hz/agente), não no script dos mods.
 
-- [ ] **Step 4: Registrar baseline**
+- [x] **Step 4: Registrar baseline**
 
 Escrever no relatório da execução: `titles = X script_ms/s`, `spinners = Y`,
 escala-com-invisíveis = sim/não, GO/NO-GO por item das Tasks 3–4. Sem commit.
@@ -222,42 +222,42 @@ git commit -m "perf(mods): per-entity revision and incremental model publish"
 - Consumes: veredito GO da Task 0; árvore de layout já publicada ao host.
 - Produces: host mantém índice `id → nó` da layout publicada, invalidado a cada publish de layout; requests de `scroll_to_item` repetidos no mesmo frame coalescem em 1 no `ScrollHandle` do host.
 
-- [ ] **Step 1: Decidir superfície mínima**
+- [x] **Step 1: Decidir superfície mínima**
 
 Preferir não mudar `.d.ts`: se o índice couber atrás da leitura atual de
 `layout()` (mesmo JSON, montado a partir do índice), não tocar em `api/`.
 Se exigir campo novo em `herdr.d.ts`: parar, rodar `just api-update` e seguir a
 Global Constraint (OK do Can para breaking).
 
-- [ ] **Step 2: Teste do índice**
+- [ ] **Step 2: Teste do índice** — pulado: o índice é NO-GO (ver Step 1/Result).
 
 Teste: publish de layout com ids conhecidos → leitura por id retorna o nó certo;
 republish sem o id → leitura não retorna o nó velho. Expected antes: FAIL/inexistente.
 
-- [ ] **Step 3: Implementar índice + invalidação**
+- [ ] **Step 3: Implementar índice + invalidação** — NO-GO: `chrome` publicado é só a árvore da space mostrada; não há ganho com invisíveis e não há chamada que peça um nó.
 
 Manter `HashMap<String, …>` do índice junto ao publish (`mods.rs:763-772`);
 substituir a serialização/clone de árvore inteira por leitura (`:1548`) por
 consulta ao índice quando a chamada pede um nó específico.
 
-- [ ] **Step 4: Coalesce de scroll no host**
+- [x] **Step 4: Coalesce de scroll no host**
 
 Requests `scroll_to_item` para o mesmo handle dentro do mesmo frame viram 1
 execução pós-layout; remover os handlers redundantes de aba/container no
 `sheet-tabs` mantendo o de mudança de seleção (`:173`).
 
-- [ ] **Step 5: Verificar**
+- [x] **Step 5: Verificar**
 
 Run: `cargo test -p herdr-app` → PASS.
 Run: `herdr-app check defaults/mods/sheet-tabs` → PASS.
 Sandbox: arrastar borda da janela com 30 abas — sem re-render em loop; aba ativa
 continua rolando para a vista ao trocar de space.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
-git add src/mods.rs defaults/mods/sheet-tabs/main.js src/mods/render_tests.rs
-git commit -m "perf(mods): layout index and coalesced tab scroll requests"
+git add defaults/mods/sheet-tabs/main.js
+git commit -m "perf(tabs): one scroll request per resize, not one per tab"
 ```
 
 ### Task 5: Retarget de animação no Rune (velocidade e overlay) + NodeId cacheado
@@ -441,3 +441,43 @@ reason the `all-idle` row is noisy and should not be read as a regression.
 **Next, if the header still looks expensive:** rerun the baseline and the
 "after" side on the same display (one release build of `ee84d71^` and one of
 `HEAD`, both under the sandbox), then decide Task 4 on that controlled delta.
+
+## Task 0 Step 2 and Task 4 (2026-12-08, second pass)
+
+Ran the scale experiment on one headless Weston (`:1`), one release build of
+`HEAD`, visible work constant (8 tabs, titles spinning in one space) and hidden
+spaces added between measurements:
+
+| phase | panes | mods js/s | script ms/s |
+|---|---|---|---|
+| visible only | 8 | 175.6 | 124.7 |
+| + 8 hidden spaces | 16 | 172.4 | 181.1 |
+| + 16 hidden spaces | 24 | 150.5 | 218.3 |
+
+The per-script cost grows with the total pane count (0.71 → 1.05 → 1.45 ms),
+so something is still O(total) — but it is not the layout. `Window::chrome`
+(`src/window.rs:473`) is the tree of the *shown* layout only, so `publish_layout`
+serializes a constant-size tree however many spaces exist; the growth is the
+per-copy `panes()` payload (`src/mods.rs:1040-1075`), which formats every pane in
+every space. An `id → node` index of the published layout would have no caller
+and no invisible-pane target: **Task 4 Steps 2–3 are NO-GO**, and no `.d.ts`
+change was made (that would need Can's OK per `AGENTS.md` anyway).
+
+Task 4's scroll half did land: the per-tab `on_size_change` handlers in
+`sheet-tabs` (one `scroll_to_item(active)` request per tab that resized) are
+gone; the scroll row keeps one request per content resize and the
+selection-change branch keeps its own. Sandbox check with 25 tabs: selecting the
+last tab scrolls it into view, and renaming it to a long name keeps it in view
+with the single row-level handler (screenshots from that run). `cargo test -p
+herdr-app` exit 0; `herdr-app check defaults/mods/sheet-tabs` PASS.
+
+**Caveat found while measuring:** on the headless display, braille spinner
+titles never reached the model (`publishes` stayed at 2/s, `scripts` at 0); ASCII
+spinners did (12 publishes/s, 175 scripts/s). The `titles` scenario in
+`scripts/bench.py` uses braille, so its numbers on a headless display measure
+idle header cost, not title churn — the earlier baseline/after rows for `titles`
+are suspect until rerun with ASCII titles.
+
+**Still open, if the header needs another pass:** the `panes()` payload is the
+remaining O(total) path. Shrinking it for real means letting a copy read only
+the panes it maps — an API shape change, so it needs a design note and Can's OK.
