@@ -49,15 +49,27 @@ test("the sidebar formats shortcut chords and secondary modifiers like the key g
   expect(formatShortcut(chord, true)).toBe("⇧⌘Page Down, ⌃-");
 });
 
-test("the first space uses layout clicks over a previously saved panel", async () => {
+// syncPanel runs during render: it learns the shown panel in-session only
+// (this.panels in memory) and never writes storage. choosePanel is the only
+// writer (savePanel), on an explicit panel choice.
+test("the first space uses layout clicks over a previously saved panel, without writing storage", async () => {
   const h = await harness();
   h.data.set("panels", '{"s1":"files","s2":"changes"}');
-  h.tabs().syncPanel({ id: "s1" }, { hidden: true }, {}, ["files", "changes"], h.cx);
+  const tabs = h.tabs();
+  tabs.syncPanel({ id: "s1" }, { hidden: true }, {}, ["files", "changes"], h.cx);
   expect(h.actions).toEqual([]);
-  expect(JSON.parse(h.data.get("panels")!)).toEqual({ s1: null, s2: "changes" });
+  expect(tabs.panels).toEqual({ s1: null, s2: "changes" });
+  expect(h.data.get("panels")).toBe('{"s1":"files","s2":"changes"}');
+  // An explicit choice is the transition that persists.
+  tabs.choosePanel({ id: "s1" }, "files", h.cx);
+  expect(JSON.parse(h.data.get("panels")!)).toEqual({ s1: "files", s2: "changes" });
+  expect(h.actions).toEqual([
+    ["layout.select", { stack: "panel-body", child: "files" }],
+    ["layout.show", { id: "panel" }],
+  ]);
 });
 
-test("a reset that interrupts panel restoration records the final closed state", async () => {
+test("a reset that interrupts panel restoration learns the final closed state without writing storage", async () => {
   const h = await harness();
   h.data.set("panels", '{"s2":"files"}');
   const tabs = h.tabs();
@@ -67,10 +79,11 @@ test("a reset that interrupts panel restoration records the final closed state",
   tabs.syncPanel({ id: "s2" }, { hidden: true }, {}, ["files"], h.cx);
   h.expire(1000);
   tabs.syncPanel({ id: "s2" }, { hidden: true }, {}, ["files"], h.cx);
-  expect(JSON.parse(h.data.get("panels")!)).toEqual({ s1: null, s2: null });
+  expect(tabs.panels).toEqual({ s1: null, s2: null });
+  expect(h.data.get("panels")).toBe('{"s2":"files"}');
 });
 
-test("closing a panel that is unavailable in this layout preserves its saved choice", async () => {
+test("closing a panel that is unavailable in this layout preserves its saved choice in-session", async () => {
   const h = await harness();
   h.data.set("panels", '{"s2":"prs"}');
   const tabs = h.tabs();
@@ -78,7 +91,8 @@ test("closing a panel that is unavailable in this layout preserves its saved cho
   tabs.syncPanel({ id: "s2" }, { hidden: false }, { active: "files" }, ["files"], h.cx);
   expect(h.actions).toEqual([["layout.hide", { id: "panel" }]]);
   tabs.syncPanel({ id: "s2" }, { hidden: true }, {}, ["files"], h.cx);
-  expect(JSON.parse(h.data.get("panels")!)).toEqual({ s1: "files", s2: "prs" });
+  expect(tabs.panels).toEqual({ s1: "files", s2: "prs" });
+  expect(h.data.get("panels")).toBe('{"s2":"prs"}');
 });
 
 test("expiring optimistic feedback cannot drop an unpin queued behind a slow pin", async () => {

@@ -5,17 +5,7 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
-// Memoized: titles repeat across renders, the Unicode regexes do not need to.
-const cleanCache = new Map();
-const clean = (s) => {
-  const key = s ?? "";
-  const hit = cleanCache.get(key);
-  if (hit !== undefined) return hit;
-  const out = key.replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
-  if (cleanCache.size > 512) cleanCache.clear();
-  cleanCache.set(key, out);
-  return out;
-};
+const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 const TAB_HEIGHT = 35;
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
