@@ -22,7 +22,7 @@ const TAB_HEIGHT = 35;
 // title, as the agents list does; a name the person gave stays.
 const labelCache = new Map();
 function label(tab, lead) {
-  const key = `${lead?.title}|${lead?.terminal}|${lead?.program?.key}|${tab.named}|${tab.name}|${lead?.program?.name}|${lead?.program?.agent}`;
+  const key = JSON.stringify([lead?.title, lead?.terminal, lead?.program?.key, tab.named, tab.name, lead?.program?.name, lead?.program?.agent]);
   const hit = labelCache.get(key);
   if (hit !== undefined) return hit;
   const prog = lead?.program?.name;
@@ -70,7 +70,7 @@ export default class Tabs extends View {
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
   }
 
-  // Writes only on an actual choice change; init hydrated the cache once.
+  // Persisted only from choosePanel (the panel-choice transition); never from render.
   savePanel(space, value) {
     if (checking() || this.panels[space] === value) return;
     this.panels[space] = value;
@@ -167,9 +167,10 @@ export default class Tabs extends View {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    // Keep choices for panels available in a different composition.
+    // Keep choices for panels available in a different composition. Render never
+    // persists: learn the shown panel in-session only; choosePanel writes it.
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
-      this.savePanel(space.id, now);
+      this.panels[space.id] = now;
     }
   }
 
@@ -186,10 +187,14 @@ export default class Tabs extends View {
       if (!cur || (!cur.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);
     }
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
-    rememberWidth(root, sidebar);
-    // Sidebar side-effects fire on the mode/visibility transition that originates them, not every paint.
-    if (sidebarMode() !== this.sidebarMode || Boolean(sidebar?.hidden) !== this.sidebarHidden) {
-      this.syncSidebar(sidebar, findNode(root, "sheet-left-margin"));
+    // No mod-side transition handler exists for external sidebar changes
+    // (layout.toggle), so this gated check in render is the hook: side-effects
+    // fire only on mode/visibility/margin transitions, never per paint.
+    const leftMargin = findNode(root, "sheet-left-margin");
+    const marginMismatch = Boolean(leftMargin) && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden);
+    if (sidebarMode() !== this.sidebarMode || Boolean(sidebar?.hidden) !== this.sidebarHidden || marginMismatch) {
+      rememberWidth(root, sidebar);
+      this.syncSidebar(sidebar, leftMargin);
       this.sidebarHidden = Boolean(sidebar?.hidden);
     }
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
