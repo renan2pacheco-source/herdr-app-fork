@@ -2012,3 +2012,32 @@ export default class Panel extends View {
     assert!(second.contains("#112233|#112233"), "{second}");
     assert!(third.contains("#445566|#445566"), "{third}");
 }
+
+/// Per-entity revision (Task 3): a copy that read `panes()` when only p1
+/// existed must not re-render when only p2 (which it never read) changes;
+/// a copy that read p1+p2 must. RED until revisions are per entity: today
+/// one global `panes` revision dirties both readers.
+#[test]
+fn panes_readers_track_the_entities_they_read() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_101, Rc::downgrade(&a));
+            copies.insert(9_102, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1", "title": "one"}]));
+        read(&a, "panes", |s| &s.panes);
+        assert!(!snapshot_changed(9_101));
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two"}]));
+        read(&b, "panes", |s| &s.panes);
+        assert!(snapshot_changed(9_101), "membership changed: A is dirty once");
+        assert!(!snapshot_changed(9_102));
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two!"}]));
+        assert!(!snapshot_changed(9_101), "A never read p2");
+        assert!(snapshot_changed(9_102), "B read p2");
+        assert!(!snapshot_changed(9_101));
+        assert!(!snapshot_changed(9_102));
+    }).join().unwrap();
+}

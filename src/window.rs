@@ -2163,6 +2163,10 @@ impl AppWindow {
     }
 
     fn publish_model(&mut self, cx: &mut Context<Self>) {
+        // Bench: rebuild+clone+compare only; the refresh below runs mod
+        // scripts, which the bench already times separately.
+        let _publish = crate::bench::timed(&crate::bench::PUBLISH_US);
+        crate::bench::count(&crate::bench::PUBLISH);
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -2238,6 +2242,7 @@ impl AppWindow {
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
         changed |= mods::publish_floats(self.float_placements());
+        drop(_publish);
         if changed {
             self.refresh_snapshot_mods(cx);
         }

@@ -10,6 +10,10 @@ pub static GRID: AtomicU64 = AtomicU64::new(0);
 pub static ROWS: AtomicU64 = AtomicU64::new(0);
 /// Microseconds spent in the window's own render.
 pub static WINDOW_US: AtomicU64 = AtomicU64::new(0);
+/// `publish_model` calls and the microseconds they spend rebuilding,
+/// cloning and comparing the snapshot (before any mod refresh runs).
+pub static PUBLISH: AtomicU64 = AtomicU64::new(0);
+pub static PUBLISH_US: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds from the window's render to the end of its paint: the
 /// main thread's work for a frame, before the GPU.
@@ -74,7 +78,7 @@ pub fn start() {
             last = now;
             let _ = writeln!(
                 f,
-                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{}}}"#,
+                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{}}}"#,
                 d[0],
                 d[1] as f64 / 1000.0,
                 d[2],
@@ -84,7 +88,9 @@ pub fn start() {
                 GRID.swap(0, Relaxed),
                 ROWS.swap(0, Relaxed),
                 WINDOW_US.swap(0, Relaxed) as f64 / 1000.0,
-                FRAME_US.swap(0, Relaxed) as f64 / 1000.0
+                FRAME_US.swap(0, Relaxed) as f64 / 1000.0,
+                PUBLISH.swap(0, Relaxed),
+                PUBLISH_US.swap(0, Relaxed) as f64 / 1000.0
             );
         }
     });
