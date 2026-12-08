@@ -457,6 +457,12 @@ struct Watched {
     programs: Option<SystemTime>,
 }
 
+/// Inputs of one built `panes()` entry (`publish_model`): the entry is
+/// reused while every field source matches. Pane id is the cache key.
+type PanePublishKey = (String, String, String, Option<String>, Option<String>, Option<String>, Option<&'static str>, Option<String>, Value, bool, bool, bool);
+/// Inputs of one built `agents()` entry; terminal address is the cache key.
+type AgentPublishKey = (String, String, String, String, usize, String, Option<String>, &'static str, Option<String>, Value, String, (u64, Option<u64>, bool, bool));
+
 pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
@@ -527,6 +533,10 @@ pub struct AppWindow {
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
     written_where: HashMap<String, String>,
+    /// Built `panes()`/`agents()` entries from the last publish, reused while
+    /// their inputs are unchanged.
+    publish_panes_cache: HashMap<String, (PanePublishKey, Value)>,
+    publish_agents_cache: HashMap<String, (AgentPublishKey, Value)>,
     /// `herdr.seen` turns written but not yet back from the core.
     written_seen: HashMap<String, u64>,
     /// Agents the person is looking at, and the turn they were shared as seen at.
@@ -656,6 +666,8 @@ impl AppWindow {
             person: settings::Person::default(),
             reply: None,
             written_where: HashMap::new(),
+            publish_panes_cache: HashMap::new(),
+            publish_agents_cache: HashMap::new(),
             written_seen: HashMap::new(),
             looked: HashMap::new(),
             watched: Watched::default(),
@@ -2167,6 +2179,12 @@ impl AppWindow {
         // scripts, which the bench already times separately.
         let _publish = crate::bench::timed(&crate::bench::PUBLISH_US);
         crate::bench::count(&crate::bench::PUBLISH);
+        // Reuse built entries while their inputs are unchanged; taken out
+        // before `m` borrows the model, restored after its last use below.
+        let mut pane_cache = std::mem::take(&mut self.publish_panes_cache);
+        let mut agent_cache = std::mem::take(&mut self.publish_agents_cache);
+        let mut next_pane_cache: HashMap<String, (PanePublishKey, Value)> = HashMap::new();
+        let mut next_agent_cache: HashMap<String, (AgentPublishKey, Value)> = HashMap::new();
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -2202,22 +2220,46 @@ impl AppWindow {
                     let title = self.terms.get(&p.id).map(|t| t.view.read(cx).title.clone()).or_else(|| {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
-                    panes.push(json!({
-                        "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
-                        "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
-                        "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
-                        "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
-                    }));
+                    let program = self.program(addr);
+                    let pane_key: PanePublishKey = (
+                        addr.to_owned(), ctx.id.clone(), title.clone().unwrap_or_default(), p.title.clone(),
+                        self.cwds.get(addr).cloned(), m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                        m.status(addr), a.and_then(|a| a.app.clone()), program.clone(), focused, zoomed,
+                        self.pane_movable(&p.id),
+                    );
+                    let pane_entry = match pane_cache.get(&p.id) {
+                        Some((key, entry)) if *key == pane_key => entry.clone(),
+                        _ => json!({
+                            "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
+                            "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                            "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": program.clone(),
+                            "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                        }),
+                    };
+                    next_pane_cache.insert(p.id.clone(), (pane_key, pane_entry.clone()));
+                    panes.push(pane_entry);
                     let Some(status) = m.status(addr) else { continue };
-                    agents.push(json!({
-                        "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
-                        "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx), "pane_name": p.title,
-                        "status": status, "app": a.and_then(|a| a.app.clone()), "program": self.program(addr), "title": title.unwrap_or_default(),
-                        "seq": a.map(|a| a.seq).unwrap_or(0),
-                        "since": self.live.get(addr).and_then(crate::hc::agent_since),
-                        "pinned": self.live.get(addr).and_then(|r| r.pointer("/labels/herdr.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-                        "focused": m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str()),
-                    }));
+                    let pinned = self.live.get(addr).and_then(|r| r.pointer("/labels/herdr.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+                    let agent_key: AgentPublishKey = (
+                        p.id.clone(), pr.id.clone(), ctx.id.clone(), m.space_name(pr, &home), ci + 1,
+                        Model::tab_name(pr, ctx), p.title.clone(), status, a.and_then(|a| a.app.clone()),
+                        program.clone(), title.clone().unwrap_or_default(),
+                        (a.map(|a| a.seq).unwrap_or(0), self.live.get(addr).and_then(crate::hc::agent_since), pinned, focused),
+                    );
+                    let agent_entry = match agent_cache.get(addr) {
+                        Some((key, entry)) if *key == agent_key => entry.clone(),
+                        _ => json!({
+                            "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
+                            "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx), "pane_name": p.title,
+                            "status": status, "app": a.and_then(|a| a.app.clone()), "program": program.clone(), "title": title.unwrap_or_default(),
+                            "seq": a.map(|a| a.seq).unwrap_or(0),
+                            "since": self.live.get(addr).and_then(crate::hc::agent_since),
+                            "pinned": pinned,
+                            "focused": focused,
+                        }),
+                    };
+                    next_agent_cache.insert(addr.to_owned(), (agent_key, agent_entry.clone()));
+                    agents.push(agent_entry);
                 }
             }
         }
@@ -2242,6 +2284,8 @@ impl AppWindow {
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
         changed |= mods::publish_floats(self.float_placements());
+        self.publish_panes_cache = next_pane_cache;
+        self.publish_agents_cache = next_agent_cache;
         drop(_publish);
         if changed {
             self.refresh_snapshot_mods(cx);

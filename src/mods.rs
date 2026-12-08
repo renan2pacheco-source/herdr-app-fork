@@ -805,6 +805,24 @@ fn publish_changed(key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -
     changed
 }
 
+/// Replaces one list part of the snapshot by moving `v` in (no clone);
+/// an equal list is left untouched. Returns whether it changed.
+fn publish_list(key: &'static str, v: Value, get: fn(&mut Snapshot) -> &mut Value) -> bool {
+    let changed = SNAPSHOT.with_borrow_mut(|s| {
+        let slot = get(s);
+        if *slot == v {
+            return false;
+        }
+        let old = std::mem::replace(slot, v);
+        bump_entity_revisions(key, &old, slot);
+        true
+    });
+    if changed {
+        REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+    }
+    changed
+}
+
 pub fn publish_layout(layout: &Node) -> bool {
     let v = serde_json::to_value(layout).unwrap_or(Value::Null);
     fn keys(layout: &Value) -> impl Iterator<Item = &String> {
@@ -823,13 +841,13 @@ pub fn publish_unavailable_layout_options(v: Value) -> bool {
     publish("unavailableLayoutOptions", |s| (std::mem::replace(&mut s.unavailable_layout_options, v.clone()), v))
 }
 pub fn publish_machines(v: Value) -> bool {
-    publish("machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
+    publish_list("machines", v, |s| &mut s.machines)
 }
 pub fn publish_spaces(v: Value) -> bool {
-    publish("spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
+    publish_list("spaces", v, |s| &mut s.spaces)
 }
 pub fn publish_agents(v: Value) -> bool {
-    publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
+    publish_list("agents", v, |s| &mut s.agents)
 }
 pub fn panes_scrolled() {
     REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
@@ -888,7 +906,7 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
 }
 
 pub fn publish_panes(v: Value) -> bool {
-    publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
+    publish_list("panes", v, |s| &mut s.panes)
 }
 pub fn publish_terminals(mut v: Value) -> bool {
     publish("terminals", |s| {
