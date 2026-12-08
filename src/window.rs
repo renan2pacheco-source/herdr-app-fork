@@ -7370,6 +7370,32 @@ mod tests {
         (view, cx)
     }
 
+    /// The Phase C entry cache must not serve a stale pane entry: mutating
+    /// one fingerprint source (cwd, then live title) and republishing must
+    /// rebuild the entry with the new value.
+    #[gpui::test]
+    fn publish_rebuilds_pane_entry_when_source_fields_change(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let (view, cx) = open_window(cx, "unused", "export default () => null;", json!({"id":"test","type":"row","children":[]}));
+        view.update_in(cx, |this, _window, cx| {
+            this.model = swap_model();
+            this.cwds.insert("t1".into(), "/old".into());
+            this.live.insert("t1".into(), json!({"title": "first"}));
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["cwd"], json!("/old"), "{entry}");
+            assert_eq!(entry["title"], json!("first"), "{entry}");
+            this.cwds.insert("t1".into(), "/new".into());
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["cwd"], json!("/new"), "cwd is part of PanePublishKey: {entry}");
+            this.live.insert("t1".into(), json!({"title": "second"}));
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["title"], json!("second"), "title is part of PanePublishKey: {entry}");
+        });
+    }
+
     #[test]
     fn initial_options_preserve_saved_clicks() {
         in_own_process("saved_clicks_with_options");
