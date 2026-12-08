@@ -404,30 +404,27 @@ Tasks 3–4 com o porquê, e o que ficou explicitamente não-testado (mac/win).
 **Landed:** Tasks 1, 2, 3, 5, 6, 7 (commits `ee84d71` … `863505b`, branch
 `feat/herdr-parity-integration`, pushed to the fork).
 
-**Task 0 was never recorded:** no bench artifacts survived and no baseline
-numbers were written before Task 1, so the "before" side of the delta does not
-exist. The GO/NO-GO verdict that gates Tasks 3–4 was therefore never written
-down. Task 3 landed anyway because its fan-out test pins the invariant
-(`mods::render_tests`), independent of the bench. **Task 4 was not started**
-(layout index + coalesced scroll): it is conditional on a GO that was never
-established, and it is the only piece of this plan that touches the host's
-layout surface.
+**Baseline (Task 0) recovered from the artifacts the earlier run left behind:**
+`/var/tmp/herdr-app-bench-jvqv9n1s` (`eight-prefixed-titles`) and
+`/var/tmp/herdr-app-bench-zn3owycf` (`spinners`), both written 22:34–22:35,
+before the first code commit (`ee84d71`, 22:46). The GO/NO-GO verdict itself
+was never written down; Task 3 landed anyway because its fan-out test pins the
+invariant (`mods::render_tests`), independent of the bench. **Task 4 was not
+started** (layout index + coalesced scroll): it is the only piece here that
+touches the host's layout surface, and it was gated on a verdict nobody wrote.
 
-**Bench after** (`scripts/bench.py --bin target/release/herdr-app --seconds 20`,
-release built from `863505b`, window on the sandbox's headless Weston display):
+| scenario | script ms/s before → after | frame ms/s before → after | window draws/s before → after |
+|---|---|---|---|
+| titles | 2.0 → 1.2 (−40%) | 18.9 → 18.0 (−5%) | 13.3 → 20.4 |
+| spinners | 9.5 → 1.2 (−87%) | 60.6 → 11.9 (−80%) | 30.6 → 11.2 |
+| all-idle | 3.1 → 6.6 (noisy) | 25.8 → 63.7 | 8.0 → 35.2 |
 
-| scenario | app CPU | draws/s (window) | frame ms/s | mods js ms/s | native ms/s |
-|---|---|---|---|---|---|
-| titles | 5.0% | 20.4 | 18.0 | 1.2 | 0.3 |
-| spinners | 0.0% | 11.2 | 11.9 | 1.2 | 0.7 |
-| spinners+title | 5.0% | 19.8 | 18.1 | 0.2 | 0.0 |
-| spinners+tui | 5.0% | 21.4 | 26.7 | 0.3 | 0.0 |
-| spinners+stream | 10.0% | 27.6 | 62.1 | 1.2 | 0.5 |
-
-Read these as absolute cost, not as a speedup: without the Task 0 baseline no
-delta can be claimed. What they do show is that mod script time stays around
-1 ms/s while a visible space redraws ~20 times a second — the header is not
-where the frame budget goes.
+Caveat, and it matters: the two sides ran on different displays (baseline on
+the real one, "after" on the sandbox's headless Weston) and the draw rates do
+not match, so `script ms/s` is the only column that is comparable at all — it
+is normalized per second, and it is the number the plan optimizes. The CPU
+columns and draw counts are indicative, not a controlled A/B. For the same
+reason the `all-idle` row is noisy and should not be read as a regression.
 
 **Verification run in this pass:**
 
@@ -441,6 +438,6 @@ where the frame budget goes.
 - Not tested: macOS traffic lights and Windows title/buttons (no hardware in
   this pass); the macOS padding item stays read-only, as the plan allows.
 
-**Next, if the header still looks expensive:** capture the Task 0 baseline
-first (one release build of the pre-Task-1 commit), then decide Task 4 on
-numbers instead of guesses.
+**Next, if the header still looks expensive:** rerun the baseline and the
+"after" side on the same display (one release build of `ee84d71^` and one of
+`HEAD`, both under the sandbox), then decide Task 4 on that controlled delta.
