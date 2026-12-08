@@ -1,6 +1,7 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
+import { snapAgents, snapFocused, snapPanes, snapSpaces, snapTerminals } from "./snapshot.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -8,16 +9,16 @@ const sections = { blocked: "Needs you", done: "Done", working: "Working", idle:
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
 
 // Keep the same title rules as the shipped Agents list.
-const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
-function labelsFor(list) {
+export function labelsFor(list) {
   const leads = new Map();
-  for (const pane of panes()) {
+  for (const pane of snapPanes()) {
     if (!pane.terminal) continue;
     const lead = leads.get(pane.tab);
     if (!lead || (!lead.program?.agent && (pane.program?.agent || (!lead.focused && pane.focused)))) leads.set(pane.tab, pane);
   }
-  const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+  const tabs = new Map(snapSpaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
   const counts = new Map();
   for (const a of list) counts.set(a.tab, (counts.get(a.tab) ?? 0) + 1);
   const labels = new Map();
@@ -42,7 +43,7 @@ function labelsFor(list) {
   return labels;
 }
 
-function age(ms) {
+export function age(ms) {
   const minutes = Math.floor(ms / 60000);
   if (minutes < 1) return "<1m";
   if (minutes < 60) return `${minutes}m`;
@@ -50,14 +51,14 @@ function age(ms) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
-function appIcon(program, size, t) {
+export function appIcon(program, size, t) {
   if (!program?.icon) return null;
   return program.tint
     ? svg(program.icon).size(size).flex_none().text_color(t.foreground)
     : image(program.icon).size(size).flex_none();
 }
 
-function mark(t, status, compact = false) {
+export function mark(t, status, compact = false) {
   if (status === "blocked") return h_flex().h(18).px(compact ? 4 : 6).flex_none().items_center().justify_center().rounded(5)
     .bg(t.blocked + "26").text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
   const slot = h_flex().w(14).flex_none().items_center().justify_center();
@@ -246,9 +247,9 @@ export class AgentList {
   }
 
   rows(t, rail) {
-    const all = terminals();
+    const all = snapTerminals();
     if (this.persist) this.restorePins(all);
-    const list = agents().map(agent => {
+    const list = snapAgents().map(agent => {
       const request = this.pendingPins.get(agent.address);
       if (!request?.visible) return agent;
       if (request.accepted && agent.pinned === request.pinned) {
@@ -296,7 +297,7 @@ export class AgentList {
       .child(mark(t, a.status, true))));
 
     const titles = labelsFor(ordered.map(({ agent }) => agent));
-    const shown = focused()?.agent;
+    const shown = snapFocused()?.agent;
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];
     for (const item of rest) {
       const { agent, state } = item;

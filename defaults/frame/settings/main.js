@@ -10,6 +10,7 @@ const SECTIONS = [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
   { id: "machines", title: "Machines", icon: "server" },
+  { id: "integrations", title: "Integrações", icon: "plug" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -26,14 +27,92 @@ const APPEARANCES = [
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 
+const FORM_PROVIDERS = [
+  {
+    id: "bitbucket",
+    group: "review",
+    title: "Bitbucket",
+    desc: "Pull requests e status de revisão via workspace e App Password.",
+    fields: [
+      { key: "workspace", label: "Workspace", placeholder: "meu-workspace" },
+      { key: "username", label: "Usuário ou e-mail", placeholder: "nome@empresa.com" },
+      { key: "app_password", label: "App Password / Token", placeholder: "ATBB...", masked: true },
+    ],
+    summary: (d) => (d.workspace ? (d.username ? `${d.workspace} · ${d.username}` : d.workspace) : null),
+  },
+  {
+    id: "azure_devops",
+    group: "review",
+    title: "Azure DevOps",
+    desc: "Pull requests e checks via URL da organização e PAT.",
+    fields: [
+      { key: "org_url", label: "URL da organização", placeholder: "https://dev.azure.com/sua-org" },
+      { key: "token", label: "Personal Access Token", placeholder: "PAT...", masked: true },
+    ],
+    summary: (d) => d.org_url || null,
+  },
+  {
+    id: "gitea",
+    group: "review",
+    title: "Gitea",
+    desc: "Pull requests e checks em instância Gitea via token.",
+    fields: [
+      { key: "base_url", label: "URL da instância", placeholder: "https://gitea.empresa.com" },
+      { key: "token", label: "Personal Access Token", placeholder: "Token...", masked: true },
+    ],
+    summary: (d) => d.base_url || null,
+  },
+  {
+    id: "linear",
+    group: "task",
+    title: "Linear",
+    desc: "Issues e ciclos usados pela skill herdr-linear e pelos agentes.",
+    fields: [
+      { key: "api_key", label: "API Key", placeholder: "lin_api_...", masked: true },
+    ],
+    testCmd: ["herdr-linear", "connection", "status"],
+    summary: (d, st) => st?.account || (d.api_key ? "Chave salva" : null),
+  },
+  {
+    id: "jira",
+    group: "task",
+    title: "Jira",
+    desc: "Issues e transições usados pela skill herdr-jira e pelos agentes.",
+    fields: [
+      { key: "base_url", label: "URL base", placeholder: "https://empresa.atlassian.net" },
+      { key: "email", label: "E-mail (Cloud; opcional no Server/DC)", placeholder: "voce@empresa.com", optional: true },
+      { key: "api_token", label: "API Token / PAT", placeholder: "ATATT3...", masked: true },
+    ],
+    testCmd: ["herdr-jira", "connection", "status"],
+    summary: (d, st) => st?.account || d.base_url || null,
+  },
+];
+
 export default class Settings extends View {
   init(_props, cx) {
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
+    this.history = [this.section];
+    this.historyAt = 0;
+    this.sectionQuery = "";
+    this.searchInput = InputState.new({ placeholder: "Search Settings" });
+    this.searchInput.on("change", (_e, cx) => {
+      this.sectionQuery = this.searchInput.value();
+      cx.notify();
+    });
     this.picking = null; // "font" | "ui_font" | "wsl" while its list is open
     this.filter = "";
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
+    this.themePicking = { dark: false, light: false };
+    this.themeNames = [];
+    this.themeMatches = ["graphite", "ink", "moss", "paper"];
+    this.themeColors = Object.create(null);
+    this.themeFilter = "";
+    this.themeFilterInput = InputState.new({ placeholder: "Filter themes..." });
+    this.themeFilterInput.on("change", (_e, cx) => { this.themeFilter = this.themeFilterInput.value(); this.filterThemes(cx); cx.notify(); });
+    // Theme names load on first picker open, not here: listing the folder in init
+    // makes every settings render pay for it (and breaks check/test harnesses).
     this.renameInput = InputState.new();
     this.renameInput.on("focus", (_e, cx) => { this.renameFocused = true; cx.notify(); });
     this.renameInput.on("blur", (_e, cx) => { this.renameFocused = false; cx.notify(); });
@@ -57,11 +136,45 @@ export default class Settings extends View {
     this.machineNotice = null;
     this.wslDistros = [];
     this.wslListError = null;
+    this.gh = { status: "checking", user: null, detail: null, brokenShim: false };
+    this.ghLoading = false;
+    this.ghConnecting = false;
+    this.ghConnectingSince = null;
+    this.ghDisconnecting = false;
+    this.ghDisconnectingSince = null;
+    this.ghNotice = null;
+    this.glab = { status: "checking", user: null, detail: null };
+    this.glabLoading = false;
+    this.glabConnecting = false;
+    this.glabConnectingSince = null;
+    this.glabDisconnecting = false;
+    this.glabDisconnectingSince = null;
+    this.glabNotice = null;
+    this.intData = {};
+    this.intRaw = {};
+    this.intInputs = {};
+    this.intFocused = null;
+    this.intEditing = null;
+    this.intTesting = {};
+    this.intTestResult = {};
+    this.intNotice = {};
+    for (const p of FORM_PROVIDERS) {
+      this.intInputs[p.id] = {};
+      for (const f of p.fields) {
+        const st = InputState.new({ placeholder: f.placeholder });
+        if (f.masked) st.set_masked(true);
+        const focusKey = `${p.id}:${f.key}`;
+        st.on("focus", (_e, cx) => { this.intFocused = focusKey; cx.notify(); });
+        st.on("blur", (_e, cx) => { if (this.intFocused === focusKey) this.intFocused = null; cx.notify(); });
+        this.intInputs[p.id][f.key] = st;
+      }
+    }
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
+      if (this.section === "integrations") await this.loadIntegrations();
       cx.notify();
     });
     // After "Check now": follow the look (the answer comes from the app), then
@@ -73,11 +186,51 @@ export default class Settings extends View {
       cx.notify();
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines") return;
-      cx.spawn(async (cx) => {
-        await this.loadMachines();
-        cx.notify();
-      });
+      if (this.section === "machines") {
+        cx.spawn(async (cx) => {
+          await this.loadMachines();
+          cx.notify();
+        });
+      } else if (this.section === "integrations" && (this.ghConnecting || this.ghDisconnecting || this.glabConnecting || this.glabDisconnecting)) {
+        cx.spawn(async (cx) => {
+          await this.loadIntegrations();
+          if (this.ghConnecting && this.gh.status === "connected") {
+            this.ghConnecting = false;
+            this.ghConnectingSince = null;
+            this.ghNotice = null;
+          } else if (this.ghConnecting && Date.now() - this.ghConnectingSince > 300_000) {
+            this.ghConnecting = false;
+            this.ghConnectingSince = null;
+            this.ghNotice = "Login não concluído. Use Verificar após autenticar no terminal.";
+          } else if (this.ghDisconnecting && this.gh.status === "not-authenticated") {
+            this.ghDisconnecting = false;
+            this.ghDisconnectingSince = null;
+            this.ghNotice = "Sessão do GitHub desconectada.";
+          } else if (this.ghDisconnecting && Date.now() - this.ghDisconnectingSince > 300_000) {
+            this.ghDisconnecting = false;
+            this.ghDisconnectingSince = null;
+            this.ghNotice = "Logout não confirmado. Use Verificar para conferir o estado.";
+          }
+          if (this.glabConnecting && this.glab.status === "connected") {
+            this.glabConnecting = false;
+            this.glabConnectingSince = null;
+            this.glabNotice = null;
+          } else if (this.glabConnecting && Date.now() - this.glabConnectingSince > 300_000) {
+            this.glabConnecting = false;
+            this.glabConnectingSince = null;
+            this.glabNotice = "Login não concluído. Use Verificar após autenticar no terminal.";
+          } else if (this.glabDisconnecting && this.glab.status === "not-authenticated") {
+            this.glabDisconnecting = false;
+            this.glabDisconnectingSince = null;
+            this.glabNotice = "Sessão do GitLab desconectada.";
+          } else if (this.glabDisconnecting && Date.now() - this.glabDisconnectingSince > 300_000) {
+            this.glabDisconnecting = false;
+            this.glabDisconnectingSince = null;
+            this.glabNotice = "Logout não confirmado. Use Verificar para conferir o estado.";
+          }
+          cx.notify();
+        });
+      }
     });
   }
 
@@ -176,7 +329,7 @@ export default class Settings extends View {
   }
 
   card(t, rows) {
-    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.surface);
+    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.background);
   }
 
   group(t, title, rows, caption) {
@@ -213,12 +366,12 @@ export default class Settings extends View {
       .id(id)
       .px(12)
       .py(5)
-      .rounded(7)
+      .rounded(14)
       .border_1()
       .border_color(t.border)
-      .bg(t.raised)
+      .bg(t.chrome)
       .cursor_pointer()
-      .text_size(13)
+      .text_size(12.5)
       .text_color(t.foreground)
       .hover((s) => s.bg(t.hover))
       .on_click(onClick)
@@ -243,10 +396,10 @@ export default class Settings extends View {
         .child(label);
     return h_flex()
       .items_center()
-      .rounded(7)
+      .rounded(14)
       .border_1()
       .border_color(t.border)
-      .bg(t.raised)
+      .bg(t.chrome)
       .overflow_hidden()
       .child(b("minus", "\u2212", onMinus))
       .child(div().w(54).text_size(13).text_color(t.foreground).flex().justify_center().child(value))
@@ -472,51 +625,154 @@ export default class Settings extends View {
       );
   }
 
-  themePicker(t, light) {
+  // A settings frame can't afford themes(): it resolves every palette into ~30 colors
+  // each, which blows the script's render budget with hundreds of installed themes.
+  // List the files once, then load only the two colors the visible rows draw.
+  async loadThemes(cx) {
+    try {
+      const listing = await exec("ls", ["-1", `${appHome()}/themes`]);
+      if (listing.code !== 0) return;
+      this.themeNames = listing.stdout.split(/\r?\n/).filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)).sort();
+      this.filterThemes(cx);
+      cx.notify();
+    } catch (_) { /* no themes folder: the built-in presets still work */ }
+  }
+
+  loadThemeColors(names, cx) {
+    const missing = names.filter((n) => !(n in this.themeColors));
+    if (!missing.length) return;
+    cx.spawn(async (cx) => {
+      for (const name of missing) {
+        try {
+          const d = JSON.parse(await readTextFile(`${appHome()}/themes/${name}.json`));
+          this.themeColors[name] = { background: d.background, accent: d.colors?.accent || d.ansi?.[4] || d.foreground };
+        } catch (_) {
+          this.themeColors[name] = null;
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  // Filtering runs here, in event handlers — never in render: scanning hundreds of
+  // installed theme names inside render blows the script's budget ("interrupted").
+  filterThemes(cx) {
+    const q = this.themeFilter.toLowerCase();
+    const excluded = layouts();
+    this.themeMatches = ["graphite", "ink", "moss", "paper", ...this.themeNames]
+      .filter((n) => (n === shared("layout") || !excluded.includes(n)) && n.toLowerCase().includes(q));
+    const s = settings();
+    this.loadThemeColors([...this.themeMatches.slice(0, 12), s.theme_light, s.theme_dark].filter(Boolean), cx);
+  }
+
+  themePicker(t, light, cx) {
     const s = settings();
     const current = light ? s.theme_light : s.theme_dark;
-    return h_flex()
-      .max_w_full()
-      .flex_wrap()
-      .gap(6)
-      .children(
-        // A theme named like a layout (themes/win98.json) is that layout's own.
-        themes()
-          .filter((x) => Boolean(x.light) === light && (x.name === shared("layout") || !layouts().includes(x.name)))
-          .map(({ name, colors: c }) => {
-          const on = name === current;
-          const label = name.replace(/[-_]+/g, " ").replace(/(^|\s)\p{L}/gu, (initial) => initial.toUpperCase());
-          const dot = (color) => div().w(6).h(6).rounded(3).bg(color);
-          return this.pickerTile(t, on)
-            .id(`st-t-${name}`)
-            .role("button")
-            .accessibility_label(label)
-            .aria_selected(on)
-            .tooltip(label)
-            .w(90)
-            .on_click((_e, cx) => {
-              run("app.theme", { name });
-              cx.notify();
-            })
-            .child(
-              v_flex()
-                .h(30)
-                .w_full()
-                .p(5)
-                .justify_end()
-                .gap(3)
-                .rounded(6)
+    const which = light ? "light" : "dark";
+    const open = this.themePicking[which];
+    const labelOf = (name) => name.replace(/[-_]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+    const matches = this.themeMatches;
+    const fallback = { background: t.background, accent: t.accent };
+    const item = (name) => ({ name, label: labelOf(name), colors: this.themeColors[name] || fallback });
+    const shown = matches.slice(0, 12).map(item);
+    const selected = current ? item(current) : null;
+    const close = (cx) => {
+      this.themePicking[which] = false;
+      this.handle.focus();
+      cx.notify();
+    };
+    const swatch = (colors) =>
+      h_flex()
+        .w(18)
+        .h(10)
+        .overflow_hidden()
+        .rounded(3)
+        .child(div().w(9).h(12).bg(colors.background))
+        .child(div().w(9).h(12).bg(colors.accent));
+    const label = selected?.label ?? current ?? "Theme";
+    const trigger = h_flex()
+      .id(`st-t-${which}`)
+      .px(7)
+      .py(3)
+      .gap(7)
+      .items_center()
+      .rounded(7)
+      .border_1()
+      .border_color(open ? t.accent : t.border)
+      .bg(t.raised)
+      .cursor_pointer()
+      .on_click((_e, cx) => {
+        this.themePicking[which] = !open;
+        this.themeFilter = "";
+        this.themeFilterInput.set_value("");
+        if (!open) {
+          this.themeFilterInput.focus();
+          if (this.themeNames.length) this.filterThemes(cx);
+          else cx.spawn(async (cx) => this.loadThemes(cx));
+        }
+        else this.handle.focus();
+        cx.notify();
+      })
+      .when(Boolean(selected), (el) => el.child(swatch(selected.colors || fallback)))
+      .child(div().text_size(13).text_color(t.foreground).child(label))
+      .child(div().w(16).h(16).rounded(8).bg(t.hover).text_center().text_size(10).text_color(t.muted).child("⇅"));
+    return Popup.new(`st-tp-${which}`, trigger).when(open, (el) => el.content(
+      v_flex()
+        .id(`st-theme-list-${which}`)
+        .w(268)
+        .on_mouse_down_out((_e, cx) => close(cx))
+        .rounded(8)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+        .child(
+          h_flex()
+            .px(12)
+            .py(1)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .border_b(1)
+            .border_color(t.border)
+            .child(svg("mods/workspace-chrome/search.svg").size(12).text_color(t.muted))
+            .child(Input.new(this.themeFilterInput).h(28).text_color(t.foreground))
+            .child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10).text_color(t.muted).child("Esc")),
+        )
+        .child(
+          div()
+            .id(`st-tl-${which}`)
+            .h(340)
+            .p(3)
+            .overflow_y_scrollbar()
+            .children(shown.map((item) => {
+              const on = item.name === current;
+              return h_flex()
+                .id(`st-ti-${which}-${item.name}`)
+                .h(35)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .tooltip(item.label)
                 .border_1()
-                .border_color(t.border)
-                .bg(c.background)
-                .child(div().h(3).w(36).rounded(2).bg(c.terminal_foreground))
-                .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
-            )
-            .child(
-              div().w_full().truncate().text_center().text_size(11).text_color(on ? t.foreground : t.muted).child(label),
-            );
-        }),
-      );
+                .border_color(on ? t.accent : t.background)
+                .when(on, (e) => e.bg(t.selected))
+                .when(!on, (e) => e.hover((s) => s.bg(t.hover)))
+                .on_click((_e, cx) => {
+                  run("app.theme", { name: item.name });
+                  close(cx);
+                })
+                .when(on, (e) => e.child(div().w(10).text_size(11).text_color(t.accent).child("✓")))
+                .child(swatch(item.colors))
+                .child(div().truncate().text_size(13.5).font_medium().text_color(t.foreground).child(item.label));
+            })),
+        )
+        .when(matches.length > shown.length, (e) =>
+          e.child(div().px(12).py(6).text_size(11).text_color(t.muted).child("More results below")),
+        ),
+    ));
   }
 
   // The font in use, written in itself; a click opens the list.
@@ -663,8 +919,8 @@ export default class Settings extends View {
       .child(this.layoutPicker(t, cx))
       .child(this.group(t, "Theme", [
         this.row(t, "Appearance", "Light or dark, or as your system is now.", this.appearancePicker(t, cx)),
-        this.row(t, "Dark", null, this.themePicker(t, false)),
-        this.row(t, "Light", null, this.themePicker(t, true)),
+        this.row(t, "Dark", null, this.themePicker(t, false, cx)),
+        this.row(t, "Light", null, this.themePicker(t, true, cx)),
       ], "For the layout you're in: each layout keeps its own light and dark theme."))
       .child(this.group(t, "Size and fonts", typography));
   }
@@ -959,6 +1215,580 @@ export default class Settings extends View {
     return this.group(t, "Machines", [...rows, footer], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
   }
 
+  // Integrações ----------------------------------------------------------
+
+  openExternalUrl(url) {
+    const plat = window()?.platform;
+    const cmd = plat === "macos" ? "open" : plat === "windows" ? "cmd" : "xdg-open";
+    const args = plat === "windows" ? ["/c", "start", "", url] : [url];
+    exec(cmd, args).catch(() => null);
+  }
+
+  integrationPath(id) {
+    return `${appHome()}/integrations/${id}.json`;
+  }
+
+  async loadFormProviders() {
+    await Promise.all(
+      FORM_PROVIDERS.map(async (p) => {
+        try {
+          const raw = await readTextFile(this.integrationPath(p.id));
+          this.intRaw[p.id] = raw;
+          this.intData[p.id] = raw ? (JSON.parse(raw) ?? {}) : {};
+        } catch {
+          this.intRaw[p.id] = null;
+          this.intData[p.id] = {};
+        }
+      }),
+    );
+  }
+
+  async loadGitLab() {
+    if (this.glabLoading) return;
+    this.glabLoading = true;
+    try {
+      const ver = await exec("glab", ["--version"]);
+      if (ver.code !== 0) {
+        this.glab = { status: "not-installed", user: null, detail: null };
+        return;
+      }
+      const auth = await exec("glab", ["auth", "status"]);
+      const out = `${auth.stdout ?? ""}\n${auth.stderr ?? ""}`;
+      if (auth.code === 0) {
+        const m = out.match(/Logged in to [^\s]+ as ([^\s(]+)/i);
+        this.glab = { status: "connected", user: m ? m[1] : null, detail: null };
+      } else {
+        const loggedOut = /not logged|no token|no accounts/i.test(out);
+        this.glab = loggedOut
+          ? { status: "not-authenticated", user: null, detail: null }
+          : { status: "error", user: null, detail: "A GitLab CLI não conseguiu verificar a sessão." };
+      }
+    } catch {
+      this.glab = { status: "not-installed", user: null, detail: null };
+    } finally {
+      this.glabLoading = false;
+    }
+  }
+
+  async loadIntegrations() {
+    await Promise.all([this.loadGitHub(), this.loadGitLab(), this.loadFormProviders()]);
+  }
+
+  async loadGitHub() {
+    if (this.ghLoading) return;
+    this.ghLoading = true;
+    try {
+      const ver = await exec("gh", ["--version"]);
+      if (ver.code !== 0) {
+        const err = `${ver.stderr ?? ""}\n${ver.stdout ?? ""}`.trim();
+        const brokenShim = /mise/i.test(err);
+        this.gh = {
+          status: "not-installed",
+          user: null,
+          detail: brokenShim ? "Shim do gh no mise sem binário instalado." : null,
+          brokenShim,
+        };
+        return;
+      }
+      const auth = await exec("gh", ["auth", "status", "-h", "github.com"]);
+      if (auth.code === 0) {
+        const api = await exec("gh", ["api", "user", "--jq", ".login"]);
+        const user = api.code === 0 ? api.stdout?.trim() : "";
+        if (user) {
+          this.gh = { status: "connected", user, detail: null, brokenShim: false };
+        } else {
+          this.gh = {
+            status: "error",
+            user: null,
+            detail: "Não foi possível confirmar a sessão pela API do GitHub. Verifique a conexão e tente novamente.",
+            brokenShim: false,
+          };
+        }
+      } else {
+        const output = `${auth.stdout ?? ""}\n${auth.stderr ?? ""}`;
+        const loggedOut = /not logged (?:in|into)|not authenticated|no valid auth/i.test(output);
+        this.gh = loggedOut
+          ? { status: "not-authenticated", user: null, detail: null, brokenShim: false }
+          : { status: "error", user: null, detail: "A GitHub CLI não conseguiu verificar a sessão.", brokenShim: false };
+      }
+    } catch {
+      this.gh = { status: "not-installed", user: null, detail: null, brokenShim: false };
+    } finally {
+      this.ghLoading = false;
+    }
+  }
+
+  connectGitLab(cx) {
+    this.glabConnecting = true;
+    this.glabConnectingSince = Date.now();
+    this.glabNotice = "Abrindo terminal para autenticar no GitLab...";
+    cx.notify();
+    run("tab.new", { name: "GitLab Login", argv: ["glab", "auth", "login"], focus: true });
+  }
+
+  disconnectGitLab(cx) {
+    if (this.glabDisconnecting) return;
+    this.glabDisconnecting = true;
+    this.glabDisconnectingSince = Date.now();
+    this.glabNotice = "Confirme a desconexão no terminal. A tela será atualizada quando o estado mudar.";
+    cx.notify();
+    try {
+      run("tab.new", { name: "GitLab Logout", argv: ["glab", "auth", "logout"], focus: true });
+    } catch (err) {
+      this.glabDisconnecting = false;
+      this.glabDisconnectingSince = null;
+      this.glabNotice = String(err);
+    }
+  }
+
+  isProviderConfigured(p) {
+    const d = this.intData[p.id] ?? {};
+    return p.fields.every((f) => f.optional || (typeof d[f.key] === "string" && d[f.key].trim().length > 0));
+  }
+
+  openProviderEdit(p, cx) {
+    if (this.intEditing === p.id) {
+      this.intEditing = null;
+      this.handle.focus();
+      cx.notify();
+      return;
+    }
+    const d = this.intData[p.id] ?? {};
+    for (const f of p.fields) {
+      this.intInputs[p.id][f.key].set_value(typeof d[f.key] === "string" ? d[f.key] : "");
+    }
+    this.intEditing = p.id;
+    this.intNotice[p.id] = null;
+    if (p.fields[0]) this.intInputs[p.id][p.fields[0].key].focus();
+    cx.notify();
+  }
+
+  async writeIntegrationFile(id, data) {
+    const dir = `${appHome()}/integrations`;
+    const path = this.integrationPath(id);
+    if (window()?.platform === "windows") {
+      await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir]).catch(() => null);
+    } else {
+      await exec("mkdir", ["-p", dir]).catch(() => null);
+    }
+    const text = JSON.stringify(data, null, 2) + "\n";
+    await writeTextFile(path, text, this.intRaw[id] ?? null);
+    this.intRaw[id] = text;
+    if (window()?.platform !== "windows") {
+      await exec("chmod", ["600", path]).catch(() => null);
+    }
+  }
+
+  async saveProvider(p, cx) {
+    const next = {};
+    for (const f of p.fields) {
+      const val = this.intInputs[p.id][f.key].value().trim();
+      if (!f.optional && !val) {
+        this.intNotice[p.id] = `Preencha o campo obrigatório: ${f.label}.`;
+        cx.notify();
+        return;
+      }
+      if (val) next[f.key] = val;
+    }
+    try {
+      await this.writeIntegrationFile(p.id, next);
+      this.intData[p.id] = next;
+      this.intEditing = null;
+      this.intNotice[p.id] = "Credenciais salvas.";
+      this.handle.focus();
+      cx.notify();
+      if (p.testCmd) await this.testProvider(p, cx);
+    } catch (err) {
+      this.intNotice[p.id] = `Erro ao salvar: ${err?.message ?? err}`;
+      cx.notify();
+    }
+  }
+
+  async clearProvider(p, cx) {
+    try {
+      await this.writeIntegrationFile(p.id, {});
+      this.intData[p.id] = {};
+      this.intTestResult[p.id] = null;
+      this.intEditing = null;
+      for (const f of p.fields) this.intInputs[p.id][f.key].set_value("");
+      this.intNotice[p.id] = "Credenciais removidas.";
+    } catch (err) {
+      this.intNotice[p.id] = `Erro ao remover: ${err?.message ?? err}`;
+    }
+    cx.notify();
+  }
+
+  async testProvider(p, cx) {
+    if (!p.testCmd || this.intTesting[p.id]) return;
+    this.intTesting[p.id] = true;
+    this.intNotice[p.id] = "Testando conexão\u2026";
+    cx.notify();
+    try {
+      const res = await exec(p.testCmd[0], p.testCmd.slice(1));
+      const out = `${res.stdout ?? ""}`.trim();
+      let parsed = null;
+      try { parsed = out ? JSON.parse(out) : null; } catch { parsed = null; }
+      if (res.code === 0 && parsed?.configured) {
+        this.intTestResult[p.id] = { ok: true, account: parsed.account ?? null };
+        this.intNotice[p.id] = parsed.account ? `Conexão OK · ${parsed.account}` : "Conexão OK.";
+      } else {
+        const errMsg = parsed?.error || `${res.stderr ?? ""}`.trim() || out || "Falha ao testar conexão.";
+        this.intTestResult[p.id] = { ok: false, account: null };
+        this.intNotice[p.id] = errMsg;
+      }
+    } catch (err) {
+      this.intTestResult[p.id] = { ok: false, account: null };
+      this.intNotice[p.id] = `Erro ao executar ${p.testCmd[0]}: ${err?.message ?? err}`;
+    } finally {
+      this.intTesting[p.id] = false;
+      cx.notify();
+    }
+  }
+
+  connectGitHub(cx) {
+    this.ghConnecting = true;
+    this.ghConnectingSince = Date.now();
+    this.ghNotice = "Abrindo terminal para autenticar no GitHub...";
+    cx.notify();
+    run("tab.new", { name: "GitHub Login", argv: ["gh", "auth", "login", "--web"], focus: true });
+  }
+
+  installGitHubCli(cx) {
+    if (window()?.platform === "windows") {
+      this.openExternalUrl("https://cli.github.com");
+      return;
+    }
+    this.ghNotice = "O terminal vai alterar a configuração global do mise. Depois, verifique e conecte.";
+    cx.notify();
+    run("tab.new", { name: "Install GitHub CLI", argv: ["mise", "use", "-g", "gh"], focus: true });
+  }
+
+  disconnectGitHub(cx) {
+    if (this.ghDisconnecting) return;
+    this.ghDisconnecting = true;
+    this.ghDisconnectingSince = Date.now();
+    this.ghNotice = "Confirme a desconexão no terminal. A tela será atualizada quando o estado mudar.";
+    cx.notify();
+    try {
+      run("tab.new", {
+        name: "GitHub Logout",
+        argv: ["gh", "auth", "logout", "-h", "github.com"],
+        focus: true,
+      });
+    } catch (err) {
+      this.ghDisconnecting = false;
+      this.ghDisconnectingSince = null;
+      this.ghNotice = String(err);
+    }
+  }
+
+  accentButton(t, id, label, onClick) {
+    return div()
+      .id(id)
+      .px(12)
+      .py(5)
+      .rounded(7)
+      .bg(t.accent)
+      .cursor_pointer()
+      .text_size(13)
+      .font_medium()
+      .text_color(t.accent_foreground)
+      .hover((s) => s.opacity(0.9))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  providerHeader(t, { icon, title, desc, statusText, statusColor, connected, actions }) {
+    return h_flex()
+      .w_full()
+      .px(16)
+      .py(14)
+      .gap(12)
+      .items_center()
+      .flex_wrap()
+      .child(
+        h_flex()
+          .flex_grow(1)
+          .flex_basis(180)
+          .min_w(0)
+          .gap(12)
+          .items_center()
+          .child(
+            div()
+              .w(34)
+              .h(34)
+              .rounded(8)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.raised)
+              .flex()
+              .items_center()
+              .justify_center()
+              .flex_none()
+              .child(svg(I(icon || "plug")).size(17).text_color(t.foreground)),
+          )
+          .child(
+            v_flex()
+              .min_w(0)
+              .gap(3)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .flex_wrap()
+                  .child(div().text_size(13.5).font_medium().text_color(t.foreground).child(title))
+                  .child(
+                    div()
+                      .px(7)
+                      .py(2)
+                      .rounded(5)
+                      .bg(t.raised)
+                      .border_1()
+                      .border_color(connected ? t.ansi2 : t.border)
+                      .text_size(11)
+                      .text_color(statusColor)
+                      .child(statusText),
+                  ),
+              )
+              .child(div().text_size(12).line_height("17px").text_color(t.muted).child(desc)),
+          ),
+      )
+      .child(div().flex_none().max_w_full().child(actions));
+  }
+
+  cliProviderRows(t, cfg) {
+    const { prefix, icon, title, desc, state, loading, disconnecting, notice, cliCmd, installUrl, installLabel, onConnect, onDisconnect, onInstallBroken } = cfg;
+    const connected = state.status === "connected";
+    const checking = state.status === "checking";
+    const statusText = checking
+      ? "Verificando\u2026"
+      : connected
+        ? (state.user ? `Conectado · @${state.user}` : "Conectado")
+        : state.status === "error"
+          ? "Não foi possível verificar"
+        : state.status === "not-installed"
+          ? "Não instalado"
+          : "Não autenticado";
+    const statusColor = connected ? t.ansi2 : checking ? t.muted : t.dim;
+
+    const recheckBtn = () => this.button(t, `st-${prefix}-recheck`, loading ? "Verificando\u2026" : "Verificar", (_e, cx) => {
+      cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    });
+
+    const actions = h_flex().gap(8).items_center().flex_wrap();
+    if (connected) {
+      actions
+        .child(recheckBtn())
+        .child(this.button(t, `st-${prefix}-disconnect`, disconnecting ? "Saindo\u2026" : "Desconectar", onDisconnect));
+    } else if (state.status === "not-installed") {
+      if (state.brokenShim && onInstallBroken) {
+        actions.child(this.accentButton(t, `st-${prefix}-connect`, `Instalar ${cliCmd} globalmente`, onInstallBroken));
+      } else {
+        actions.child(this.accentButton(t, `st-${prefix}-install`, installLabel, () => this.openExternalUrl(installUrl)));
+      }
+      actions.child(recheckBtn());
+    } else if (state.status === "error") {
+      actions.child(recheckBtn());
+    } else if (!checking) {
+      actions
+        .child(this.accentButton(t, `st-${prefix}-connect`, `Conectar ao ${title}`, onConnect))
+        .child(recheckBtn());
+    }
+
+    const header = this.providerHeader(t, { icon, title, desc, statusText, statusColor, connected, actions });
+    const rows = [header];
+
+    if (!checking && !connected) {
+      const msg = state.status === "not-installed"
+        ? (state.detail
+            ? `${state.detail} Instale via configuração global do mise (todos os projetos que usam essa configuração); depois clique em Verificar e Conectar.`
+            : `Instale a CLI do ${title} (${cliCmd}) para habilitar pull requests e checks.`)
+        : (state.detail || `A CLI ${cliCmd} está instalada, mas sem autenticação. Clique em "Conectar ao ${title}" ou execute no terminal:`);
+      rows.push(
+        v_flex()
+          .px(16)
+          .py(12)
+          .gap(8)
+          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(msg))
+          .when(state.status === "not-authenticated", (el) =>
+            el.child(
+              div()
+                .px(10)
+                .py(7)
+                .rounded(7)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(12)
+                .text_color(t.foreground)
+                .child(`${cliCmd} auth login`),
+            ),
+          )
+          .when(Boolean(notice), (el) =>
+            el.child(div().text_size(12).text_color(t.accent).child(notice)),
+          ),
+      );
+    } else if (notice) {
+      rows.push(v_flex().px(16).py(8).child(div().text_size(12).text_color(t.muted).child(notice)));
+    }
+    return rows;
+  }
+
+  formProviderRows(t, p) {
+    const d = this.intData[p.id] ?? {};
+    const configured = this.isProviderConfigured(p);
+    const editing = this.intEditing === p.id;
+    const testing = Boolean(this.intTesting[p.id]);
+    const testRes = this.intTestResult[p.id];
+    const notice = this.intNotice[p.id];
+    const summaryText = configured ? p.summary(d, testRes) : null;
+    const statusText = testRes?.ok
+      ? (summaryText ? `Conectado · ${summaryText}` : "Conectado")
+      : configured
+        ? (summaryText ? `Configurado · ${summaryText}` : "Configurado")
+        : "Não configurado";
+    const statusColor = (testRes?.ok || configured) ? t.ansi2 : t.dim;
+
+    const actions = h_flex().gap(8).items_center().flex_wrap();
+    if (p.testCmd && configured) {
+      actions.child(this.button(t, `st-${p.id}-test`, testing ? "Testando\u2026" : "Testar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.testProvider(p, cx); });
+      }));
+    }
+    actions.child(
+      (configured ? this.button : this.accentButton).call(
+        this,
+        t,
+        `st-${p.id}-edit`,
+        editing ? "Fechar" : (configured ? "Editar" : "Configurar"),
+        (_e, cx) => this.openProviderEdit(p, cx),
+      ),
+    );
+    if (configured) {
+      actions.child(this.button(t, `st-${p.id}-clear`, "Desconectar", (_e, cx) => {
+        cx.spawn(async (cx) => { await this.clearProvider(p, cx); });
+      }));
+    }
+
+    const rows = [
+      this.providerHeader(t, {
+        icon: "plug",
+        title: p.title,
+        desc: p.desc,
+        statusText,
+        statusColor,
+        connected: configured || Boolean(testRes?.ok),
+        actions,
+      }),
+    ];
+
+    if (editing) {
+      const form = v_flex().px(16).py(12).gap(10);
+      for (const f of p.fields) {
+        const focusKey = `${p.id}:${f.key}`;
+        form.child(
+          v_flex()
+            .gap(4)
+            .child(div().text_size(12).text_color(t.muted).child(f.label))
+            .child(
+              Input.new(this.intInputs[p.id][f.key])
+                .w_full()
+                .h(32)
+                .px(10)
+                .rounded(7)
+                .border_1()
+                .border_color(this.intFocused === focusKey ? t.accent : t.input)
+                .bg(t.background)
+                .text_size(13)
+                .text_color(t.foreground),
+            ),
+        );
+      }
+      form.child(
+        h_flex()
+          .gap(8)
+          .pt(2)
+          .child(this.accentButton(t, `st-${p.id}-save`, "Salvar", (_e, cx) => {
+            cx.spawn(async (cx) => { await this.saveProvider(p, cx); });
+          }))
+          .child(this.button(t, `st-${p.id}-cancel`, "Cancelar", (_e, cx) => {
+            this.intEditing = null;
+            this.handle.focus();
+            cx.notify();
+          })),
+      );
+      if (notice) {
+        form.child(div().text_size(12).text_color(testRes?.ok === false ? t.ansi1 : t.accent).child(notice));
+      }
+      rows.push(form);
+    } else if (notice) {
+      rows.push(
+        v_flex()
+          .px(16)
+          .py(8)
+          .child(div().text_size(12).text_color(testRes?.ok === false ? t.ansi1 : t.muted).child(notice)),
+      );
+    }
+    return rows;
+  }
+
+  integrations(t) {
+    const ghRows = this.cliProviderRows(t, {
+      prefix: "gh",
+      icon: "github",
+      title: "GitHub",
+      desc: "Pull requests, issues e checks via CLI gh.",
+      state: this.gh,
+      loading: this.ghLoading,
+      disconnecting: this.ghDisconnecting,
+      notice: this.ghNotice,
+      cliCmd: "gh",
+      installUrl: "https://cli.github.com",
+      installLabel: "Instalar GitHub CLI",
+      onConnect: (_e, cx) => this.connectGitHub(cx),
+      onDisconnect: (_e, cx) => this.disconnectGitHub(cx),
+      onInstallBroken: (_e, cx) => this.installGitHubCli(cx),
+    });
+
+    const glabRows = this.cliProviderRows(t, {
+      prefix: "glab",
+      icon: "plug",
+      title: "GitLab",
+      desc: "Merge requests e pipelines via CLI glab.",
+      state: this.glab,
+      loading: this.glabLoading,
+      disconnecting: this.glabDisconnecting,
+      notice: this.glabNotice,
+      cliCmd: "glab",
+      installUrl: "https://gitlab.com/gitlab-org/cli",
+      installLabel: "Instalar GitLab CLI",
+      onConnect: (_e, cx) => this.connectGitLab(cx),
+      onDisconnect: (_e, cx) => this.disconnectGitLab(cx),
+    });
+
+    const reviewFormRows = FORM_PROVIDERS.filter((p) => p.group === "review").flatMap((p) => this.formProviderRows(t, p));
+    const taskRows = FORM_PROVIDERS.filter((p) => p.group === "task").flatMap((p) => this.formProviderRows(t, p));
+
+    return v_flex()
+      .gap(26)
+      .child(
+        this.group(
+          t,
+          "Provedores de revisão",
+          [...ghRows, ...glabRows, ...reviewFormRows],
+          "Conecte hosts de código para pull requests, merge requests e verificações usados em Tarefas e pelos agentes.",
+        ),
+      )
+      .child(
+        this.group(
+          t,
+          "Provedores de tarefas",
+          taskRows,
+          "Conecte Linear e Jira para consultar issues, atualizar status e vincular PRs pelas skills e agentes.",
+        ),
+      );
+  }
+
   // Alerts ---------------------------------------------------------------
 
   alerts(t) {
@@ -1099,6 +1929,20 @@ export default class Settings extends View {
 
   // ----------------------------------------------------------------------
 
+  selectSection(id, cx, push = true) {
+    if (push && id !== this.section) {
+      this.history = [...this.history.slice(0, this.historyAt + 1), id];
+      this.historyAt = this.history.length - 1;
+    }
+    this.section = id;
+    this.picking = null;
+    this.machineEdit = null;
+    this.handle.focus();
+    if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
+    if (id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    cx.notify();
+  }
+
   render(cx) {
     const t = theme();
     const u = updates();
@@ -1106,13 +1950,33 @@ export default class Settings extends View {
     const viewport = globalThis.window.viewport_size();
     const zoom = settings().zoom;
     const compact = viewport.width / zoom < 700;
+    const q = this.sectionQuery.trim().toLowerCase();
+    const shownSections = q
+      ? SECTIONS.filter((s) => s.title.toLowerCase().includes(q) || s.id.toLowerCase().includes(q))
+      : SECTIONS;
+    const currentSection = SECTIONS.find((s) => s.id === this.section) ?? SECTIONS[0];
+    const canBack = this.historyAt > 0;
+    const canFwd = this.historyAt < this.history.length - 1;
     const nav = v_flex()
       .min_h_full()
       .p(10)
-      .gap(2)
-      .child(div().px(10).pt(6).pb(12).text_size(16).font_semibold().text_color(t.foreground).child("Settings"))
+      .gap(4)
+      .child(
+        h_flex()
+          .h(32)
+          .px(9)
+          .mb(6)
+          .gap(7)
+          .items_center()
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .child(svg("mods/workspace-chrome/search.svg").size(13).text_color(t.dim))
+          .child(Input.new(this.searchInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)),
+      )
       .children(
-        SECTIONS.map((s) => {
+        shownSections.map((s) => {
           const on = s.id === this.section;
           return h_flex()
             .id(`st-s-${s.id}`)
@@ -1120,28 +1984,23 @@ export default class Settings extends View {
             .px(10)
             .py(7)
             .items_center()
-            .rounded(7)
+            .rounded(8)
             .cursor_pointer()
             .bg(on ? t.raised : "#00000000")
             .hover((st) => st.bg(t.hover))
-            .on_click((_e, cx) => {
-              this.section = s.id;
-              this.picking = null;
-              this.machineEdit = null;
-              this.handle.focus();
-              if (s.id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
-              cx.notify();
-            })
+            .on_click((_e, cx) => this.selectSection(s.id, cx))
             .child(svg(I(s.icon)).size(15).text_color(on ? t.accent : t.dim))
-            .child(div().flex_1().text_size(13.5).text_color(on ? t.foreground : t.muted).child(s.title))
+            .child(div().flex_1().text_size(13.5).font_medium().text_color(on ? t.foreground : t.muted).child(s.title))
             .when(s.id === "updates" && waiting, (el) => el.child(div().w(7).h(7).rounded(4).bg(t.accent)));
         }),
       );
     return h_flex()
       .id("settings")
       .track_focus(this.handle)
-      .when(Boolean(this.picking), (el) => el.on_action("overlay.close", (_e, cx) => {
+      .bg(t.chrome)
+      .when(Boolean(this.picking) || this.themePicking.dark || this.themePicking.light, (el) => el.on_action("overlay.close", (_e, cx) => {
         this.picking = null;
+        this.themePicking = { dark: false, light: false };
         this.handle.focus();
         cx.stop_propagation();
         cx.notify();
@@ -1162,6 +2021,7 @@ export default class Settings extends View {
         }
         if (k === "escape") {
           if (this.picking) this.picking = null;
+          else if (this.themePicking.dark || this.themePicking.light) this.themePicking = { dark: false, light: false };
           else return this.close();
           this.handle.focus();
         } else return;
@@ -1171,7 +2031,7 @@ export default class Settings extends View {
       .child(div()
         .id("st-nav")
         .flex_none()
-        .w(compact ? 148 : 190)
+        .w(compact ? 154 : 204)
         .h_full()
         .min_h(0)
         .border_r(1)
@@ -1183,38 +2043,113 @@ export default class Settings extends View {
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.
-        div()
+        v_flex()
           .relative()
           .flex_1()
           .min_w(0)
           .h_full()
           .child(
-            div()
-              .id("st-body")
-              .size_full()
-              .overflow_y_scroll()
-              // Padding inside, not on the scroll area: there it counts as
-              // content and a page that fits still shows a bar.
+            h_flex()
+              .flex_none()
+              .h(48)
+              .px(compact ? 14 : 28)
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(12)
+                  .items_center()
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .rounded(7)
+                      .border_1()
+                      .border_color(t.border)
+                      .bg(t.background)
+                      .overflow_hidden()
+                      .child(
+                        div()
+                          .id("st-nav-back")
+                          .px(8)
+                          .py(4)
+                          .text_size(12)
+                          .text_color(canBack ? t.foreground : t.dim)
+                          .when(canBack, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+                            this.historyAt--;
+                            this.selectSection(this.history[this.historyAt], cx, false);
+                          }))
+                          .child("‹"),
+                      )
+                      .child(div().w(1).h(14).bg(t.border))
+                      .child(
+                        div()
+                          .id("st-nav-fwd")
+                          .px(8)
+                          .py(4)
+                          .text_size(12)
+                          .text_color(canFwd ? t.foreground : t.dim)
+                          .when(canFwd, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+                            this.historyAt++;
+                            this.selectSection(this.history[this.historyAt], cx, false);
+                          }))
+                          .child("›"),
+                      ),
+                  )
+                  .child(div().text_size(15).font_semibold().text_color(t.foreground).child(currentSection.title)),
+              )
               .child(
                 div()
-                  .px(compact ? 14 : 28)
-                  .py(compact ? 16 : 22)
-                  .child(
-                    this.section === "look"
-                      ? this.look(t, cx)
-                      : this.section === "keyboard"
-                        ? this.keyboard(t)
-                      : this.section === "machines"
-                        ? this.machines(t)
-                      : this.section === "alerts"
-                        ? this.alerts(t)
-                        : this.section === "privacy"
-                          ? this.privacy(t)
-                          : this.updates(t),
-                  ),
+                  .id("st-close")
+                  .size(26)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded_full()
+                  .bg(t.raised)
+                  .text_size(14)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => this.close())
+                  .child("×"),
               ),
           )
-          .child(Scrollbar.vertical("st-body").mode("always").absolute().inset_0()),
+          .child(
+            div()
+              .relative()
+              .flex_1()
+              .min_h(0)
+              .child(
+                div()
+                  .id("st-body")
+                  .size_full()
+                  .overflow_y_scroll()
+                  // Padding inside, not on the scroll area: there it counts as
+                  // content and a page that fits still shows a bar.
+                  .child(
+                    div()
+                      .px(compact ? 14 : 28)
+                      .pb(compact ? 16 : 22)
+                      .pt(4)
+                      .child(
+                        this.section === "look"
+                          ? this.look(t, cx)
+                          : this.section === "keyboard"
+                            ? this.keyboard(t)
+                          : this.section === "machines"
+                            ? this.machines(t)
+                          : this.section === "integrations"
+                            ? this.integrations(t)
+                          : this.section === "alerts"
+                            ? this.alerts(t)
+                            : this.section === "privacy"
+                              ? this.privacy(t)
+                              : this.updates(t),
+                      ),
+                  ),
+              )
+              .child(Scrollbar.vertical("st-body").mode("always").absolute().inset_0()),
+          ),
       );
   }
 }

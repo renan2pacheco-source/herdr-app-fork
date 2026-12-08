@@ -58,6 +58,7 @@ use std::{
     cell::Cell,
     cell::RefCell,
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -1134,7 +1135,13 @@ fn materialize_component(
         | Component::Select(_)
         | Component::Combobox(_)
         | Component::DatePicker(..) => materialize_overlay_component(runtime, component, parts),
-        Component::Svg(_) | Component::Image(_) | Component::Path { .. } => {
+        Component::Svg(_)
+        | Component::Image(_)
+        | Component::ImageData(_)
+        | Component::VideoFrame(_)
+        | Component::VideoSurface(_)
+        | Component::ShmSurface(_)
+        | Component::Path { .. } => {
             materialize_media_component(node, id, component, inherited, parts, window, cx)
         }
         Component::Accordion(_)
@@ -1802,6 +1809,78 @@ fn materialize_media_component(
             if let gpui::ImageSource::Resource(gpui::Resource::Embedded(path)) = &mut source {
                 *path = crate::AppAssets::cache_key(path);
             }
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::ImageData(bytes) => {
+            warn_unhonoured_a11y(&behavior, "imageData", &[]);
+            let format = if bytes.starts_with(&[0xff, 0xd8]) {
+                gpui::ImageFormat::Jpeg
+            } else {
+                gpui::ImageFormat::Png
+            };
+            let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(format, bytes)));
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::VideoFrame(frame) => {
+            warn_unhonoured_a11y(&behavior, "videoFrame", &[]);
+            if !checking() && let Some(mut pending) = frame.pending.borrow_mut().take() {
+                let (width, height) = (frame.width, frame.height);
+                let weak_frame = Rc::downgrade(&frame);
+                let view = window.current_view();
+                let prepare = cx.background_executor().spawn(async move {
+                    // GPUI uploads BGRA. Take ownership of the already validated
+                    // bytes, swizzle in place, and never pass through a codec.
+                    let mut bytes = std::mem::take(&mut pending.0);
+                    for pixel in bytes.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    let pixels = image::RgbaImage::from_raw(width, height, bytes)
+                        .expect("validated video frame dimensions and byte length");
+                    let frames = smallvec::smallvec![image::Frame::new(pixels)];
+                    (Arc::new(gpui::RenderImage::new(frames)), pending)
+                });
+                cx.spawn(async move |cx| {
+                    let (image, _permit) = prepare.await;
+                    if let Some(frame) = weak_frame.upgrade() {
+                        let _ = frame.ready.set(image);
+                        // Repaint the same description; rebuilding it would
+                        // submit another conversion instead of using this one.
+                        cx.update(|cx| cx.notify(view));
+                    }
+                })
+                .detach();
+            }
+            let source = match frame.ready.get() {
+                Some(image) => gpui::ImageSource::Render(image.clone()),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::VideoSurface(surface) => {
+            warn_unhonoured_a11y(&behavior, "videoSurface", &[]);
+            let source = match surface.0.current_surface() {
+                Some(ready) => gpui::ImageSource::Render(ready.image),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
+            let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
+            image.style().refine(&refinement);
+            image.into_any_element()
+        }
+        Component::ShmSurface(path) => {
+            warn_unhonoured_a11y(&behavior, "shmSurface", &[]);
+            let source = match (!checking())
+                .then(|| read_shm_render_image(&path))
+                .flatten()
+            {
+                Some(image) => gpui::ImageSource::Render(image),
+                None => gpui::ImageSource::Custom(Arc::new(|_, _| None)),
+            };
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
             image.into_any_element()
@@ -4445,4 +4524,91 @@ fn selection_value(source: &str, selection: &TextViewSelection) -> crate::HostVa
         ));
     }
     Object(fields)
+}
+
+struct ShmCacheEntry {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    image: Arc<gpui::RenderImage>,
+}
+
+fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
+    const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(
+            std::collections::HashMap<String, ShmCacheEntry>,
+            std::collections::VecDeque<String>,
+        )>,
+    > = std::sync::OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len < 8 || len > MAX_SHM_BYTES as u64 {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::collections::HashMap::new(),
+            std::collections::VecDeque::new(),
+        ))
+    });
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.0.get(path)
+        && entry.len == len
+        && entry.modified == modified
+    {
+        #[cfg(unix)]
+        if entry.ino == ino {
+            return Some(Arc::clone(&entry.image));
+        }
+        #[cfg(not(unix))]
+        return Some(Arc::clone(&entry.image));
+    }
+
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let width = u32::from_le_bytes(header[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if expected > MAX_SHM_BYTES - 8 {
+        return None;
+    }
+    let mut pixels = vec![0u8; expected];
+    file.read_exact(&mut pixels).ok()?;
+    let image = crate::android_video::bgra_to_render_image(width, height, &pixels)?;
+    if let Ok(mut guard) = cache.lock() {
+        let is_new = !guard.0.contains_key(path);
+        guard.0.insert(
+            path.to_owned(),
+            ShmCacheEntry {
+                len,
+                modified,
+                #[cfg(unix)]
+                ino,
+                image: Arc::clone(&image),
+            },
+        );
+        if is_new {
+            guard.1.push_back(path.to_owned());
+            while guard.0.len() > 4 {
+                let Some(old) = guard.1.pop_front() else { break };
+                guard.0.remove(&old);
+            }
+        }
+    }
+    Some(image)
 }

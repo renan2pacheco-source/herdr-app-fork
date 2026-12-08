@@ -26,6 +26,8 @@
     "vendor/gpui-pre/LICENSE-APACHE",
     "vendor/quickjs-jit-runtime/Cargo.toml",
     "vendor/quickjs-jit-runtime/LICENSE",
+    "vendor/rune-motion/Cargo.toml",
+    "vendor/rune-motion/LICENSE",
     "about.toml",
     "scripts/notices.ts",
     "scripts/notices.hbs",
@@ -69,6 +71,13 @@
       "source": "https://github.com/longbridge/quickjs-jit",
       "files": [
         "vendor/quickjs-jit-runtime/LICENSE"
+      ]
+    },
+    {
+      "name": "rune-motion",
+      "source": "https://github.com/anomalyco/rune",
+      "files": [
+        "vendor/rune-motion/LICENSE"
       ]
     },
     {
@@ -202,6 +211,14 @@
       "source": "Ram path adapted from https://github.com/herdrdev/herdr/blob/HEAD/assets/logo.svg (Apache-2.0). Herdr 98 artwork is drawn by defaults/mods/win98/art/generate.ts, under the app's Apache-2.0 license.",
       "files": [
         "LICENSE"
+      ]
+    },
+    {
+      "name": "scrcpy server 2.4 (Android H.264/control server)",
+      "source": "https://github.com/Genymobile/scrcpy/releases/download/v2.4/scrcpy-server-v2.4; SHA-256 recorded in licenses/scrcpy-server-v2.4-SHA256.txt",
+      "files": [
+        "licenses/scrcpy-server-v2.4-SHA256.txt",
+        "licenses/scrcpy-server-v2.4-LICENSE.txt"
       ]
     }
   ]

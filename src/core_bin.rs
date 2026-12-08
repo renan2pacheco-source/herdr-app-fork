@@ -239,16 +239,43 @@ pub fn install() -> Result<PathBuf, String> {
     if crate::wsl::active().is_some() {
         return crate::wsl::install_core(&releases);
     }
+    let mut cleanup: Option<PathBuf> = None;
     let mut cmd = if cfg!(windows) {
+        let script = std::env::temp_dir().join(format!("herdr-core-install-{}.ps1", std::process::id()));
+        let url = format!("{releases}/core/install.ps1").replace('\'', "''");
+        let downloaded = crate::spawn::command("powershell")
+            .args(["-NoProfile", "-Command", &format!("Invoke-WebRequest -UseBasicParsing '{url}' -OutFile '{}'", script.display())])
+            .stdin(Stdio::null())
+            .status();
+        match downloaded {
+            Ok(s) if s.success() => {}
+            _ => return Err("could not download the core installer".to_owned()),
+        }
+        cleanup = Some(script.clone());
         let mut c = crate::spawn::command("powershell");
-        c.args(["-NoProfile", "-Command", &format!("irm {releases}/core/install.ps1 | iex")]);
+        c.args(["-NoProfile", "-File"]).arg(&script);
         c
     } else {
+        let script = std::env::temp_dir().join(format!("herdr-core-install-{}.sh", std::process::id()));
+        let downloaded = crate::spawn::command("curl")
+            .args(["-fsSL", "--proto-redir", "=https", "--max-filesize", "4194304", "-o"])
+            .arg(&script)
+            .arg(format!("{releases}/core/install.sh"))
+            .stdin(Stdio::null())
+            .status();
+        match downloaded {
+            Ok(s) if s.success() => {}
+            _ => return Err("could not download the core installer".to_owned()),
+        }
+        cleanup = Some(script.clone());
         let mut c = crate::spawn::command("sh");
-        c.args(["-c", &format!("curl -fsSL {releases}/core/install.sh | sh")]);
+        c.arg(&script);
         c
     };
     let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("cannot run the installer: {e}"))?;
+    if let Some(script) = &cleanup {
+        let _ = std::fs::remove_file(script);
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() { "the installer failed".into() } else { err });

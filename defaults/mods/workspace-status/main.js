@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys } from "herdr";
+import { spaces, agents, theme, run, window, keys, openOverlay } from "herdr";
 
 function formatShortcut(keys, mac) {
   const labels = mac
@@ -70,6 +70,8 @@ export default class WorkspaceStatus extends View {
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`)
         .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} ${needs === 1 ? "needs" : "need"} you`))))
       .child(div().flex_1())
+      .child(div().id("workspace-resources").px(7).py(2).rounded(5).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_click(() => openOverlay({ mod: "resources", kind: "dialog", width: 580, height: 540 })).child("Recursos · Portas"))
       .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));
   }
 }

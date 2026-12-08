@@ -164,7 +164,7 @@ pub(crate) fn run_bounded(
     })
 }
 
-fn resolve_executable(command: &str, path: Option<&OsStr>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_executable(command: &str, path: Option<&OsStr>) -> Result<PathBuf, String> {
     let command_path = Path::new(command);
     if command_path.components().count() > 1 {
         return Ok(command_path.to_path_buf());

@@ -117,6 +117,7 @@ else
   signed=false
   if signature=$(/usr/bin/codesign -dvv "$tmp/Herdr.app" 2>&1); then
     if printf '%s\n' "$signature" | grep -q '^Authority=Developer ID Application:'; then
+      printf '%s\n' "$signature" | grep -qx 'TeamIdentifier=2W9652Q7QR' || fail "unexpected signing team; refusing install"
       signed=true
     elif ! printf '%s\n' "$signature" | grep -qx 'Signature=adhoc'; then
       fail "cannot determine app signature: $signature"

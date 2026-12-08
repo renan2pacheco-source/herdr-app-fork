@@ -7,6 +7,7 @@
 use crate::hc::Core;
 mod corners;
 mod floats;
+mod motion;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -67,6 +68,21 @@ fn separator_line(row: bool, width: f32, color: Hsla, top: f32) -> Div {
         .when(row && top == 0.0, |d| d.h_full())
         .when(row && top > 0.0, |d| d.absolute().top(px(top)).bottom_0())
         .when(!row, |d| d.h(px(width)).w_full())
+}
+
+/// Width of the separator for borderless terminal panes: a single hairline
+/// (at least 1 px, otherwise the configured gap) in the theme border color.
+/// Bordered pane frames already draw their own outline, and an explicit
+/// container divider always wins.
+fn minimal_pane_separator_width(frame: Option<&PaneFrame>, divider: &Option<Divider>, gap: f32) -> Option<f32> {
+    if divider.is_some() {
+        return None;
+    }
+    let frame = frame?;
+    if frame.border.as_ref().is_some_and(|line| line.width > 0.0) {
+        return None;
+    }
+    Some(gap.max(1.0))
 }
 
 fn c(name: &str) -> Hsla {
@@ -355,7 +371,7 @@ struct PendingTerminalChange {
 }
 
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
-const SWAP: &str = "#swap";
+pub(crate) const SWAP: &str = "#swap";
 
 /// The share of the script VM's heap ceiling past which a mod edit starts a
 /// new VM instead of reloading into the old one (`files_changed`).
@@ -441,6 +457,12 @@ struct Watched {
     programs: Option<SystemTime>,
 }
 
+/// Inputs of one built `panes()` entry (`publish_model`): the entry is
+/// reused while every field source matches. Pane id is the cache key.
+type PanePublishKey = (String, String, String, Option<String>, Option<String>, Option<String>, Option<&'static str>, Option<String>, Value, bool, bool, bool);
+/// Inputs of one built `agents()` entry; terminal address is the cache key.
+type AgentPublishKey = (String, String, String, String, usize, String, Option<String>, &'static str, Option<String>, Value, String, (u64, Option<u64>, bool, bool));
+
 pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
@@ -468,6 +490,7 @@ pub struct AppWindow {
     win_drag: Option<movable::WinDrag>,
     float_anims: HashMap<String, floats::FloatAnim>,
     float_reveal: HashMap<String, floats::Reveal>,
+    motion: motion::MotionRuntime,
     float_hover: HashSet<String>,
     /// Bumped on every hover change, so a delayed leave knows it's still current.
     float_leave: HashMap<String, u64>,
@@ -488,6 +511,8 @@ pub struct AppWindow {
     link_tasks: HashMap<String, Task<()>>,
     /// View placements and link enrollments already offered to a layout.
     seen: BTreeSet<String>,
+    /// Copies that went stale while off screen: rebuilt when first on screen.
+    refresh_pending: RefCell<HashSet<u64>>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
@@ -510,6 +535,10 @@ pub struct AppWindow {
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
     written_where: HashMap<String, String>,
+    /// Built `panes()`/`agents()` entries from the last publish, reused while
+    /// their inputs are unchanged.
+    publish_panes_cache: HashMap<String, (PanePublishKey, Value)>,
+    publish_agents_cache: HashMap<String, (AgentPublishKey, Value)>,
     /// `herdr.seen` turns written but not yet back from the core.
     written_seen: HashMap<String, u64>,
     /// Agents the person is looking at, and the turn they were shared as seen at.
@@ -608,6 +637,7 @@ impl AppWindow {
             win_drag: None,
             float_anims: HashMap::new(),
             float_reveal: HashMap::new(),
+            motion: motion::MotionRuntime::new(),
             float_hover: HashSet::new(),
             float_leave: HashMap::new(),
             divider_hover: HashSet::new(),
@@ -624,6 +654,7 @@ impl AppWindow {
             link_errors: BTreeMap::new(),
             link_tasks: HashMap::new(),
             seen,
+            refresh_pending: Default::default(),
             bounds: Default::default(),
             hidden_fit: Default::default(),
             drag: None,
@@ -638,6 +669,8 @@ impl AppWindow {
             person: settings::Person::default(),
             reply: None,
             written_where: HashMap::new(),
+            publish_panes_cache: HashMap::new(),
+            publish_agents_cache: HashMap::new(),
             written_seen: HashMap::new(),
             looked: HashMap::new(),
             watched: Watched::default(),
@@ -739,13 +772,20 @@ impl AppWindow {
         }));
         if let Some(events) = w.file_events.clone() {
             w._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                while let Ok(mut changed) = events.changes.recv().await {
-                    // An editor's save is several events: take them together.
+                'events: while let Ok(mut changed) = events.changes.recv().await {
+                    if changed.is_empty() {
+                        continue;
+                    }
+
+                    // An editor's save is several events: wait out a short
+                    // quiet period so one save batches into one reload.
                     cx.background_executor().timer(Duration::from_millis(80)).await;
                     while let Ok(more) = events.changes.try_recv() {
                         changed.extend(more);
                     }
-                    if this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err() {
+                    if !changed.is_empty()
+                        && this.update_in(cx, |this, window, cx| this.files_changed(changed, window, cx)).is_err()
+                    {
                         break;
                     }
                 }
@@ -1792,7 +1832,7 @@ impl AppWindow {
                 TerminalEvent::Link(click) => this.handle_link(&block, &addr, click, window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::ScrollChanged => {
-                    mods::panes_scrolled();
+                    mods::panes_scrolled(&block);
                     this.refresh_snapshot_mods(cx);
                 }
                 TerminalEvent::SelectionChanged => this.publish_selection(&addr, window, cx),
@@ -2101,19 +2141,38 @@ impl AppWindow {
 
     fn refresh_mods_matching(&self, changed: impl Fn(u64) -> bool, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(runtime) = &self.runtime {
+            // A copy off screen (another space, an inactive tab, a closed
+            // overlay) is not painted, so rebuilding it on every publish spends
+            // a whole script render on nothing — and each extra space adds one.
+            // It waits in `refresh_pending` and is rebuilt in the pass that
+            // first sees it on screen again, before that frame paints.
+            let on_screen = self.shown_copy_ids();
+            let pending = std::mem::take(&mut *self.refresh_pending.borrow_mut());
+            let mut waiting = HashSet::new();
             for c in self.copies.values() {
-                if let Some(root) = &c.root
-                    && changed(c.id)
-                {
-                    let _ = runtime.refresh(root, cx);
-                    if let Some(window) = window.as_deref_mut() {
-                        let view = root.read(cx).content().entity_id();
-                        window.refresh_view_in_prepaint(view);
-                        // A mod earlier in the frame may already have used the prior value.
-                        cx.defer(move |cx| cx.notify(view));
+                let Some(root) = &c.root else { continue };
+                let dirty = changed(c.id);
+                if !on_screen.contains(&c.id) {
+                    if dirty || pending.contains(&c.id) {
+                        waiting.insert(c.id);
                     }
+                    continue;
+                }
+                if !dirty && !pending.contains(&c.id) {
+                    continue;
+                }
+                crate::bench::count(&crate::bench::REFRESH);
+                let _refresh = crate::bench::timed(&crate::bench::REFRESH_US);
+                let _ = runtime.refresh(root, cx);
+                drop(_refresh);
+                if let Some(window) = window.as_deref_mut() {
+                    let view = root.read(cx).content().entity_id();
+                    window.refresh_view_in_prepaint(view);
+                    // A mod earlier in the frame may already have used the prior value.
+                    cx.defer(move |cx| cx.notify(view));
                 }
             }
+            *self.refresh_pending.borrow_mut() = waiting;
         }
     }
 
@@ -2138,6 +2197,16 @@ impl AppWindow {
     }
 
     fn publish_model(&mut self, cx: &mut Context<Self>) {
+        // Bench: rebuild+clone+compare only; the refresh below runs mod
+        // scripts, which the bench already times separately.
+        let _publish = crate::bench::timed(&crate::bench::PUBLISH_US);
+        crate::bench::count(&crate::bench::PUBLISH);
+        // Reuse built entries while their inputs are unchanged; taken out
+        // before `m` borrows the model, restored after its last use below.
+        let mut pane_cache = std::mem::take(&mut self.publish_panes_cache);
+        let mut agent_cache = std::mem::take(&mut self.publish_agents_cache);
+        let mut next_pane_cache: HashMap<String, (PanePublishKey, Value)> = HashMap::new();
+        let mut next_agent_cache: HashMap<String, (AgentPublishKey, Value)> = HashMap::new();
         self.sync_terminal_padding(cx);
         let m = &self.model;
         let home = home();
@@ -2173,22 +2242,46 @@ impl AppWindow {
                     let title = self.terms.get(&p.id).map(|t| t.view.read(cx).title.clone()).or_else(|| {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
-                    panes.push(json!({
-                        "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
-                        "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
-                        "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
-                        "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
-                    }));
+                    let program = self.program(addr);
+                    let pane_key: PanePublishKey = (
+                        addr.to_owned(), ctx.id.clone(), title.clone().unwrap_or_default(), p.title.clone(),
+                        self.cwds.get(addr).cloned(), m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                        m.status(addr), a.and_then(|a| a.app.clone()), program.clone(), focused, zoomed,
+                        self.pane_movable(&p.id),
+                    );
+                    let pane_entry = match pane_cache.get(&p.id) {
+                        Some((key, entry)) if *key == pane_key => entry.clone(),
+                        _ => json!({
+                            "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
+                            "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
+                            "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": program.clone(),
+                            "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                        }),
+                    };
+                    next_pane_cache.insert(p.id.clone(), (pane_key, pane_entry.clone()));
+                    panes.push(pane_entry);
                     let Some(status) = m.status(addr) else { continue };
-                    agents.push(json!({
-                        "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
-                        "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx), "pane_name": p.title,
-                        "status": status, "app": a.and_then(|a| a.app.clone()), "program": self.program(addr), "title": title.unwrap_or_default(),
-                        "seq": a.map(|a| a.seq).unwrap_or(0),
-                        "since": self.live.get(addr).and_then(crate::hc::agent_since),
-                        "pinned": self.live.get(addr).and_then(|r| r.pointer("/labels/herdr.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
-                        "focused": m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str()),
-                    }));
+                    let pinned = self.live.get(addr).and_then(|r| r.pointer("/labels/herdr.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+                    let agent_key: AgentPublishKey = (
+                        p.id.clone(), pr.id.clone(), ctx.id.clone(), m.space_name(pr, &home), ci + 1,
+                        Model::tab_name(pr, ctx), p.title.clone(), status, a.and_then(|a| a.app.clone()),
+                        program.clone(), title.clone().unwrap_or_default(),
+                        (a.map(|a| a.seq).unwrap_or(0), self.live.get(addr).and_then(crate::hc::agent_since), pinned, focused),
+                    );
+                    let agent_entry = match agent_cache.get(addr) {
+                        Some((key, entry)) if *key == agent_key => entry.clone(),
+                        _ => json!({
+                            "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
+                            "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx), "pane_name": p.title,
+                            "status": status, "app": a.and_then(|a| a.app.clone()), "program": program.clone(), "title": title.unwrap_or_default(),
+                            "seq": a.map(|a| a.seq).unwrap_or(0),
+                            "since": self.live.get(addr).and_then(crate::hc::agent_since),
+                            "pinned": pinned,
+                            "focused": focused,
+                        }),
+                    };
+                    next_agent_cache.insert(addr.to_owned(), (agent_key, agent_entry.clone()));
+                    agents.push(agent_entry);
                 }
             }
         }
@@ -2213,7 +2306,12 @@ impl AppWindow {
         changed |= mods::publish_panes(Value::Array(panes));
         changed |= mods::publish_focused(focused.unwrap_or(Value::Null));
         changed |= mods::publish_floats(self.float_placements());
-        if changed {
+        self.publish_panes_cache = next_pane_cache;
+        self.publish_agents_cache = next_agent_cache;
+        drop(_publish);
+        // Even with nothing new, a copy that became shown carries the rebuild it
+        // was owed while it was off screen.
+        if changed || !self.refresh_pending.borrow().is_empty() {
             self.refresh_snapshot_mods(cx);
         }
         self.write_where(cx);
@@ -2995,6 +3093,7 @@ impl AppWindow {
             .and_then(|_| self.initial_size(&root, &new, window));
         let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
         self.model.split(&target, axis, &new, &addr);
+        self.motion.animate_share(&new, 0.0, 1.0);
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
@@ -3011,6 +3110,7 @@ impl AppWindow {
         self.require_document(machine.as_deref())?;
         let new = self.model.fresh_id_on("p", machine.as_deref());
         self.model.split_with(&target, axis, Node::block(new.clone(), Content::Mod { name, props }));
+        self.motion.animate_share(&new, 0.0, 1.0);
         Ok(json!({ "pane": new }))
     }
 
@@ -3334,7 +3434,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park" | "file.open" | "file.diff" | "file.open_changed") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3542,13 +3642,24 @@ impl AppWindow {
                     let id = c.id.clone();
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
-                let addr = self.model.address_of(&pane);
-                self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
+                if !self.motion.exit_pane(&pane) {
+                    let addr = self.model.address_of(&pane);
+                    self.model.remove_pane(&pane);
+                    self.close_terminals(addr.into_iter().collect(), cx);
+                }
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    let was_zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
+                    let from = self
+                        .motion
+                        .zoom_transition()
+                        .map_or(if was_zoomed.is_some() { 1.0 } else { 0.0 }, |(_, p)| p);
                     self.model.toggle_zoom(&pane);
+                    let zoomed = self.model.active_tab().and_then(|t| t.zoomed.clone());
+                    let target = zoomed.clone().or(was_zoomed).unwrap_or_else(|| pane.clone());
+                    let to = if zoomed.is_some() { 1.0 } else { 0.0 };
+                    self.motion.animate_zoom(&target, from, to);
                 }
             }
             "pane.focus" => {
@@ -3876,12 +3987,33 @@ impl AppWindow {
                 if self.option_binds(id, "hidden") {
                     return self.fail(format!("{id:?} visibility is set by a layout option in Settings → Look"));
                 }
-                let Some(n) = self.chrome_mut().find_mut(id) else { return self.fail(format!("no node {id:?} in the shown layout")) };
-                n.hidden = match name {
-                    "layout.toggle" => !n.hidden,
+                let (currently_hidden, px_size) = {
+                    let Some(n) = self.chrome.find(id) else { return self.fail(format!("no node {id:?} in the shown layout")) };
+                    let px = match n.size {
+                        Some(Span::Px { px }) => Some(px),
+                        _ => None,
+                    };
+                    (n.hidden || self.motion.is_exiting_node(id), px)
+                };
+                let want_hide = match name {
+                    "layout.toggle" => !currently_hidden,
                     "layout.show" => false,
                     _ => true,
                 };
+                if want_hide {
+                    let was_hidden = self.chrome.find(id).is_some_and(|n| n.hidden);
+                    if !was_hidden && self.motion.hide_node(id, px_size.unwrap_or(0.0)) {
+                        cx.notify();
+                    } else if let Some(n) = self.chrome_mut().find_mut(id) {
+                        n.hidden = true;
+                    }
+                } else {
+                    if let Some(n) = self.chrome_mut().find_mut(id) {
+                        n.hidden = false;
+                    }
+                    self.motion.show_node(id);
+                    cx.notify();
+                }
             }
             "layout.resize" => {
                 let id = Self::arg(a, "id").unwrap_or_default();
@@ -4045,6 +4177,37 @@ impl AppWindow {
                 cx.quit();
             }
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
+            "file.open" => {
+                let Some(path) = Self::arg(a, "path") else { return self.fail("file.open needs path") };
+                let Some(focus) = Self::focus(a) else { return self.fail("file.open focus is true or false") };
+                let line = a.get("line").and_then(Value::as_u64);
+                let title = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("Files");
+                let props = match line {
+                    Some(l) => json!({ "file": path, "line": l }),
+                    None => json!({ "file": path }),
+                };
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "files".into(), props, focus);
+                self.answer(r);
+            }
+            "file.diff" => {
+                let Some(focus) = Self::focus(a) else { return self.fail("file.diff focus is true or false") };
+                let path = Self::arg(a, "path");
+                let title = path
+                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Diff");
+                let props = match path {
+                    Some(p) => json!({ "file": p }),
+                    None => json!({}),
+                };
+                let r = self.new_mod_tab(Self::owned(a, "space"), title, "changes".into(), props, focus);
+                self.answer(r);
+            }
+            "file.open_changed" => {
+                let Some(focus) = Self::focus(a) else { return self.fail("file.open_changed focus is true or false") };
+                let r = self.new_mod_tab(Self::owned(a, "space"), "Changes", "changes".into(), json!({}), focus);
+                self.answer(r);
+            }
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
             other => {
@@ -4308,6 +4471,7 @@ impl AppWindow {
         }
         let first_term = layout.as_ref().and_then(|l| l.visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Terminal { .. }))).map(|n| n.id.clone()));
         let has_layout = layout.is_some();
+        self.motion.enter_overlay(&id, kind);
         self.overlays.push(Overlay {
             id,
             kind,
@@ -4366,8 +4530,14 @@ impl AppWindow {
 
     /// Which copies are on screen, for `<mod>.<command>` (`mods::send_command`).
     fn publish_shown_copies(&self) {
+        mods::set_shown_copies(self.shown_copy_ids());
+    }
+
+    /// The copies the window paints right now: the shown layout with its
+    /// floats, plus the overlays.
+    fn shown_copy_ids(&self) -> HashSet<u64> {
         let (_, shown) = self.visible();
-        mods::set_shown_copies(shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect());
+        shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect()
     }
 
     /// Closes an overlay; a kept window stays closed on the next start too.
@@ -4379,6 +4549,15 @@ impl AppWindow {
         }
         if let Some(k) = self.overlays.iter().find(|o| o.id == id).and_then(|o| o.key.clone()) {
             movable::forget(&self.layout_name, &k);
+        }
+        if let Some(kind) = self.overlays.iter().find(|o| o.id == id).map(|o| o.kind)
+            && self.motion.exit_overlay(id, kind)
+        {
+            if kind.modal_keys() {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
+            return;
         }
         self.remove_overlay(id, window, cx);
     }
@@ -4613,7 +4792,9 @@ impl AppWindow {
         if changed.iter().any(|p| p.parent() == Some(std::path::Path::new("layouts"))) {
             crate::macos::refresh_menus(cx);
         }
-        let changed_mods: BTreeSet<String> = changed.iter().filter_map(|p| crate::files::mod_of(p)).collect();
+        let changed_mods: BTreeSet<String> = changed.iter()
+            .filter_map(|p| crate::files::mod_of(p))
+            .collect();
         let edited: BTreeSet<String> = changed_mods.into_iter().filter(|name| {
             let Some(folder) = self.folders.get(name) else { return true };
             let stamp = crate::files::mod_stamp(&folder.dir);
@@ -5028,22 +5209,61 @@ impl AppWindow {
             Kind::Row { children } | Kind::Column { children } => {
                 let axis = n.axis().unwrap();
                 el = if axis == Axis::Row { el.flex_row() } else { el.flex_col() };
-                let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden).collect();
+                let shown: Vec<&Node> = children.iter().filter(|c| !c.hidden || self.motion.is_exiting_node(&c.id)).collect();
                 let gap = pane_size::gap(n, frame.map(|f| f.style));
+                let minimal_separator = minimal_pane_separator_width(frame.map(|f| f.style), &n.divider, gap);
                 // Weights are shares of what the fixed-size siblings leave, so they always fill it.
-                let total: f32 = shown
+                let zoom = self.motion.zoom_transition();
+                let base: Vec<f32> = shown
                     .iter()
-                    .map(|c| pane_size::weight(c))
-                    .sum::<f32>()
-                    .max(f32::EPSILON);
+                    .map(|c| {
+                        let weight = pane_size::weight(c);
+                        match self.motion.split_share(&c.id) {
+                            Some(share) if weight > 0.0 => weight * share,
+                            _ => weight,
+                        }
+                    })
+                    .collect();
+                let (zoom_target, zoom_progress) = match zoom {
+                    Some((target, progress)) => (
+                        shown.iter().position(|c| c.find(target).is_some()),
+                        progress,
+                    ),
+                    None => (None, 0.0),
+                };
+                let shares = zoom_shares(&base, zoom_target, zoom_progress);
+                let total: f32 = shares.iter().sum::<f32>().max(f32::EPSILON);
                 for (i, child) in shown.iter().enumerate() {
                     if i > 0 {
-                        el = el.child(self.separator(n, axis, gap, i - 1, rendered_dividers, cx));
+                        el = el.child(self.separator(n, axis, gap, minimal_separator, i - 1, rendered_dividers, cx));
                     }
                     // No clipping here: a child's shadow may fall outside it (the child clips itself).
                     let mut slot = div().relative().flex().min_w_0().min_h_0();
-                    slot = sized(slot, child, axis, total);
-                    el = el.child(slot.child(self.render_node(child, focused, frame, scope, rendered_dividers, cx)));
+                    let rendered = self.render_node(child, focused, frame, scope, rendered_dividers, cx);
+                    if let (Some(Span::Px { px }), Some(presence)) = (child.size, self.motion.node_presence(&child.id)) {
+                        let slot = if axis == Axis::Row {
+                            slot.flex_none()
+                                .w(settings::z(px * presence))
+                                .h_full()
+                                .overflow_hidden()
+                                .when(i == 0, |s| s.justify_end())
+                                .child(div().flex_none().w(settings::z(px)).h_full().opacity(presence.clamp(0.15, 1.0)).child(rendered))
+                        } else {
+                            slot.flex_none()
+                                .h(settings::z(px * presence))
+                                .w_full()
+                                .overflow_hidden()
+                                .child(div().flex_none().h(settings::z(px)).w_full().opacity(presence.clamp(0.15, 1.0)).child(rendered))
+                        };
+                        el = el.child(slot);
+                    } else {
+                        slot = sized_with_weight(slot, child, axis, total, shares[i]);
+                        let slot = match self.motion.node_presence(&child.id) {
+                            Some(presence) => slot.opacity(presence.clamp(0.0, 1.0)),
+                            None => slot,
+                        };
+                        el = el.child(slot.child(rendered));
+                    }
                 }
                 el
             }
@@ -5126,7 +5346,12 @@ impl AppWindow {
                             (Some(pane), Some(style)) if std::ptr::eq(pane, style) => scope.for_tab(n, &tab.root, style),
                             _ => scope,
                         };
-                        self.render_node(tab.shown(), focused, frame, tab_scope, rendered_dividers, cx)
+                        let motion_zoom = self.motion.zoom_transition();
+                        let shown = match motion_zoom {
+                            Some((target, _)) if tab.root.find(target).is_some() => &tab.root,
+                            _ => tab.shown(),
+                        };
+                        self.render_node(shown, focused, frame, tab_scope, rendered_dividers, cx)
                     }
                     None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                     None => {
@@ -5232,7 +5457,7 @@ impl AppWindow {
         row.into_any_element()
     }
 
-    fn separator(&self, n: &Node, axis: Axis, gap: f32, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn separator(&self, n: &Node, axis: Axis, gap: f32, minimal_width: Option<f32>, index: usize, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let row = axis == Axis::Row;
         let zoom = settings::zoom();
         let resizable = self.resizable_divider(n, index).is_some();
@@ -5241,8 +5466,15 @@ impl AppWindow {
         let hovered = self.divider_window_hovered && self.drag.is_none()
             && hover_key.as_ref().is_some_and(|key| self.divider_hover.contains(key));
         let dragging = resizable && self.drag.as_ref().is_some_and(|d| d.container == n.id && d.index == index && d.axis == axis);
-        let line = n.divider.as_ref().map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))));
-        let width = pane_size::separator_width(n, gap) * zoom;
+        let line = n
+            .divider
+            .as_ref()
+            .map(|d| (d.width * zoom, c(d.color_for(hovered, dragging))))
+            .or_else(|| minimal_width.map(|_| (zoom, c("border"))));
+        let width = match minimal_width {
+            Some(width) if n.divider.is_none() => width * zoom,
+            _ => pane_size::separator_width(n, gap) * zoom,
+        };
         let mut sep = div().flex_none().relative().flex().items_center().justify_center();
         sep = if row { sep.w(px(width)).h_full() } else { sep.h(px(width)).w_full() };
         if let Some((w, color)) = line {
@@ -5406,6 +5638,7 @@ impl AppWindow {
                 None => self.render_slot(&o.slot, cx),
             };
             let fit_toast = o.kind == OverlayKind::Toast && o.fit;
+            let presence = self.motion.overlay_presence(&o.id);
             let body = div()
                 .id(SharedString::from(format!("ov-{}", o.id)))
                 .track_focus(&o.focus)
@@ -5415,6 +5648,9 @@ impl AppWindow {
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
                 .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(8.0)).shadow_lg())
                 .overflow_hidden()
+                .opacity(presence)
+                .when(o.kind == OverlayKind::Dialog, |d| d.mt(settings::z((1.0 - presence) * 10.0)))
+                .when(o.kind == OverlayKind::Popup, |d| d.mt(settings::z((1.0 - presence) * 8.0)))
                 .when(o.kind == OverlayKind::Toast && !fit_toast, |d| d.flex_none())
                 .when(fit_toast, |d| {
                     d.min_h(settings::z(72.0).min(h))
@@ -5444,7 +5680,7 @@ impl AppWindow {
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.35))
+                        .bg(hsla(0.0, 0.0, 0.0, 0.35 * presence))
                         .occlude()
                         .flex()
                         .items_center()
@@ -5971,6 +6207,45 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     *root = wrapper;
 }
 
+/// Weighted shares during a zoom transition: the target absorbs the other
+/// weighted siblings proportionally (fixed-pixel siblings have weight 0 and
+/// stay put), so the group's total weight is preserved at every progress.
+fn zoom_shares(weights: &[f32], target: Option<usize>, progress: f32) -> Vec<f32> {
+    let progress = progress.clamp(0.0, 1.0);
+    let Some(target) = target.filter(|_| progress > 0.0) else {
+        return weights.to_vec();
+    };
+    if weights.get(target).is_none_or(|weight| *weight <= 0.0) {
+        return weights.to_vec();
+    }
+    let target_weight = weights[target];
+    let total: f32 = weights.iter().copied().filter(|weight| *weight > 0.0).sum();
+    weights
+        .iter()
+        .enumerate()
+        .map(|(index, weight)| {
+            if *weight <= 0.0 {
+                *weight
+            } else if index == target {
+                weight + (total - target_weight) * progress
+            } else {
+                weight * (1.0 - progress)
+            }
+        })
+        .collect()
+}
+
+fn sized_with_weight(slot: Div, n: &Node, axis: Axis, total_weight: f32, weight: f32) -> Div {
+    let mut slot = sized(slot, n, axis, total_weight.min(f32::MAX));
+    match n.size {
+        Some(Span::Px { .. }) => {}
+        _ => {
+            slot.style().flex_grow = Some((weight / total_weight).max(0.0));
+        }
+    }
+    slot
+}
+
 fn sized(slot: Div, n: &Node, axis: Axis, total_weight: f32) -> Div {
     let mut slot = slot;
     let row = axis == Axis::Row;
@@ -6172,6 +6447,7 @@ impl Render for AppWindow {
         }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
+        self.tick_motion(window, cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
         if mods::publish_window(self.window_json(window)) {
@@ -6333,6 +6609,38 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_shares_expand_only_the_target_and_preserve_total_weight() {
+        let weights = [1.0, 2.0, 3.0];
+
+        assert_eq!(super::zoom_shares(&weights, Some(1), 0.0), vec![1.0, 2.0, 3.0]);
+        assert_eq!(super::zoom_shares(&weights, Some(1), 0.5), vec![0.5, 4.0, 1.5]);
+        assert_eq!(super::zoom_shares(&weights, Some(1), 1.0), vec![0.0, 6.0, 0.0]);
+        assert_eq!(super::zoom_shares(&weights, None, 1.0), weights);
+        assert_eq!(super::zoom_shares(&[0.0, 2.0, 1.0], Some(1), 1.0), vec![0.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn minimal_pane_divider_only_for_borderless_terminal_panes() {
+        use crate::layout::{Divider, Line, PaneFrame};
+
+        let borderless = PaneFrame {
+            border: Some(Line { width: 0.0, color: "border".into() }),
+            ..Default::default()
+        };
+        let bordered = PaneFrame {
+            border: Some(Line { width: 1.0, color: "border".into() }),
+            ..Default::default()
+        };
+        let divider = Divider { width: 2.0, color: "border".into(), hover: None, active: None };
+
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &None, 0.0), Some(1.0));
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &None, 6.0), Some(6.0));
+        assert_eq!(super::minimal_pane_separator_width(Some(&borderless), &Some(divider.clone()), 0.0), None);
+        assert_eq!(super::minimal_pane_separator_width(Some(&bordered), &None, 0.0), None);
+        assert_eq!(super::minimal_pane_separator_width(None, &None, 0.0), None);
+    }
+
     #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;
@@ -6525,6 +6833,83 @@ mod tests {
             assert!(!cx.has_asset::<ImgResourceLoader>(&missing));
         });
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_top_frame_keeps_the_previous_decoded_frame_visible(cx: &mut TestAppContext) {
+        use gpui::{ImageSource, Resource, http_client::{AsyncBody, FakeHttpClient, Response}};
+        use std::sync::Arc;
+
+        struct FrameStack {
+            lower: ImageSource,
+            upper: Option<ImageSource>,
+        }
+        impl Render for FrameStack {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let stack = div().relative().size_full()
+                    .child(gpui::img(self.lower.clone()).absolute().top(px(0.0)).left(px(0.0)).size_full())
+                    ;
+                if let Some(upper) = &self.upper {
+                    stack.child(gpui::img(upper.clone()).absolute().top(px(0.0)).left(px(0.0)).size_full())
+                } else {
+                    stack
+                }
+            }
+        }
+
+        let mut blue = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut blue, image::ImageFormat::Png).unwrap();
+        let blue = blue.into_inner();
+        let (ready, waiting) = async_channel::bounded::<()>(1);
+        let lower = ImageSource::Render(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+            image::Frame::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 255, 255])))
+        ])));
+        let (view, context) = cx.add_window_view(|_, _| FrameStack { lower, upper: None });
+        let first = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(first)
+        });
+        context.run_until_parked();
+        let second = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(second)
+        });
+
+        context.update(|_, cx| cx.set_http_client(FakeHttpClient::create(move |_| {
+            let waiting = waiting.clone();
+            let blue = blue.clone();
+            async move {
+                waiting.recv().await.unwrap();
+                Ok(Response::builder().status(200).body(AsyncBody::from(blue)).unwrap())
+            }
+        })));
+        context.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.upper = Some(ImageSource::Resource(Resource::Uri("https://frames.test/current.png".into())));
+            });
+        });
+        let third = view.clone();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(third)
+        });
+        context.run_until_parked();
+
+        let visible = context.update(|window, _| window.displayed_images());
+        assert_eq!(visible.len(), 1, "the decoded lower frame must remain visible while the new frame loads");
+        assert_eq!(visible[0].as_bytes(0).unwrap(), &[0, 0, 255, 255]);
+
+        ready.try_send(()).unwrap();
+        context.run_until_parked();
+        context.draw(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)), move |_, _| {
+            gpui::IntoElement::into_any_element(view)
+        });
+        let visible = context.update(|window, _| window.displayed_images());
+        assert_eq!(visible.len(), 2, "the new frame must join the stack after its decode completes");
+        context.update(|window, cx| {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            window.remove_window();
+        });
     }
 
     #[gpui::test]
@@ -7013,6 +7398,32 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| super::AppWindow::with_file_events(crate::hc::offline(), requests, Some(crate::files::FileEvents::for_test(home.clone())), window, cx));
         assert_eq!(view.update(cx, |this, _| this.layout_name.clone()), "test");
         (view, cx)
+    }
+
+    /// The Phase C entry cache must not serve a stale pane entry: mutating
+    /// one fingerprint source (cwd, then live title) and republishing must
+    /// rebuild the entry with the new value.
+    #[gpui::test]
+    fn publish_rebuilds_pane_entry_when_source_fields_change(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let (view, cx) = open_window(cx, "unused", "export default () => null;", json!({"id":"test","type":"row","children":[]}));
+        view.update_in(cx, |this, _window, cx| {
+            this.model = swap_model();
+            this.cwds.insert("t1".into(), "/old".into());
+            this.live.insert("t1".into(), json!({"title": "first"}));
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["cwd"], json!("/old"), "{entry}");
+            assert_eq!(entry["title"], json!("first"), "{entry}");
+            this.cwds.insert("t1".into(), "/new".into());
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["cwd"], json!("/new"), "cwd is part of PanePublishKey: {entry}");
+            this.live.insert("t1".into(), json!({"title": "second"}));
+            this.publish_model(cx);
+            let entry = this.publish_panes_cache.get("x1").map(|(_, v)| v.clone()).expect("pane x1 published");
+            assert_eq!(entry["title"], json!("second"), "title is part of PanePublishKey: {entry}");
+        });
     }
 
     #[test]
@@ -8471,6 +8882,45 @@ export default class TestSettings extends Settings {
         let shown_now = new_tab(json!({ "space": "s2", "mod": "board" }), cx);
         let tab = shown_now["tab"].as_str().unwrap().to_owned();
         assert_eq!(shown(cx), ("s2".into(), tab));
+
+        // `file.open`, `file.diff`, and `file.open_changed` honor `focus` too.
+        let run_cmd = |cmd: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.run_as(cmd, args, false, window, cx)
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            for mod_name in ["files", "changes"] {
+                let folder = crate::mods::app_dir().join("mods").join(mod_name);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+                std::fs::write(folder.join("main.js"), "export default () => null;").unwrap();
+            }
+            this.sync_folders(window, cx);
+            this.model.active = Some("s1".into());
+            this.model.select_tab("a");
+            this.sync(window, cx);
+        }));
+        assert_eq!(shown(cx), ("s1".into(), "a".into()));
+
+        for (cmd, args) in [
+            ("file.open", json!({ "path": "src/main.rs", "space": "s2", "focus": false })),
+            ("file.diff", json!({ "path": "src/main.rs", "space": "s2", "focus": false })),
+            ("file.open_changed", json!({ "space": "s2", "focus": false })),
+        ] {
+            let reply = run_cmd(cmd, args, cx);
+            assert_eq!(reply["space"], "s2", "{cmd}: {reply}");
+            assert_eq!(shown(cx), ("s1".into(), "a".into()), "{cmd} with focus: false keeps shown tab");
+            let bad = run_cmd(cmd, json!({ "path": "src/main.rs", "focus": "false" }), cx);
+            if cmd != "file.open_changed" {
+                assert!(bad["error"].as_str().is_some_and(|e| e.contains("true or false")), "{cmd}: {bad}");
+            }
+        }
+        let bad_changed = run_cmd("file.open_changed", json!({ "focus": "false" }), cx);
+        assert!(bad_changed["error"].as_str().is_some_and(|e| e.contains("true or false")), "{bad_changed}");
+
+        let focused = run_cmd("file.open", json!({ "path": "src/lib.rs", "space": "s2" }), cx);
+        let focused_tab = focused["tab"].as_str().unwrap().to_owned();
+        assert_eq!(shown(cx), ("s2".into(), focused_tab));
     }
 
     #[test]

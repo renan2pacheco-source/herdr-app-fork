@@ -53,6 +53,9 @@ const NAMED = [
   ["window.maximize", {}, "Window", "Maximize window", "restore"],
   ["window.close", {}, "Window", "Close window", "quit"],
   ["app.settings", {}, "App", "Settings", "preferences options config look font theme sound"],
+  ["app.settings", { section: "integrations" }, "App", "Integrações (GitHub, GitLab, Linear, Jira)", "integrations github gitlab linear jira bitbucket azure gitea"],
+  ["mod.open", { name: "resources" }, "App", "Recursos, PTYs e Portas", "resources memory cpu ptys ports kill process"],
+  ["mod.open", { name: "project-add" }, "Space", "Adicionar projeto ou clonar URL", "project clone url github folder remote machine"],
   ["app.help", {}, "App", "Keys", "keybindings shortcuts help"],
   ["app.welcome", {}, "App", "Welcome", "intro start onboarding"],
   ["app.whats_new", {}, "App", "What's new", "release changes news update"],
@@ -274,10 +277,23 @@ function fuzzy(q, text) {
   return { score: score - text.length * 0.02, hits };
 }
 
+const DESTRUCTIVE = new Set(["tab.close", "pane.close", "space.close", "app.quit"]);
+
+function keyBadges(t, text, mac) {
+  if (!text) return null;
+  const parts = mac ? [...text] : text.split(/\s+/).filter(Boolean);
+  return h_flex().flex_none().gap(4).items_center().children(
+    parts.map((p) =>
+      div().px(5).py(2).rounded(5).border_1().border_color(t.border).bg(t.hover)
+        .text_size(10.5).font_medium().text_color(t.muted).child(p),
+    ),
+  );
+}
+
 export default class Palette extends View {
   init(_props, cx) {
     this.query = "";
-    this.input = InputState.new({ placeholder: "Type a command…" });
+    this.input = InputState.new({ placeholder: "Search commands, sessions, and tabs…" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); this.at = 0; cx.notify(); });
     this.input.on("submit", () => this.go(this.rows()[this.at]?.e));
     this.input.focus();
@@ -337,8 +353,9 @@ export default class Palette extends View {
       .sort((a, b) => b.score - a.score || (rank(a.e) < 0 ? 99 : rank(a.e)) - (rank(b.e) < 0 ? 99 : rank(b.e)));
   }
 
-  title(t, text, hits, on) {
-    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text);
+  title(t, text, hits, on, destructive = false) {
+    const baseColor = destructive ? t.blocked : on ? t.foreground : t.muted;
+    if (!hits?.length) return div().text_color(baseColor).child(text);
     const parts = [];
     let cur = "";
     let lit = false;
@@ -352,7 +369,7 @@ export default class Palette extends View {
       cur += ch;
     });
     if (cur) parts.push([cur, lit]);
-    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"))));
+    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : baseColor).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"))));
   }
 
   render() {
@@ -391,28 +408,39 @@ export default class Palette extends View {
         : el.flex_none().h(end - start);
     const visible = (start, end) => !fixed || (end > this.scroll && start < this.scroll + LIST_H);
     const list = [];
+    const hiddenGroups = [];
+    const seenGroups = new Set();
     rows.forEach((r, i) => {
       const { head, title, row } = tops[i];
-      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(14).pb(4).items_end().text_size(11).font_semibold().text_color(t.dim).child(r.head));
-      if (!visible(row, row + ROW_H)) return;
+      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(14).pb(4).items_end().text_size(10.5).font_semibold().text_color(t.dim).child(r.head.toUpperCase()));
+      if (!visible(row, row + ROW_H)) {
+        if (fixed && row >= this.scroll + LIST_H && !seenGroups.has(r.e.group)) {
+          seenGroups.add(r.e.group);
+          hiddenGroups.push(r.e.group);
+        }
+        return;
+      }
       const on = i === this.at;
       const k = keyOf(r.e, bound);
+      const destructive = DESTRUCTIVE.has(r.e.name);
+      const opensSub = r.e.title.endsWith("…") || r.e.title.endsWith("...");
       list.push(
         place(h_flex(), row, row + ROW_H)
           .id(`pl-${i}`)
-          .mx(6)
+          .mx(10)
           .px(10)
           .gap(10)
           .items_center()
-          .rounded(7)
+          .rounded(8)
           .cursor_pointer()
           .text_size(12.8)
-          .when(on, (el) => el.bg(t.selected))
+          .when(on, (el) => el.border_1().border_color(t.accent).bg(t.accent + "1a"))
           .hover((s) => s.bg(t.hover))
           .on_click(() => this.go(r.e))
-          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on)))
-          .when(Boolean(this.query), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(r.e.group)))
-          .when(Boolean(k), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(formatShortcut(k, mac)))),
+          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on, destructive)))
+          .when(Boolean(this.query), (el) => el.child(div().text_size(11).text_color(t.dim).child(r.e.group)))
+          .when(Boolean(k), (el) => el.child(keyBadges(t, formatShortcut(k, mac), mac)))
+          .when(opensSub, (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child("›"))),
       );
     });
     return v_flex()
@@ -420,8 +448,6 @@ export default class Palette extends View {
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .p(18)
-      .gap(10)
       .bg(t.popover)
       .on_key_down((e, cx) => {
         const k = e.key;
@@ -439,23 +465,26 @@ export default class Palette extends View {
         h_flex()
           .h(36)
           .flex_none()
+          .mx(12)
+          .mt(12)
+          .mb(4)
           .px(10)
           .gap(10)
           .items_center()
-          .rounded(9)
+          .rounded(8)
           .border_1()
-          .border_color(t.accent)
-          .bg(t.background)
-          .child(svg(win()?.platform === "macos" ? "frame/palette/command.svg" : "mods/workspace-chrome/search.svg").size(16).text_color(t.dim))
-          .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground))
-          .child(div().text_size(11).text_color(t.dim).child("Esc")),
+          .border_color(t.border)
+          .bg(t.surface)
+          .child(svg(win()?.platform === "macos" ? "frame/palette/command.svg" : "mods/workspace-chrome/search.svg").size(15).text_color(t.dim))
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(div().px(6).py(2).rounded(5).border_1().border_color(t.border).bg(t.hover).text_size(11).text_color(t.muted).child("Esc")),
       )
       .child(
         rows.length
           ? div()
               .id("palette-rows")
               .relative()
-              .mb(6)
+              .my(4)
               .when(fixed, (el) => el.h(LIST_H).overflow_hidden())
               .on_scroll_wheel((e, cx) => {
                 // The event bridge converts both wheel and touchpad deltas to pixels.
@@ -468,6 +497,18 @@ export default class Palette extends View {
               })
               .children(fixed ? list : [v_flex().children(list)])
           : div().px(16).py(14).text_size(13).text_color(t.dim).child(`Nothing matches "${this.query}". Places are in the picker.`),
+      )
+      .when(hiddenGroups.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .px(14)
+            .pb(10)
+            .pt(2)
+            .text_size(11)
+            .text_color(t.dim)
+            .child(`More below: ${hiddenGroups.join(" · ")}`),
+        ),
       );
   }
 }

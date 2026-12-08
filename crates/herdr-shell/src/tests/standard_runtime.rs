@@ -93,6 +93,20 @@ fn callback_style_fs_module_is_not_part_of_the_shell_contract() {
     assert!(error.to_string().contains("fs"), "{error:#}");
 }
 
+#[test]
+fn android_video_host_module_exposes_serial_session_entry_point() {
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    runtime
+        .load_source(
+            "android-video-host.js",
+            r#"
+import { start } from "android/video";
+export default start;
+"#,
+        )
+        .expect("the Android video module and named start export should resolve");
+}
+
 #[gpui::test]
 fn safe_host_standard_modules_replace_the_old_gpui_exports(cx: &mut TestAppContext) {
     let source = r#"

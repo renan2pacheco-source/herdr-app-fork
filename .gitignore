@@ -3,3 +3,6 @@
 /.brain
 /AGENTS.local.md
 /node_modules
+# Generated per-mod editor files (rewritten by the app on every start)
+defaults/**/gpui-kit.d.ts
+defaults/**/jsconfig.json

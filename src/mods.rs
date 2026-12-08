@@ -714,7 +714,17 @@ thread_local! {
     /// not act on the person's keys).
     static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
+    /// Scroll metrics read off each pane's view, by snapshot pane id. Reading
+    /// every view on every `panes()` call is what made a read cost grow with
+    /// the panes of hidden spaces; only the pane that scrolled invalidates its
+    /// own entry.
+    static SCROLLS: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
+    /// Per-entity revisions for list keys (`panes`, `spaces`, `agents`):
+    /// a copy is only dirtied by an entity it actually read. Shape revisions
+    /// track the id sequence (membership/order) and dirty every reader.
+    static ENTITY_REVISIONS: RefCell<HashMap<(&'static str, String), u64>> = RefCell::new(HashMap::new());
+    static SHAPE_REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
     static COPY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -746,14 +756,78 @@ impl Default for Snapshot {
 
 /// Replaces one part of the snapshot; returns whether it changed.
 fn publish(key: &'static str, set: impl FnOnce(&mut Snapshot) -> (Value, Value)) -> bool {
-    publish_changed(key, |snapshot| {
-        let (old, new) = set(snapshot);
-        old != new
-    })
+    let (old, new) = SNAPSHOT.with(|s| set(&mut s.borrow_mut()));
+    if old == new {
+        return false;
+    }
+    REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+    bump_entity_revisions(key, &old, &new);
+    true
+}
+
+/// The field identifying one entry of a list key, if the key is tracked
+/// per entity.
+fn entity_field(key: &'static str) -> Option<&'static str> {
+    match key {
+        "panes" => Some("pane"),
+        "spaces" => Some("id"),
+        "agents" => Some("address"),
+        _ => None,
+    }
+}
+
+fn bump_entity(key: &'static str, id: &str) {
+    ENTITY_REVISIONS.with_borrow_mut(|r| *r.entry((key, id.to_owned())).or_default() += 1);
+}
+
+/// Bumps the revision of each entity whose entry changed (added, removed or
+/// edited) and of the key's shape when the id sequence changed.
+fn bump_entity_revisions(key: &'static str, old: &Value, new: &Value) {
+    let Some(field) = entity_field(key) else { return };
+    let (Some(old_list), Some(new_list)) = (old.as_array(), new.as_array()) else { return };
+    fn ids(list: &[Value], field: &str) -> Vec<String> {
+        list.iter().filter_map(|v| v[field].as_str().map(str::to_owned)).collect()
+    }
+    fn by_id<'a>(list: &'a [Value], field: &str) -> HashMap<String, &'a Value> {
+        list.iter().filter_map(|v| v[field].as_str().map(|id| (id.to_owned(), v))).collect()
+    }
+    if ids(old_list, field) != ids(new_list, field) {
+        SHAPE_REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+    }
+    let (old_by_id, new_by_id) = (by_id(old_list, field), by_id(new_list, field));
+    for id in old_by_id.keys().chain(new_by_id.keys()) {
+        match (old_by_id.get(id), new_by_id.get(id)) {
+            (Some(_), None) => {
+                // Removed entities lose their revision; the shape bump above
+                // already dirties their past readers.
+                ENTITY_REVISIONS.with_borrow_mut(|r| { r.remove(&(key, id.clone())); });
+            }
+            (Some(old), Some(new)) if old == new => {}
+            _ => bump_entity(key, id),
+        }
+    }
 }
 
 fn publish_changed(key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -> bool {
     let changed = SNAPSHOT.with(|s| set(&mut s.borrow_mut()));
+    if changed {
+        REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+    }
+    changed
+}
+
+/// Replaces one list part of the snapshot by moving `v` in (no clone);
+/// an equal list is left untouched. Returns whether it changed.
+fn publish_list(key: &'static str, v: Value, get: fn(&mut Snapshot) -> &mut Value) -> bool {
+    let changed = SNAPSHOT.with_borrow_mut(|s| {
+        let slot = get(s);
+        if *slot == v {
+            return false;
+        }
+        let old = std::mem::replace(slot, v);
+        bump_entity_revisions(key, &old, slot);
+        true
+    });
     if changed {
         REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
     }
@@ -778,36 +852,63 @@ pub fn publish_unavailable_layout_options(v: Value) -> bool {
     publish("unavailableLayoutOptions", |s| (std::mem::replace(&mut s.unavailable_layout_options, v.clone()), v))
 }
 pub fn publish_machines(v: Value) -> bool {
-    publish("machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
+    publish_list("machines", v, |s| &mut s.machines)
 }
 pub fn publish_spaces(v: Value) -> bool {
-    publish("spaces", |s| (std::mem::replace(&mut s.spaces, v.clone()), v))
+    publish_list("spaces", v, |s| &mut s.spaces)
 }
 pub fn publish_agents(v: Value) -> bool {
-    publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
+    publish_list("agents", v, |s| &mut s.agents)
 }
-pub fn panes_scrolled() {
-    REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+/// One pane's scroll offset moved: forget its cached metrics and dirty only
+/// readers of that pane, not every `panes()` reader.
+pub fn panes_scrolled(pane: &str) {
+    forget_scroll(pane);
+    bump_entity("panes", strip_swap(pane));
+}
+
+fn strip_swap(pane: &str) -> &str {
+    pane.strip_suffix(crate::window::SWAP).unwrap_or(pane)
+}
+
+fn forget_scroll(pane: &str) {
+    let base = strip_swap(pane);
+    SCROLLS.with_borrow_mut(|cache| {
+        cache.remove(base);
+        cache.remove(pane);
+    });
 }
 
 pub fn track_pane_view(pane: String, view: &gpui::Entity<crate::terminal::TerminalView>) {
+    // A new view starts with metrics nobody has read yet.
+    forget_scroll(&pane);
     PANE_VIEWS.with_borrow_mut(|views| { views.insert(pane, view.downgrade()); });
 }
 
 pub fn untrack_pane_view(pane: &str) {
+    forget_scroll(pane);
     PANE_VIEWS.with_borrow_mut(|views| { views.remove(pane); });
 }
 
 pub fn publish_program_backgrounds(backgrounds: HashMap<String, crate::vt::Rgb>) -> bool {
+    let mut changed_ids = Vec::new();
     let changed = SNAPSHOT.with_borrow_mut(|s| {
         if s.program_backgrounds == backgrounds {
             return false;
+        }
+        for id in s.program_backgrounds.keys().chain(backgrounds.keys()) {
+            if s.program_backgrounds.get(id) != backgrounds.get(id) {
+                changed_ids.push(id.clone());
+            }
         }
         s.program_backgrounds = backgrounds;
         true
     });
     if changed {
         REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+        for id in changed_ids {
+            bump_entity("panes", &id);
+        }
     }
     changed
 }
@@ -826,12 +927,22 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
     });
     if changed {
         REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+        bump_entity("panes", pane);
     }
     changed
 }
 
 pub fn publish_panes(v: Value) -> bool {
-    publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
+    let changed = publish_list("panes", v, |s| &mut s.panes);
+    if changed {
+        // Panes that left the list must not keep cached metrics alive.
+        SNAPSHOT.with_borrow(|s| {
+            let live: std::collections::HashSet<&str> = s.panes.as_array().into_iter().flatten()
+                .filter_map(|pane| pane["pane"].as_str()).collect();
+            SCROLLS.with_borrow_mut(|cache| cache.retain(|id, _| live.contains(id.as_str())));
+        });
+    }
+    changed
 }
 pub fn publish_terminals(mut v: Value) -> bool {
     publish("terminals", |s| {
@@ -888,46 +999,108 @@ pub fn publish_focused(mut v: Value) -> bool {
 }
 
 #[derive(Default)]
-struct LiveReads(HashMap<&'static str, u64>);
+struct LiveReads {
+    /// Per-key revisions for keys tracked as a whole.
+    keys: HashMap<&'static str, u64>,
+    /// Per-entity subscriptions for list keys: shape revision plus the
+    /// entity revisions of the entries present when the copy read.
+    entities: HashMap<&'static str, EntityRead>,
+}
+
+#[derive(Default)]
+struct EntityRead {
+    shape: Option<u64>,
+    entities: HashMap<String, u64>,
+}
 
 impl LiveReads {
     fn record(&mut self, key: &'static str, revisions: &HashMap<&'static str, u64>) {
-        self.0.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
+        self.keys.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
     }
 
     fn changed(&mut self, revisions: &HashMap<&'static str, u64>) -> bool {
         let mut changed = false;
-        for (key, seen) in &mut self.0 {
+        for (key, seen) in &mut self.keys {
             let revision = revisions.get(key).copied().unwrap_or(0);
             changed |= *seen != revision;
             *seen = revision;
         }
         changed
     }
+
+    /// Subscribes to the shape and to every entity in `list`. Like `record`,
+    /// already-subscribed revisions stay put (a callback read must not
+    /// swallow a pending redraw); newly seen entities start current.
+    fn record_entities(&mut self, key: &'static str, list: &Value, revisions: &HashMap<(&'static str, String), u64>, shapes: &HashMap<&'static str, u64>) {
+        let sub = self.entities.entry(key).or_default();
+        sub.shape.get_or_insert_with(|| shapes.get(key).copied().unwrap_or(0));
+        let Some(field) = entity_field(key) else { return };
+        // Entities absent from this read are no longer subscribed.
+        let present: Vec<String> = list.as_array().into_iter().flatten()
+            .filter_map(|entry| entry[field].as_str().map(str::to_owned)).collect();
+        sub.entities.retain(|id, _| present.contains(id));
+        for entry in list.as_array().into_iter().flatten() {
+            if let Some(id) = entry[field].as_str() {
+                let revision = revisions.get(&(key, id.to_owned())).copied().unwrap_or(0);
+                sub.entities.entry(id.to_owned()).or_insert(revision);
+            }
+        }
+    }
+
+    fn changed_entities(&mut self, revisions: &HashMap<(&'static str, String), u64>, shapes: &HashMap<&'static str, u64>) -> bool {
+        let mut changed = false;
+        for (key, sub) in &mut self.entities {
+            let shape = shapes.get(key).copied().unwrap_or(0);
+            changed |= sub.shape.get_or_insert(shape) != &shape;
+            sub.shape = Some(shape);
+            for (id, seen) in &mut sub.entities {
+                let revision = revisions.get(&(*key, id.clone())).copied().unwrap_or(0);
+                changed |= *seen != revision;
+                *seen = revision;
+            }
+        }
+        changed
+    }
 }
 
 fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
-    REVISIONS.with_borrow(|r| reads.borrow_mut().record(key, r));
     SNAPSHOT.with(|s| {
         let snapshot = s.borrow();
+        let value = f(&snapshot);
+        if entity_field(key).is_some() {
+            ENTITY_REVISIONS.with_borrow(|e| SHAPE_REVISIONS.with_borrow(|sh| reads.borrow_mut().record_entities(key, value, e, sh)));
+        } else {
+            REVISIONS.with_borrow(|r| reads.borrow_mut().record(key, r));
+        }
         if key != "panes" {
-            return to_host(f(&snapshot));
+            return to_host(value);
         }
         // Output and resizing change these numbers without invalidating mods.
+        let _panes_timer = crate::bench::timed(&crate::bench::PANES_READ_US);
         let mut panes = snapshot.panes.clone();
         for pane in panes.as_array_mut().into_iter().flatten() {
-            let id = pane["pane"].as_str().unwrap_or_default();
-            let background = snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
+            let id = pane["pane"].as_str().unwrap_or_default().to_owned();
+            let background = snapshot.program_backgrounds.get(&id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
             pane["program_background"] = json!(background);
+            // Cached: only a scroll on that pane, a new view or a departure
+            // drops an entry, so a read does not walk every terminal view.
+            if let Some(scroll) = SCROLLS.with_borrow(|cache| cache.get(&id).cloned()) {
+                pane["scroll"] = scroll;
+            }
         }
         herdr_shell::with_current_app(|cx| {
             PANE_VIEWS.with_borrow(|views| {
                 for pane in panes.as_array_mut().into_iter().flatten() {
-                    let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
+                    let id = pane["pane"].as_str().unwrap_or_default().to_owned();
+                    if SCROLLS.with_borrow(|cache| cache.contains_key(&id)) {
+                        continue;
+                    }
+                    let view = views.get(&format!("{id}{}", crate::window::SWAP)).and_then(|v| v.upgrade())
+                        .or_else(|| views.get(&id).and_then(|v| v.upgrade()));
                     if let Some(view) = view {
-                        pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
+                        let metrics = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
+                        SCROLLS.with_borrow_mut(|cache| { cache.insert(id, metrics.clone()); });
+                        pane["scroll"] = metrics;
                     }
                 }
             });
@@ -978,7 +1151,10 @@ fn reader(reads: Rc<RefCell<LiveReads>>, key: &'static str, f: fn(&Snapshot) -> 
 pub fn snapshot_changed(copy: u64) -> bool {
     LIVE_READS.with_borrow(|copies| {
         copies.get(&copy).and_then(Weak::upgrade).is_some_and(|reads| {
-            REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r))
+            REVISIONS.with_borrow(|r| ENTITY_REVISIONS.with_borrow(|e| SHAPE_REVISIONS.with_borrow(|sh| {
+                let mut reads = reads.borrow_mut();
+                reads.changed(r) | reads.changed_entities(e, sh)
+            })))
         })
     })
 }
@@ -1346,6 +1522,37 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
     }
 }
 
+/// Serialized `theme()`/`settings()` reads, keyed by the published `Rc`:
+/// `settings::set` swaps in a new `Rc` only when the value changes, so pointer
+/// identity is the invalidation check. Holding the old `Rc` keeps its
+/// allocation alive, so a new value can never reuse its address.
+thread_local! {
+    static THEME_VALUE: RefCell<Option<(Rc<crate::settings::Theme>, Value)>> = const { RefCell::new(None) };
+    static SETTINGS_VALUE: RefCell<Option<(Rc<crate::settings::Settings>, Value)>> = const { RefCell::new(None) };
+}
+
+fn cached_theme() -> HostValue {
+    let theme = crate::settings::theme();
+    THEME_VALUE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.as_ref().is_some_and(|(source, _)| Rc::ptr_eq(source, &theme)) {
+            *cache = Some((theme.clone(), serde_json::to_value(&*theme).unwrap_or(Value::Null)));
+        }
+        to_host(&cache.as_ref().unwrap().1)
+    })
+}
+
+fn cached_settings() -> HostValue {
+    let settings = crate::settings::get();
+    SETTINGS_VALUE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.as_ref().is_some_and(|(source, _)| Rc::ptr_eq(source, &settings)) {
+            *cache = Some((settings.clone(), serde_json::to_value(&*settings).unwrap_or(Value::Null)));
+        }
+        to_host(&cache.as_ref().unwrap().1)
+    })
+}
+
 fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
@@ -1559,8 +1766,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(to_host(&Value::Array(list)))
         })
         .function("window", reader(reads.clone(), "window", |s| &s.window))
-        .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
-        .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
+        .function("theme", |_| Ok(cached_theme()))
+        .function("settings", |_| Ok(cached_settings()))
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
@@ -1684,6 +1891,8 @@ fn capabilities_at(home: PathBuf, app: PathBuf, read_mods: bool) -> Capabilities
         .storage(true)
         .clipboard_read(true)
         .clipboard_write(true)
+        .browser(true)
+        .browser_credentials(true)
 }
 
 /// Checks exercise shared state in memory, without reading or writing the person's

@@ -138,10 +138,12 @@ the highlighted line shows where it will land.
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Herdr was closed.
-  Terminal panes are kept by their machine's core (`keep: true`). A lost
-  terminal (core crash, reboot, logout) gets a shell in its last folder,
-  with the same address; its original command is never run again. Splits
-  and mod panes stay. An exited or killed terminal is closed, not restarted.
+  Terminal panes are kept by their machine's core (`keep: true`). After a
+  terminal is lost, the core resumes the program only when it advertised a
+  resume protocol; otherwise it starts a shell in the last folder with the
+  same address. This does not replay an uncertain orchestration prompt or
+  authorize retrying a DAG task. Splits and mod panes stay. An ordinary
+  program exit or an explicit kill is final.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
 - Every terminal is a core terminal. Herdr labels the ones it starts with
   `herdr.space=<id>` and `herdr.tab=<id>`. **A terminal with those
@@ -222,8 +224,9 @@ Personal layouts can also use the shipped `spaces`, `agents`, `tabs`,
 **Herdr's own layouts and mods are read-only.** They are replaced whole
 on every start. Use settings.json for look (fonts, sizes, theme, colors,
 sounds), where the layout leaves them unset. Herdr (main) has no look of
-its own, so your settings decide it; Herdr 98 and Terminals bring their own
-look. The theme picker overrides any layout. To change a shipped layout's
+its own, so your settings decide it; Terminals follows the selected theme
+while keeping its own font size, and Herdr 98 brings its own look. The theme
+picker overrides any layout. To change a shipped layout's
 look beyond that, or its structure/code, clone it and edit the clone:
 
 ```sh
@@ -882,13 +885,14 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
+- Files: `file.open {path, line?, space?, focus?}` (open a file preview tab in `files`), `file.diff {path?, space?, focus?}` (open a diff tab in `changes`), `file.open_changed {space?, focus?}` (open changed files in `changes`; `focus` defaults to `true`, `false` adds the tab without switching away).
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  (sections: `look`, `machines`, `integrations`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
@@ -1158,7 +1162,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   The shipped `spaces`, `agents`, `tabs`, `pane`, `workspace-chrome`,
   and `workspace-status` are available for personal layouts. Other examples
   include `menu`, `prompt`, `confirm`, `help`, `toast`, Terminals'
-  `picker`, `peek`, and `worktree` (git worktrees as spaces: the space menu's and the + menu's New worktree,
+  `picker`, `peek`, `resources` (a dialog listing processes grouped by space,
+  herdr's own processes, PTYs and listening ports, with kill actions), and
+  `herdr-browser` (a web page pane backed by the local `herdr-browser` daemon:
+  tabs, navigation, page polling, passwords and picks; JavaScript dialogs
+  surface as Accept/Dismiss answers in the pane). Also
+  `worktree` (git worktrees as spaces: the space menu's and the + menu's New worktree,
   Open worktree (the repo's checkouts, filtered; one already shown is gone
   to) and Remove worktree open it as a dialog with props `{space, folder?,
   action: "new" | "open" | "remove"}` (the repo: folder, else where the
@@ -1169,6 +1178,45 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   default sidebar nests worktree spaces under their repo's and shows each
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
   are Herdr's; duplicate with `mod.clone` before editing.
+
+### Orchestration runs
+
+The shipped `orchestrate` mod is available from the command palette as
+**Orchestration runs**. It requires `herdr-orchestrate` on the local PATH and
+uses the CLI's default SQLite database. To use another database, set
+`props.state_db` on the sidebar mod in your layout; the sidebar carries it into
+review windows and shared panel selections. Choose a task manifest and
+repository to create a run; this does not start workers. For example, set
+`"content": {"mod": "orchestrate", "props": {"state_db": "/path/to/state.sqlite3"}}`
+on that layout block. Review the tasks, then explicitly choose **Dispatch**.
+The review window uses its explicit task props; a review panel can instead
+follow the shared `orchestrate.selection` chosen by the sidebar. Both use the
+same database. Review shows task prompts, reports, receipts, dependencies,
+commits and diffs, and stores notes and typed messages. Messages are `question`,
+`status` (default), `handoff` or `review`; **Deliver to worker** is a separate
+explicit send to the recorded live terminal. The thread shows pending questions
+and linked replies. Replies are recorded only; they are never typed into a
+worker terminal. **Acknowledge** marks an inbox message read without approving
+or changing the task. CLI commands include `messages inbox RUN TASK [--after ID]`,
+`messages reply RUN TASK MESSAGE_ID BODY` and `messages ack RUN TASK MESSAGE_ID`.
+Optional `messages send ... --request-id ID` deduplicates the same message
+within its run/task and rejects reuse with different content. Delivery is not
+proof of reading. Stopping or abandoning work never removes its branch or
+worktree. Stop, abandon and retry require explicit confirmation.
+The Orchestration sidebar searches only the selected SQLite database and opens
+matching tasks in review or matching workspace comments at their recorded Git
+root; unavailable paths are reported rather than redirected. Task notes and
+workspace comments are separate: notes belong to one run/task, while comments
+belong to a persisted canonical Git checkout. The `comments add|list WORKSPACE`
+CLI requires a Git checkout. `search QUERY [--run RUN] [--limit N]` searches
+metadata, notes, messages and the bounded prompt/report/receipt artifacts
+already recorded for attempts; it does not scan repositories, private agent
+sessions, or a vault, and is not a conversation transcript search.
+External GitHub PR/issue links stay separate from local DAG tasks: add an
+explicit URL as a task note to associate it; search then opens that task's
+review/worktree. This records a reference only and never writes to GitHub.
+`automations create` starts disabled; `automations run-due` only creates queued
+runs and never dispatches workers or installs a timer/cron job.
 
 ### Terminal link handlers
 
@@ -1389,6 +1437,9 @@ indent and the spacing of the indent guides. Set `hard_tabs: true` to insert
 literal tabs. The text renderer chooses the displayed width of tab characters.
 Once a file's style is known, call `state.set_tab_size(4, false)`.
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
+For decoded pixels, return `videoFrame(width, height, rgba)` from a retained
+view's `render()`: it accepts exactly `width * height * 4` RGBA bytes (up to
+8 MiB) and prepares them off the UI thread. For encoded PNG/JPEG use `imageData(bytes)`.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module

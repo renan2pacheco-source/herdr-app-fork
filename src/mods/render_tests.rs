@@ -249,8 +249,20 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                     Some(json!({"code":1,"stdout":"{\"error\":{\"kind\":\"host_key\",\"message\":\"unknown host key\"}}","stderr":""}))
                 }
                 // The files panel lists a folder with sh: kind and name pairs.
+                "exec" if first == "herdr-orchestrate" && a.get(1).map(from_host) == Some(json!(["runs"])) => {
+                    Some(json!({"code":0,"stdout":"{\"runs\":[]}","stderr":""}))
+                }
+                "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("---PS---")))) == Some(true) => {
+                    Some(json!({"code":0,"stdout":"MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n---PS---\n---PORTS---\n","stderr":""}))
+                }
                 "exec" if first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(2).cloned()) == Some(json!("files")) => {
                     Some(json!({"code":0,"stdout":"d\u{0}src\u{0}f\u{0}README.md\u{0}","stderr":""}))
+                }
+                "exec" if first == "herdr-android" || (first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("exec herdr-android")))) == Some(true)) => {
+                    Some(json!({"code":0,"stdout":"{\"devices\":[]}","stderr":""}))
+                }
+                "exec" if first == "herdr-browser" || (first == "sh" && a.get(1).map(from_host).and_then(|v| v.get(1).and_then(|s| s.as_str().map(|s| s.contains("exec herdr-browser")))) == Some(true)) => {
+                    Some(json!({"code":0,"stdout":"[]","stderr":""}))
                 }
                 "exec" if first == "wsl.exe" && a.get(1).map(from_host) == Some(json!(["--list", "--quiet"])) => {
                     Some(json!({"code":0,"stdout":"Ubuntu\nDebian\ndocker-desktop\n","stderr":""}))
@@ -1154,8 +1166,9 @@ fn theme_tiles_show_the_full_name_on_hover(cx: &mut TestAppContext) {
     let mut settings = values["settings"].clone();
     settings["theme_dark"] = json!(long);
     values.insert("settings".into(), settings);
-    let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
-    let tile = tree.lines().find(|l| l.contains(&format!("st-t-{long}"))).unwrap();
+    let tree = describe_with_values(cx, &staged, "frame/settings", values,
+        Some("this.themePicking.dark = true; this.themeMatches = [\"catppuccin-macchiato\"];")).unwrap();
+    let tile = tree.lines().find(|l| l.contains(&format!("st-ti-dark-{long}"))).unwrap();
     assert!(tile.contains(":tooltip[Str(\"Catppuccin Macchiato\")]"), "the tooltip should show the full title-cased theme name: {tile}");
 }
 
@@ -1305,6 +1318,69 @@ fn machine_picker_keeps_long_lists_scrollable(cx: &mut TestAppContext) {
     assert!(scroll.contains(".min_h[Number(0.0)]"), "{tree}");
     assert!(tree.contains("ma-row-host-29"), "{tree}");
     assert_eq!(tree.matches(".flex_none").count(), 60, "rows must not shrink into the viewport: {tree}");
+}
+
+#[gpui::test]
+fn image_data_accepts_a_uint8_array(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let probe = staged.0.join("mods/image-data");
+    std::fs::create_dir_all(&probe).unwrap();
+    std::fs::write(
+        probe.join("main.js"),
+        "import { View, imageData } from 'gpui-kit'; export default class Demo extends View { render() { return imageData(new Uint8Array([1, 2, 3])).size(20); } }",
+    )
+    .unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let tree = window
+        .update(cx, |_, window, cx| {
+            let mut session = DescriptionSession::load(
+                ShellRuntime::new_isolated().unwrap(),
+                &probe,
+                Policy::new(),
+                window,
+                cx,
+            )
+            .unwrap();
+            session.describe(window, cx).unwrap()
+        })
+        .unwrap();
+    assert!(tree.contains("imageData"), "{tree}");
+    for (source, expected) in [
+        (
+            "imageData('not bytes')",
+            "imageData(bytes) expects a Uint8Array",
+        ),
+        (
+            "imageData(new Uint8Array(8 * 1024 * 1024 + 1))",
+            "imageData(bytes) exceeds the 8 MiB limit",
+        ),
+    ] {
+        std::fs::write(
+            probe.join("main.js"),
+            format!(
+                "import {{ View, imageData }} from 'gpui-kit'; export default class Demo extends View {{ render() {{ return {source}; }} }}"
+            ),
+        )
+        .unwrap();
+        let error = window
+            .update(cx, |_, window, cx| {
+                let mut session = DescriptionSession::load(
+                    ShellRuntime::new_isolated().unwrap(),
+                    &probe,
+                    Policy::new(),
+                    window,
+                    cx,
+                )
+                .unwrap();
+                session.describe(window, cx).unwrap_err().to_string()
+            })
+            .unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[gpui::test]
@@ -1897,4 +1973,236 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
+}
+
+/// `theme()`/`settings()` reads follow the published value: a cached read must
+/// not outlive the settings change that replaced it.
+#[gpui::test]
+fn theme_and_settings_reads_follow_published_changes(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let root = staged.0.join("cache");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.js"), r#"
+import { View, div } from 'gpui-kit';
+import { theme, settings } from 'herdr';
+export default class Panel extends View {
+  render() { return div().child(`${theme().background}|${settings().colors.background}`); }
+}
+"#).unwrap();
+    let original = crate::settings::get();
+    let mut first_settings = (*original).clone();
+    first_settings.colors.insert("background".into(), "#112233".into());
+    crate::settings::set(first_settings);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let policy = || Policy::new().with_host_module(super::module(Instance { name: "test".into(), props: Value::Null }, 0)).unwrap();
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(runtime.clone(), &root, policy(), window, cx).unwrap()
+    }).unwrap();
+    let first = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    let second = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    let mut next_settings = crate::settings::get();
+    Rc::make_mut(&mut next_settings).colors.insert("background".into(), "#445566".into());
+    crate::settings::set((*next_settings).clone());
+    let third = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    crate::settings::set((*original).clone());
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    assert!(first.contains("#112233|#112233"), "{first}");
+    assert!(second.contains("#112233|#112233"), "{second}");
+    assert!(third.contains("#445566|#445566"), "{third}");
+}
+
+/// Per-entity revision (Task 3): a copy that read `panes()` when only p1
+/// existed must not re-render when only p2 (which it never read) changes;
+/// a copy that read p1+p2 must. RED until revisions are per entity: today
+/// one global `panes` revision dirties both readers.
+#[test]
+fn panes_readers_track_the_entities_they_read() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_101, Rc::downgrade(&a));
+            copies.insert(9_102, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1", "title": "one"}]));
+        read(&a, "panes", |s| &s.panes);
+        assert!(!snapshot_changed(9_101));
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two"}]));
+        read(&b, "panes", |s| &s.panes);
+        assert!(snapshot_changed(9_101), "membership changed: A is dirty once");
+        assert!(!snapshot_changed(9_102));
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two!"}]));
+        assert!(!snapshot_changed(9_101), "A never read p2");
+        assert!(snapshot_changed(9_102), "B read p2");
+        assert!(!snapshot_changed(9_101));
+        assert!(!snapshot_changed(9_102));
+    }).join().unwrap();
+}
+
+/// Reordering the same entries bumps the shape revision, dirtying every
+/// reader of the key even though no entity changed.
+#[test]
+fn panes_reorder_dirties_all_readers() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_201, Rc::downgrade(&a));
+            copies.insert(9_202, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two"}]));
+        read(&a, "panes", |s| &s.panes);
+        read(&b, "panes", |s| &s.panes);
+        publish_panes(json!([{"pane": "p2", "title": "two"}, {"pane": "p1", "title": "one"}]));
+        assert!(snapshot_changed(9_201), "reorder dirties A");
+        assert!(snapshot_changed(9_202), "reorder dirties B");
+        assert!(!snapshot_changed(9_201));
+        assert!(!snapshot_changed(9_202));
+    }).join().unwrap();
+}
+
+/// A program-background change dirties only readers of that pane.
+#[test]
+fn pane_program_background_dirties_only_its_readers() {
+    std::thread::spawn(|| {
+        use super::{publish_pane_program_background, publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_301, Rc::downgrade(&a));
+            copies.insert(9_302, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1"}]));
+        read(&a, "panes", |s| &s.panes);
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        read(&b, "panes", |s| &s.panes);
+        assert!(snapshot_changed(9_301), "membership change dirties A once");
+        assert!(!snapshot_changed(9_302));
+        assert!(publish_pane_program_background("p2", Some(crate::vt::Rgb(24, 87, 149))));
+        assert!(!snapshot_changed(9_301), "A never read p2");
+        assert!(snapshot_changed(9_302), "B read p2");
+        assert!(!snapshot_changed(9_301));
+        assert!(!snapshot_changed(9_302));
+    }).join().unwrap();
+}
+
+/// Per-entity isolation holds for the `spaces` key too.
+#[test]
+fn spaces_readers_track_the_entities_they_read() {
+    std::thread::spawn(|| {
+        use super::{publish_spaces, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_401, Rc::downgrade(&a));
+            copies.insert(9_402, Rc::downgrade(&b));
+        });
+        publish_spaces(json!([{"id": "s1", "name": "One"}]));
+        read(&a, "spaces", |s| &s.spaces);
+        publish_spaces(json!([{"id": "s1", "name": "One"}, {"id": "s2", "name": "Two"}]));
+        read(&b, "spaces", |s| &s.spaces);
+        assert!(snapshot_changed(9_401), "membership change dirties A once");
+        assert!(!snapshot_changed(9_402));
+        publish_spaces(json!([{"id": "s1", "name": "One"}, {"id": "s2", "name": "Two!"}]));
+        assert!(!snapshot_changed(9_401), "A never read s2");
+        assert!(snapshot_changed(9_402), "B read s2");
+        assert!(!snapshot_changed(9_401));
+        assert!(!snapshot_changed(9_402));
+    }).join().unwrap();
+}
+
+/// A changed pane field republished through `publish_panes` reaches entity
+/// readers with the new value (mods-level guard for the Phase C entry cache:
+/// a window-level `publish_model` test needs a full AppWindow harness).
+#[test]
+fn republished_pane_entry_reaches_readers_with_new_value() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, to_host, LiveReads, LIVE_READS};
+        let reads = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| { copies.insert(9_501, Rc::downgrade(&reads)); });
+        publish_panes(json!([{"pane": "p1", "cwd": "/old"}]));
+        let first = read(&reads, "panes", |s| &s.panes);
+        assert_eq!(first, to_host(&json!([{"pane": "p1", "cwd": "/old", "program_background": null}])));
+        assert!(!snapshot_changed(9_501));
+        publish_panes(json!([{"pane": "p1", "cwd": "/new"}]));
+        assert!(snapshot_changed(9_501));
+        let second = read(&reads, "panes", |s| &s.panes);
+        assert_eq!(second, to_host(&json!([{"pane": "p1", "cwd": "/new", "program_background": null}])));
+    }).join().unwrap();
+}
+
+/// A scroll dirties only the pane that moved: a copy that read another pane
+/// must not rebuild its header because a hidden space's terminal scrolled.
+#[test]
+fn pane_scroll_dirties_only_its_readers() {
+    std::thread::spawn(|| {
+        use super::{panes_scrolled, publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_601, Rc::downgrade(&a));
+            copies.insert(9_602, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        // A subscribes to another key, so nothing in `panes` dirties it.
+        read(&a, "window", |s| &s.window);
+        read(&b, "panes", |s| &s.panes);
+        assert!(!snapshot_changed(9_601));
+        assert!(!snapshot_changed(9_602));
+        panes_scrolled("p2");
+        assert!(!snapshot_changed(9_601), "A never read p2");
+        assert!(snapshot_changed(9_602), "B read p2");
+        assert!(!snapshot_changed(9_602));
+    }).join().unwrap();
+}
+
+/// Cached scroll metrics are served to reads and dropped for the pane that
+/// scrolled (its view is not under a test app, so a fresh read has none).
+#[test]
+fn cached_scroll_metrics_are_dropped_on_scroll_and_new_view() {
+    std::thread::spawn(|| {
+        use super::{panes_scrolled, publish_panes, read, LiveReads, LIVE_READS, SCROLLS};
+        let reads = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| { copies.insert(9_701, Rc::downgrade(&reads)); });
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        SCROLLS.with_borrow_mut(|cache| {
+            cache.insert("p1".into(), json!({"from_bottom": 4}));
+            cache.insert("p2".into(), json!({"from_bottom": 9}));
+        });
+        let first = read(&reads, "panes", |s| &s.panes);
+        assert!(first.as_array().is_some_and(|list| list.len() == 2), "{first:?}");
+        let json = super::from_host(&first);
+        assert_eq!(json[0]["scroll"]["from_bottom"], 4);
+        assert_eq!(json[1]["scroll"]["from_bottom"], 9);
+        // A swap slot names the same pane.
+        panes_scrolled("p1#swap");
+        let second = super::from_host(&read(&reads, "panes", |s| &s.panes));
+        assert!(second[0].get("scroll").is_none(), "p1 was invalidated: {second:?}");
+        assert_eq!(second[1]["scroll"]["from_bottom"], 9, "p2 keeps its cache");
+        super::untrack_pane_view("p2");
+        let third = super::from_host(&read(&reads, "panes", |s| &s.panes));
+        assert!(third[1].get("scroll").is_none(), "a detached view drops its cache");
+    }).join().unwrap();
+}
+
+/// Panes that leave the list take their cached metrics with them.
+#[test]
+fn leaving_panes_drop_their_cached_scroll() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, SCROLLS};
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        SCROLLS.with_borrow_mut(|cache| {
+            cache.insert("p1".into(), json!({"from_bottom": 1}));
+            cache.insert("p2".into(), json!({"from_bottom": 2}));
+        });
+        publish_panes(json!([{"pane": "p1"}]));
+        SCROLLS.with_borrow(|cache| {
+            assert!(cache.contains_key("p1"));
+            assert!(!cache.contains_key("p2"), "gone pane kept its cache");
+        });
+    }).join().unwrap();
 }

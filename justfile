@@ -79,7 +79,7 @@ api-bless:
     cargo test --locked -p herdr-app --test api_lock bless_api_baseline -- --ignored --nocapture
 
 docs-check: build
-    bun test scripts/docs.test.ts
+    bun test scripts/docs.test.ts scripts/sync-copies.test.ts
     bun scripts/docs.ts check
 
 [linux]

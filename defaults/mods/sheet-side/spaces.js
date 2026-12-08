@@ -5,7 +5,9 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, agents, terminals, focused, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { labelsFor, age, appIcon, mark } from "./agents.js";
+import { snapAgents, snapFocused, snapPanes, snapSpaces, snapTerminals } from "./snapshot.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -133,7 +135,7 @@ export class SpaceList {
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
     // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(1000, cx => { if (window()?.visible) this.checkNew(cx); });
   }
 
   save(key, value) {
@@ -302,11 +304,16 @@ export class SpaceList {
         exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
       );
       if (r.code !== 0 || common.code !== 0) {
-        // Only git's own "no" is remembered as no repo; anything else is asked again.
-        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+        // Outside a repo both reads fail with 128 (stderr wording is localized,
+        // so the exit codes are the reliable signal); a single failed read that
+        // says so is also remembered. Anything else is asked again later.
+        const notRepo = (r.code === 128 && common.code === 128)
+          || /not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr);
+        if (notRepo) this.git[key] = null;
+        else {
           this.unsure.add(key);
           this.git[key] ??= null;
-        } else this.git[key] = null;
+        }
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
@@ -360,7 +367,7 @@ export class SpaceList {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+    const { locations } = spaceLocations(sp, snapPanes());
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
@@ -407,13 +414,79 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  inlineAgents(_w, tree, spaceAgents, labels, focusedAddr, _allTerms, _changed, t) {
+    if (!spaceAgents.length) return [];
+    const indent = tree ? 34 : 30;
+    const icons = spaceAgents.map((a) => {
+      const info = labels.get(a.address);
+      const label = info?.detail || info?.label || a.title || a.program?.name || a.address;
+      const on = a.address === focusedAddr;
+      const pic = appIcon(a.program, 14, t) ?? div().size(14).rounded(3).bg(t.dim);
+      const statusDot = a.status === "working"
+        ? svg("mods/workspace-chrome/spinner.svg").size(9).text_color(t.working).spin(900)
+        : a.status === "blocked"
+          ? div().size(6).rounded_full().bg(t.blocked)
+          : a.status === "done"
+            ? div().size(6).rounded_full().bg(t.done)
+            : null;
+      return h_flex()
+        .id(`space-agent-${a.address}`)
+        .relative()
+        .size(24)
+        .rounded(6)
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tooltip(`${a.program?.name ?? "Agent"}: ${label}`)
+        .when(on, (el) => el.bg(t.raised))
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); run("terminal.show", { terminal: a.address }); })
+        .child(pic)
+        .when(Boolean(statusDot), (el) =>
+          el.child(div().absolute().right(1).bottom(1).child(statusDot)),
+        );
+    });
+    return [
+      h_flex()
+        .pl(indent)
+        .pr(8)
+        .pt(2)
+        .pb(6)
+        .gap(6)
+        .flex_wrap()
+        .items_center()
+        .children(icons),
+    ];
+  }
+
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const draw = r => {
+    const allAgents = collapsed ? [] : snapAgents();
+    const labels = collapsed ? new Map() : labelsFor(allAgents);
+    const focusedAddr = collapsed ? null : snapFocused()?.agent;
+    const allTerms = collapsed ? [] : snapTerminals();
+    let changed = {};
+    if (!collapsed) {
+      try { changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}") ?? {}; } catch { changed = {}; }
+    }
+    const tabToSpace = new Map();
+    for (const s of sp) for (const tab of s.tabs ?? []) tabToSpace.set(tab.id, s.id);
+    const bySpace = new Map();
+    for (const a of allAgents) {
+      const sid = a.space ?? tabToSpace.get(a.tab);
+      if (!sid) continue;
+      if (!bySpace.has(sid)) bySpace.set(sid, []);
+      bySpace.get(sid).push(a);
+    }
+    const draw = (r, idx) => {
+      if (collapsed) return [this.compact(r, t, markFill(t, colors[r.w.id]))];
       const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+      const spaceRow = this.row(r, t, fill, fromIndex, sp);
+      const kids = this.inlineAgents(r.w, r.tree, bySpace.get(r.w.id) ?? [], labels, focusedAddr, allTerms, changed, t);
+      const sep = idx > 0 && !r.tree ? [div().id(`sp-div-${r.w.id}`).h(1).mx(8).my(5).bg(t.border).opacity(0.6)] : [];
+      return [...sep, spaceRow, ...kids];
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -428,8 +501,13 @@ export class SpaceList {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      const out = [];
+      rows.forEach((r, idx) => {
+        const chunk = draw(r, idx);
+        if (r.w.active && this.activeAt < 0) this.activeAt = out.length + (idx > 0 && !r.tree && !collapsed ? 1 : 0);
+        out.push(...chunk);
+      });
+      return out;
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
@@ -466,12 +544,12 @@ export class SpaceList {
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "Connecting…" : "Connect"))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
+            .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "project-add", kind: "dialog", width: 520, height: 420, props: { machine: m ?? null } }); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .on_click(() => openOverlay({ mod: "project-add", kind: "dialog", width: 520, height: 420, props: { machine: m ?? null } }))
         .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
@@ -486,9 +564,14 @@ export class SpaceList {
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      let mineOffset = 0;
+      const renderedMine = folded ? [] : mine.flatMap((r, idx) => {
+        const chunk = draw(r, idx);
+        if (r.w.active && this.activeAt < 0) this.activeAt = before + 1 + guidance.length + mineOffset + (idx > 0 && !r.tree && !collapsed ? 1 : 0);
+        mineOffset += chunk.length;
+        return chunk;
+      });
+      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? renderedMine : [loading(m) ? loadingRow(m) : cell(empty)])];
       before += items.length;
       return items;
     });
@@ -562,7 +645,7 @@ export class SpaceList {
         this.pressed = null;
         this.over = null;
         if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
+          const index = snapSpaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) run("space.select", { id: w.id });
         cx.notify();

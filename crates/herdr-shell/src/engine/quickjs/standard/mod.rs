@@ -11,6 +11,8 @@
 
 use rquickjs::{Ctx, Result, loader::BuiltinResolver, loader::ModuleLoader};
 
+mod android_video;
+mod browser_rpc;
 mod connect;
 mod console;
 mod fetch;
@@ -28,6 +30,7 @@ pub(super) fn direct_test_http_client()
 
 pub(super) const NAMES: &[&str] = &[
     "buffer",
+    "android/video",
     "console",
     "crypto",
     "fs/promises",
@@ -51,6 +54,7 @@ pub(super) fn resolver() -> BuiltinResolver {
 pub(super) fn loader() -> ModuleLoader {
     ModuleLoader::default()
         .with_module("buffer", quickjs_jit_stdlib::buffer::BufferModule)
+        .with_module("android/video", android_video::AndroidVideoModule)
         .with_module("console", console::ConsoleModule)
         .with_module("crypto", quickjs_jit_stdlib::crypto::CryptoModule)
         .with_module("fs/promises", fs::FsModule)
@@ -70,5 +74,6 @@ pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     console::install(ctx)?;
     super::sandbox::install_process(ctx)?;
     fetch::install(ctx)?;
+    browser_rpc::install(ctx)?;
     Ok(())
 }

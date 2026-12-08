@@ -10,11 +10,12 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 
 ```sh
 herdr-app ls          # spaces > tabs > terminals, including pane IDs
-herdr-app status      # current layout, focus, overlays, zoom and file/mod errors
+herdr-app status      # current layout, focus, overlays, UI zoom and file/mod errors
 herdr-app commands    # available commands, arguments and descriptions
 ```
 
-`ls` and `status` talk to the running window, not a new app. `commands`
+`status` `zoom` is the UI zoom factor (`app.zoom_in`/`app.zoom_out`/`app.zoom_reset`),
+not per-pane `pane.zoom`. `ls` and `status` talk to the running window, not a new app. `commands`
 prints the built-in command list even without an open window. Do not launch bare
 `herdr-app` to inspect it: that opens or raises the window. Do not stop,
 signal or restart the person's app or core. A window closing does not kill
@@ -48,7 +49,15 @@ herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "Look at the 
 herdr-app do pane.split --direction right --pane p12
 herdr-app do agent.focus --terminal t7
 herdr-app do agent.select --index 3
+herdr-app do file.open --path src/main.rs --line 42 --space sp1 --focus false
+herdr-app do file.diff --path src/main.rs --space sp1 --focus false
+herdr-app do file.open_changed --space sp1 --focus false
 ```
+
+`file.open {path, line?, space?, focus?}` opens a file preview tab in `files`,
+`file.diff {path?, space?, focus?}` opens a diff tab in `changes`, and
+`file.open_changed {space?, focus?}` opens changed files in `changes`; `focus`
+defaults to `true` (`--focus false` opens the tab without switching to it).
 
 `agent.select` uses the same navigation order as `agent.next` (1 = first).
 In `keys.json`, `agent.select:3` selects the third agent in that order.
@@ -146,6 +155,11 @@ Workers without a label or a pane stay hidden. Do not add labels just to run a
 background worker. Use app commands when the user wants to see a new tab or
 split, hc for orchestration that need not change the screen.
 
+`hc keep TERMINAL` recovers a lost program only when it advertised a resume
+protocol; otherwise the terminal returns as a shell. It does not replay an
+uncertain task prompt and is not approval to retry a DAG task. Inspect the
+same task and use its explicit reconciliation/retry workflow separately.
+
 Closing a pane, tab or space ends the terminals in it. Core ends their dependent
 children and keeps children started with `--outlive-parent` running. On cores
 older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`
@@ -224,6 +238,18 @@ those files or the generated guide. The app rewrites them on start.
   Optional `View.close(cx)` gets one bounded final call; start cleanup there,
   not in an earlier task. The installed guide explains its 250 ms quit budget
   and which cleanup commands go out before shutdown.
+
+The built-in `herdr-sim` pane auto-connects on init to `props()?.serial` or the
+first booted device (and can pick, boot, disconnect, or reconnect devices from
+its selector and toolbar). It starts or reuses that serial's scrcpy 2.4 session,
+waits for the first hardware-decoded H.264 frame, and forwards pointer drags as
+touch events in device pixels. Builds without a supported hardware H.264 decoder
+report the capability error; this path does not enable software decoding. Mods
+may use `start(serial)` from `"android/video"`, then `ready()`,
+`waitFrame(250)`, `touch(action, x, y)`, `key(action, keycode)`, `text(str)`,
+`scroll(...)`, `rotate()`, and `stop()`, rendering the stream with
+`videoSurface(session)` from `"gpui-kit"`. Existing encoded `imageData`
+behavior stays unchanged.
 
 After every mod change:
 

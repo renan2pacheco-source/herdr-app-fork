@@ -6,7 +6,7 @@
       "kind": "choice",
       "label": "Pane gaps",
       "description": "Space between split panes.",
-      "default": "off",
+      "default": "8",
       "choices": [
         {
           "value": "off",
@@ -327,29 +327,30 @@
             {
               "id": "sheet",
               "type": "row",
-              "background": "background",
-              "corners": {
-                "radii": [
-                  11,
-                  11,
-                  11,
-                  11
-                ],
-                "outside": "chrome"
-              },
+              "background": "chrome",
+              "gap": 8,
               "children": [
                 {
                   "id": "main",
                   "type": "block",
-                  "background": "border",
+                  "background": "chrome",
                   "content": {
                     "tab": "active",
                     "pane": {
-                      "gap": 1,
+                      "gap": 8,
                       "background": "background",
                       "border": {
                         "width": 1,
-                        "color": "background"
+                        "color": "border"
+                      },
+                      "corners": {
+                        "radii": [
+                          11,
+                          11,
+                          11,
+                          11
+                        ],
+                        "outside": "chrome"
                       },
                       "focus": {
                         "width": 1,
@@ -372,6 +373,16 @@
                   "id": "panel",
                   "type": "column",
                   "hidden": true,
+                  "background": "background",
+                  "corners": {
+                    "radii": [
+                      11,
+                      11,
+                      11,
+                      11
+                    ],
+                    "outside": "chrome"
+                  },
                   "size": {
                     "px": 368
                   },
@@ -406,16 +417,9 @@
                       ]
                     }
                   ],
-                  "padding": [
-                    1,
-                    0
-                  ]
+                  "padding": 0
                 }
-              ],
-              "divider": {
-                "width": 1,
-                "color": "border"
-              }
+              ]
             },
             {
               "id": "sheet-right-margin",

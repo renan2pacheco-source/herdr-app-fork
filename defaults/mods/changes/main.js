@@ -90,6 +90,7 @@ function diffRows(lines) {
 
 export default class Changes extends View {
   init(_props, cx) {
+    this.pendingFile = props()?.file ?? null;
     this.files = []; this.rows = []; this.longest = 0; this.gutterChars = 4; this.message = ""; this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
@@ -213,6 +214,12 @@ export default class Changes extends View {
         if (!this.current(context)) return;
         this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.limited = entries.length > 1000; this.error = null;
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
+        if (this.pendingFile) {
+          const pending = this.pendingFile;
+          this.pendingFile = null;
+          const rel = pending.startsWith(this.root + "/") ? pending.slice(this.root.length + 1) : pending;
+          if (files.some((f) => f.path === rel)) this.pick(rel, cx);
+        }
         // The first file's diff shows until you pick another.
         if (!this.open && !this.closed && files.length) this.open = files[0].path;
         if (this.open) {

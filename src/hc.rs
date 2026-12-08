@@ -121,6 +121,13 @@ impl EventLines {
 
     pub fn push(&mut self, bytes: &[u8]) -> Pushed {
         self.pending.extend_from_slice(bytes);
+        if self.pending.len() > 16 * 1024 * 1024 && !self.pending.contains(&b'\n') {
+            // A peer streaming without newlines would otherwise grow this
+            // buffer without bound; drop the partial line (the stream
+            // resyncs from the next snapshot/`missed` event).
+            self.pending.clear();
+            return Pushed::default();
+        }
         let mut consumed = 0;
         let mut pushed = Pushed::default();
         let lines: Vec<Value> = self
@@ -332,6 +339,9 @@ fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
     r.read_exact(&mut h).ok()?;
     let channel = u32::from_le_bytes(h[0..4].try_into().unwrap());
     let len = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
     let mut payload = vec![0; len];
     r.read_exact(&mut payload).ok()?;
     Some((channel, h[4], payload))

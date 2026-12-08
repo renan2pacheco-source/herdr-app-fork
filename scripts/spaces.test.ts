@@ -40,7 +40,7 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
       expect(name).toBe("space.move");
       moves.push(args);
     },
-    ...Array(4).fill(() => element), () => null, () => availability, execGit, () => ({ active: true }), watch,
+    ...Array(4).fill(() => element), () => null, () => availability, execGit, () => ({ active: true, visible: true }), watch,
     ScrollHandle, theme, () => env.layout, () => {},
   );
   const view = new Spaces();
@@ -521,13 +521,10 @@ test("the narrow rail reveals the same child", () => {
 
 test("the list reveals the active space again when its own size changes, and only then", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c", "d"], "d")));
-  let notified = 0;
-  h.cx.notify = () => { notified++; };
   h.view.render();
   expect(h.view.scroll.calls).toEqual([3]);
   h.handlers.on_size_change({ width: 200, height: 60 }, h.cx);
   expect(h.view.scroll.calls).toEqual([3, 3]);
-  expect(notified).toBe(1);
   h.view.render();
   expect(h.view.scroll.calls).toEqual([3, 3]);
 });

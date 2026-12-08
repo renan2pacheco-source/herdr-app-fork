@@ -16,6 +16,9 @@ use crate::plugin::{GitDependency, PluginManifest};
 /// Materializes Git-backed JavaScript packages in gpui-shell's user cache.
 pub(crate) struct GitDependencyStore {
     root: PathBuf,
+    memo: std::sync::Mutex<
+        std::collections::HashMap<String, (String, MaterializedDependency)>,
+    >,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +54,10 @@ impl GitDependencyStore {
     }
 
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     pub(crate) fn materialize(
@@ -114,6 +120,30 @@ impl GitDependencyStore {
             (false, None, None, Some(tag)) => format!("refs/tags/{tag}"),
             _ => unreachable!("manifest validation requires one supported Git selector"),
         };
+        // Memoize per (name, remote, reference): a hot-reload of the calling
+        // mod otherwise pays a full git fetch before the code-cache
+        // fingerprint is even computed. Freshness is still checked on every
+        // call — one cheap `ls-remote` instead of fetch + rev-parse — so a
+        // moved branch head is picked up exactly as before.
+        let memo_key = format!("{name}\u{0}{}\u{0}{reference}", dependency.git());
+        if mirror.is_dir() {
+            let known = self
+                .memo
+                .lock()
+                .ok()
+                .and_then(|memo| memo.get(&memo_key).cloned());
+            if let Some((known_commit, materialized)) = known {
+                let mut ls_remote = git_command();
+                ls_remote.args(["ls-remote", "origin", &reference]);
+                ls_remote.current_dir(&mirror);
+                if let Ok(out) = output_text(name, "check remote reference", ls_remote) {
+                    if out.split_whitespace().next() == Some(known_commit.as_str()) {
+                        return Ok(materialized);
+                    }
+                }
+            }
+        }
+
         let mut fetch = git_command();
         fetch.args(["fetch", "--force", "--depth", "1", "origin", &reference]);
         fetch.current_dir(&mirror);
@@ -175,7 +205,11 @@ impl GitDependencyStore {
             );
         }
 
-        Ok(MaterializedDependency { root, entry })
+        let materialized = MaterializedDependency { root, entry };
+        if let Ok(mut memo) = self.memo.lock() {
+            memo.insert(memo_key, (commit.to_owned(), materialized.clone()));
+        }
+        Ok(materialized)
     }
 
     /// Materializes every dependency a manifest declares, in manifest order.
@@ -483,9 +517,26 @@ fn git_command() -> Command {
 }
 
 fn run_command(name: &str, operation: &str, mut command: Command) -> Result<Output> {
+    use std::io::Read as _;
     let mut child = command
         .spawn()
         .with_context(|| format!("starting git to {operation} dependency `{name}`"))?;
+    // Drain both pipes concurrently: a chatty git (>64KiB of output) would
+    // otherwise block on a full pipe buffer while we wait for it to exit.
+    let stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
     let status = child
         .wait_timeout(GIT_TIMEOUT)
         .with_context(|| format!("waiting for git to {operation} dependency `{name}`"))?;
@@ -497,7 +548,17 @@ fn run_command(name: &str, operation: &str, mut command: Command) -> Result<Outp
             GIT_TIMEOUT.as_secs()
         );
     }
-    let output = child.wait_with_output()?;
+    let stdout = stdout_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
+    let output = Output {
+        status: status.unwrap(),
+        stdout,
+        stderr,
+    };
     if output.status.success() {
         return Ok(output);
     }
@@ -805,7 +866,8 @@ mod tests {
         }
 
         fn commit_all(&self, message: &str) {
-            git(&self.remote, &["add", "."]);
+            // The user's global Git excludes can hide fixture paths such as `dist/`.
+            git(&self.remote, &["add", "--force", "--", "."]);
             git(&self.remote, &["commit", "-m", message]);
         }
 

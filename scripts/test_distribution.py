@@ -31,6 +31,15 @@ class DistributionTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
+    def test_bundled_scrcpy_server_is_the_pinned_24_release(self):
+        asset = ROOT / "crates/herdr-shell/assets/scrcpy-server-v2.4"
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+        self.assertEqual(
+            digest,
+            "93c272b7438605c055e127f7444064ed78fa9ca49f81156777fd201e79ce7ba3",
+        )
+        self.assertTrue(asset.read_bytes().startswith(b"PK"))
+
     def run_script(self, script, os_name, arch, *args):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch)
         return subprocess.run(

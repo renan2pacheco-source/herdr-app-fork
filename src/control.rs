@@ -4,7 +4,49 @@
 
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+
+const MAX_CONTROL_LINE: usize = 1024 * 1024;
+const MAX_SERVE_THREADS: usize = 64;
+
+#[cfg(unix)]
+fn peer_is_same_user(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                cred.as_mut_ptr().cast(),
+                &mut len,
+            ) == 0
+        };
+        ok && unsafe { cred.assume_init().uid } == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        unsafe {
+            libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0
+                && uid == libc::geteuid()
+        }
+    }
+}
+
+struct ServePermit(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for ServePermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut active = lock.lock().unwrap();
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
@@ -28,17 +70,42 @@ pub fn listen(tx: async_channel::Sender<Request>) {
         Ok(l) => l,
         Err(e) => return tracing::warn!("cannot serve {}: {e}", path.display()),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    let permits = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
     let _ = std::thread::Builder::new().name("herdr-app-control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
+            let permit = {
+                let (lock, _cvar) = &*permits;
+                let mut active = lock.lock().unwrap();
+                if *active >= MAX_SERVE_THREADS {
+                    continue;
+                }
+                *active += 1;
+                ServePermit(permits.clone())
+            };
             let tx = tx.clone();
-            std::thread::spawn(move || serve(stream, tx));
+            std::thread::spawn(move || {
+                let _permit = permit;
+                serve(stream, tx);
+            });
         }
     });
 }
 
 fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    #[cfg(unix)]
+    if !peer_is_same_user(&stream) {
+        return;
+    }
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
+    let mut buffered = BufReader::new(&stream);
+    let mut reader = buffered.by_ref().take(MAX_CONTROL_LINE as u64 + 1);
+    if reader.read_line(&mut line).is_err() || line.len() > MAX_CONTROL_LINE {
         return;
     }
     let reply = match serde_json::from_str::<Value>(&line) {
@@ -69,32 +136,42 @@ fn raise_running_at(path: &std::path::Path) -> bool {
     true
 }
 
-/// The client side; returns the process exit code.
-pub fn client(args: &[String]) -> i32 {
-    if args == ["commands"] {
-        println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
-        return 0;
-    }
-    let cmd = match args {
+enum ClientAction {
+    Commands,
+    Send(Value),
+}
+
+fn parse_client(args: &[String]) -> Result<ClientAction, String> {
+    match args {
+        [verb] if verb == "commands" => Ok(ClientAction::Commands),
+        [verb, flag] if verb == "commands" && flag == "--json" => Ok(ClientAction::Commands),
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
             let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("herdr-shot.png"));
-            let path = match std::path::absolute(path) {
-                Ok(path) => path,
-                Err(e) => return fail(&format!("cannot resolve screenshot path: {e}")),
-            };
+            let path = std::path::absolute(path).map_err(|e| format!("cannot resolve screenshot path: {e}"))?;
             if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
-                return fail("screenshot path must end in .png");
+                return Err("screenshot path must end in .png".into());
             }
-            json!({ "shot": path })
-        },
-        [verb] if verb == "status" => json!({ "status": true }),
-        [verb] if verb == "ls" => json!({ "ls": true }),
-        [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
-        [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
-            Ok(a) => json!({ "do": command, "args": a }),
-            Err(e) => return fail(&e),
-        },
-        _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),
+            Ok(ClientAction::Send(json!({ "shot": path })))
+        }
+        [verb] if verb == "status" => Ok(ClientAction::Send(json!({ "status": true }))),
+        [verb, flag] if verb == "status" && flag == "--json" => Ok(ClientAction::Send(json!({ "status": true }))),
+        [verb] if verb == "ls" => Ok(ClientAction::Send(json!({ "ls": true }))),
+        [verb, flag] if verb == "ls" && flag == "--json" => Ok(ClientAction::Send(json!({ "ls": true }))),
+        [verb, message] if verb == "feedback" => Ok(ClientAction::Send(json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }))),
+        [verb, command, rest @ ..] if verb == "do" => Ok(ClientAction::Send(json!({ "do": command, "args": parse_args(rest)? }))),
+        _ => Err("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]".into()),
+    }
+}
+
+/// The client side; returns the process exit code.
+pub fn client(args: &[String]) -> i32 {
+    let cmd = match parse_client(args) {
+        Ok(ClientAction::Commands) => {
+            println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
+            return 0;
+        }
+        Ok(ClientAction::Send(cmd)) => cmd,
+        Err(e) => return fail(&e),
     };
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
@@ -126,7 +203,12 @@ pub fn client(args: &[String]) -> i32 {
     if reply.get("error").is_some() { 1 } else { 0 }
 }
 
-/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
+const STRING_KEYS: &[&str] = &[
+    "id", "space", "tab", "pane", "target", "terminal",
+    "name", "title", "path", "machine", "folder", "mod",
+];
+
+/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON, except string-typed keys), or one JSON object.
 fn parse_args(rest: &[String]) -> Result<Value, String> {
     match rest {
         [] => Ok(Value::Null),
@@ -137,7 +219,11 @@ fn parse_args(rest: &[String]) -> Result<Value, String> {
             while let Some(flag) = it.next() {
                 let key = flag.strip_prefix("--").ok_or_else(|| format!("expected --<arg>, got {flag:?}"))?;
                 let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
-                let v = serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
+                let v = if STRING_KEYS.contains(&key) {
+                    Value::String(value.clone())
+                } else {
+                    serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()))
+                };
                 out.insert(key.to_owned(), v);
             }
             Ok(Value::Object(out))
@@ -189,6 +275,59 @@ mod tests {
     fn flag_values_that_parse_as_json_are_json() {
         let args: Vec<String> = ["--name", "eng-123", "--focus", "false", "--argv", r#"["claude"]"#].map(String::from).into();
         assert_eq!(parse_args(&args).unwrap(), json!({ "name": "eng-123", "focus": false, "argv": ["claude"] }));
+    }
+
+    #[test]
+    fn string_typed_keys_stay_strings_even_when_numeric_or_boolean() {
+        let args: Vec<String> = [
+            "--id", "1",
+            "--space", "2",
+            "--tab", "3",
+            "--pane", "4",
+            "--target", "5",
+            "--terminal", "6",
+            "--name", "123",
+            "--title", "true",
+            "--path", "404",
+            "--machine", "false",
+            "--folder", "0",
+            "--mod", "true",
+            "--focus", "false",
+            "--index", "7",
+        ].map(String::from).into();
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            json!({
+                "id": "1",
+                "space": "2",
+                "tab": "3",
+                "pane": "4",
+                "target": "5",
+                "terminal": "6",
+                "name": "123",
+                "title": "true",
+                "path": "404",
+                "machine": "false",
+                "folder": "0",
+                "mod": "true",
+                "focus": false,
+                "index": 7,
+            })
+        );
+    }
+
+    #[test]
+    fn json_flag_is_accepted_on_ls_status_and_commands() {
+        let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(matches!(parse_client(&to_vec(&["commands"])), Ok(ClientAction::Commands)));
+        assert!(matches!(parse_client(&to_vec(&["commands", "--json"])), Ok(ClientAction::Commands)));
+        assert!(matches!(parse_client(&to_vec(&["ls"])), Ok(ClientAction::Send(v)) if v == json!({ "ls": true })));
+        assert!(matches!(parse_client(&to_vec(&["ls", "--json"])), Ok(ClientAction::Send(v)) if v == json!({ "ls": true })));
+        assert!(matches!(parse_client(&to_vec(&["status"])), Ok(ClientAction::Send(v)) if v == json!({ "status": true })));
+        assert!(matches!(parse_client(&to_vec(&["status", "--json"])), Ok(ClientAction::Send(v)) if v == json!({ "status": true })));
+        assert!(parse_client(&to_vec(&["ls", "--bad"])).is_err());
+        assert!(parse_client(&to_vec(&["status", "--bad"])).is_err());
+        assert!(parse_client(&to_vec(&["commands", "--bad"])).is_err());
     }
 
     #[test]
