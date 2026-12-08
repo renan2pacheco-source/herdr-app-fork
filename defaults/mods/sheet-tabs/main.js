@@ -268,9 +268,10 @@ export default class Tabs extends View {
         .when(c.active, el => el.child(div().id(`close-${c.id}`).size(20).p(4).rounded(5).flex_none().text_color(closeInk ?? t.dim).hover(s => s.bg(t.hover).text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+      // The scroll row below owns "keep the active tab in view": it fires once
+      // per content resize, where a per-tab handler fired once per tab that
+      // grew and repeated the same request.
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
-        // A rename or status dot on this or an earlier tab can push the active one out.
-        .on_size_change((_size, _cx) => { if (i <= active) this.scroll.scroll_to_item(active); })
         .child(tab)
         // Drop lands after this tab (mouse_up moves to i + 1): the line marks that edge.
         // Added after the tab so it paints on top of the pill's right edge, and at
