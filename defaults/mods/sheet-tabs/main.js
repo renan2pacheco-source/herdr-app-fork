@@ -281,10 +281,13 @@ export default class Tabs extends View {
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_center().flex_none()
         // A rename or status dot on this or an earlier tab can push the active one out.
         .on_size_change((_size, _cx) => { if (i <= active) this.scroll.scroll_to_item(active); })
+        .child(tab)
         // Drop lands after this tab (mouse_up moves to i + 1): the line marks that edge.
+        // Added after the tab so it paints on top of the pill's right edge, and at
+        // right(0) inside the slot: at right(-2) on the last tab it fell outside the
+        // scroll viewport (sized to content) and was clipped.
         .when(this.pressed && this.hoverIndex === i && this.hoverIndex !== this.pressedIndex, el => el.child(
-          div().absolute().right(-2).top(2).bottom(2).w(2).rounded(1).bg(t.accent)))
-        .child(tab);
+          div().absolute().right(0).top(2).bottom(2).w(2).rounded(1).bg(t.accent)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
