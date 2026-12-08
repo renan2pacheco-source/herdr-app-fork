@@ -521,3 +521,43 @@ is computed from the revisions a copy read, so a skipped copy stays "changed"
 until it is refreshed. The risk is a space switched to painting once with its
 old tree before the catch-up pass runs, which needs the sandbox check the
 second pass could not do while a single Herdr instance had to stay up.
+
+## Off-screen copies and the scale measured again (2026-12-08, fourth pass)
+
+The lever above is landed: `refresh_mods_matching` now keeps a
+`refresh_pending` set (`src/window.rs`). A copy that is not in the set
+`shown_copy_ids()` builds (the shown layout, its floats and the overlays)
+is not rebuilt; it waits, and the pass that first sees it on screen again
+rebuilds it, before that frame paints. `publish_model` runs the pass when
+anything is waiting even if no published value changed, so a switch is caught
+up in the same frame. No extra state decides staleness: the revisions a copy
+read are still the ones `snapshot_changed` compares.
+
+Two sandbox checks (`scripts/sandbox`, screenshots read back):
+
+- a tab created in an off-screen space and renamed there shows its new name
+  once the space is selected;
+- a tab in a hidden space renamed while another space was shown is current
+  when switching back, and a live rename in the shown space still updates.
+
+**Measured, same rig, same three phases.** `refreshes` and `refresh_ms` joined
+the bench line to see the skip directly:
+
+| phase | panes | refreshes/s | script ms/s | publish ms/s | panes_ms/s | frame ms/s |
+|---|---|---|---|---|---|---|
+| visible only | 8 | 487.8 | 122.5 | 26.0 | 7.2 | 199.5 |
+| + 8 hidden | 16 | 487.6 | 175.8 | 46.6 | 13.9 | 289.4 |
+| + 16 hidden | 24 | 487.1 | 249.3 | 67.0 | 21.3 | 382.7 |
+
+Copies rebuilt per second no longer move with hidden panes, and the rebuild
+itself was a rounding error already (0.2 ms/s) — the old cost was the script
+render inside it. `script ms/s` goes 216.6 → 122.5, 315.3 → 175.8 and
+474.7 → 249.3 against the third pass, and the slope per added pane halves:
+16.1 → 7.9 ms/s.
+
+**What still grows, with visible work unchanged:** `publish_ms` (26 → 67 ms/s)
+and the script render on the shown copies (0.66 → 1.38 ms each). Both follow
+the global `panes()` payload, which `publish_model` rebuilds for every pane of
+every space on every publish and every shown script reads in full. That is the
+next lever if this needs to be flat: publish per-space and let a script read
+only what it asks for.

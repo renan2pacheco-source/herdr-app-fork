@@ -511,6 +511,8 @@ pub struct AppWindow {
     link_tasks: HashMap<String, Task<()>>,
     /// View placements and link enrollments already offered to a layout.
     seen: BTreeSet<String>,
+    /// Copies that went stale while off screen: rebuilt when first on screen.
+    refresh_pending: RefCell<HashSet<u64>>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     hidden_fit: pane_size::HiddenFit,
     drag: Option<Drag>,
@@ -652,6 +654,7 @@ impl AppWindow {
             link_errors: BTreeMap::new(),
             link_tasks: HashMap::new(),
             seen,
+            refresh_pending: Default::default(),
             bounds: Default::default(),
             hidden_fit: Default::default(),
             drag: None,
@@ -2138,19 +2141,38 @@ impl AppWindow {
 
     fn refresh_mods_matching(&self, changed: impl Fn(u64) -> bool, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(runtime) = &self.runtime {
+            // A copy off screen (another space, an inactive tab, a closed
+            // overlay) is not painted, so rebuilding it on every publish spends
+            // a whole script render on nothing — and each extra space adds one.
+            // It waits in `refresh_pending` and is rebuilt in the pass that
+            // first sees it on screen again, before that frame paints.
+            let on_screen = self.shown_copy_ids();
+            let pending = std::mem::take(&mut *self.refresh_pending.borrow_mut());
+            let mut waiting = HashSet::new();
             for c in self.copies.values() {
-                if let Some(root) = &c.root
-                    && changed(c.id)
-                {
-                    let _ = runtime.refresh(root, cx);
-                    if let Some(window) = window.as_deref_mut() {
-                        let view = root.read(cx).content().entity_id();
-                        window.refresh_view_in_prepaint(view);
-                        // A mod earlier in the frame may already have used the prior value.
-                        cx.defer(move |cx| cx.notify(view));
+                let Some(root) = &c.root else { continue };
+                let dirty = changed(c.id);
+                if !on_screen.contains(&c.id) {
+                    if dirty || pending.contains(&c.id) {
+                        waiting.insert(c.id);
                     }
+                    continue;
+                }
+                if !dirty && !pending.contains(&c.id) {
+                    continue;
+                }
+                crate::bench::count(&crate::bench::REFRESH);
+                let _refresh = crate::bench::timed(&crate::bench::REFRESH_US);
+                let _ = runtime.refresh(root, cx);
+                drop(_refresh);
+                if let Some(window) = window.as_deref_mut() {
+                    let view = root.read(cx).content().entity_id();
+                    window.refresh_view_in_prepaint(view);
+                    // A mod earlier in the frame may already have used the prior value.
+                    cx.defer(move |cx| cx.notify(view));
                 }
             }
+            *self.refresh_pending.borrow_mut() = waiting;
         }
     }
 
@@ -2287,7 +2309,9 @@ impl AppWindow {
         self.publish_panes_cache = next_pane_cache;
         self.publish_agents_cache = next_agent_cache;
         drop(_publish);
-        if changed {
+        // Even with nothing new, a copy that became shown carries the rebuild it
+        // was owed while it was off screen.
+        if changed || !self.refresh_pending.borrow().is_empty() {
             self.refresh_snapshot_mods(cx);
         }
         self.write_where(cx);
@@ -4506,8 +4530,14 @@ impl AppWindow {
 
     /// Which copies are on screen, for `<mod>.<command>` (`mods::send_command`).
     fn publish_shown_copies(&self) {
+        mods::set_shown_copies(self.shown_copy_ids());
+    }
+
+    /// The copies the window paints right now: the shown layout with its
+    /// floats, plus the overlays.
+    fn shown_copy_ids(&self) -> HashSet<u64> {
         let (_, shown) = self.visible();
-        mods::set_shown_copies(shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect());
+        shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect()
     }
 
     /// Closes an overlay; a kept window stays closed on the next start too.
