@@ -1974,3 +1974,41 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+/// `theme()`/`settings()` reads follow the published value: a cached read must
+/// not outlive the settings change that replaced it.
+#[gpui::test]
+fn theme_and_settings_reads_follow_published_changes(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let root = staged.0.join("cache");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.js"), r#"
+import { View, div } from 'gpui-kit';
+import { theme, settings } from 'herdr';
+export default class Panel extends View {
+  render() { return div().child(`${theme().background}|${settings().colors.background}`); }
+}
+"#).unwrap();
+    let original = crate::settings::get();
+    let mut first_settings = (*original).clone();
+    first_settings.colors.insert("background".into(), "#112233".into());
+    crate::settings::set(first_settings);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let policy = || Policy::new().with_host_module(super::module(Instance { name: "test".into(), props: Value::Null }, 0)).unwrap();
+    let mut session = window.update(cx, |_, window, cx| {
+        DescriptionSession::load(runtime.clone(), &root, policy(), window, cx).unwrap()
+    }).unwrap();
+    let first = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    let second = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    let mut next_settings = crate::settings::get();
+    Rc::make_mut(&mut next_settings).colors.insert("background".into(), "#445566".into());
+    crate::settings::set((*next_settings).clone());
+    let third = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    crate::settings::set((*original).clone());
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    assert!(first.contains("#112233|#112233"), "{first}");
+    assert!(second.contains("#112233|#112233"), "{second}");
+    assert!(third.contains("#445566|#445566"), "{third}");
+}

@@ -1346,6 +1346,37 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
     }
 }
 
+/// Serialized `theme()`/`settings()` reads, keyed by the published `Rc`:
+/// `settings::set` swaps in a new `Rc` only when the value changes, so pointer
+/// identity is the invalidation check. Holding the old `Rc` keeps its
+/// allocation alive, so a new value can never reuse its address.
+thread_local! {
+    static THEME_VALUE: RefCell<Option<(Rc<crate::settings::Theme>, Value)>> = const { RefCell::new(None) };
+    static SETTINGS_VALUE: RefCell<Option<(Rc<crate::settings::Settings>, Value)>> = const { RefCell::new(None) };
+}
+
+fn cached_theme() -> HostValue {
+    let theme = crate::settings::theme();
+    THEME_VALUE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.as_ref().is_some_and(|(source, _)| Rc::ptr_eq(source, &theme)) {
+            *cache = Some((theme.clone(), serde_json::to_value(&*theme).unwrap_or(Value::Null)));
+        }
+        to_host(&cache.as_ref().unwrap().1)
+    })
+}
+
+fn cached_settings() -> HostValue {
+    let settings = crate::settings::get();
+    SETTINGS_VALUE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.as_ref().is_some_and(|(source, _)| Rc::ptr_eq(source, &settings)) {
+            *cache = Some((settings.clone(), serde_json::to_value(&*settings).unwrap_or(Value::Null)));
+        }
+        to_host(&cache.as_ref().unwrap().1)
+    })
+}
+
 fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
@@ -1559,8 +1590,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(to_host(&Value::Array(list)))
         })
         .function("window", reader(reads.clone(), "window", |s| &s.window))
-        .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
-        .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
+        .function("theme", |_| Ok(cached_theme()))
+        .function("settings", |_| Ok(cached_settings()))
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
