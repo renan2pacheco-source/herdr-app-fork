@@ -791,8 +791,14 @@ fn bump_entity_revisions(key: &'static str, old: &Value, new: &Value) {
     }
     let (old_by_id, new_by_id) = (by_id(old_list, field), by_id(new_list, field));
     for id in old_by_id.keys().chain(new_by_id.keys()) {
-        if old_by_id.get(id) != new_by_id.get(id) {
-            bump_entity(key, id);
+        match (old_by_id.get(id), new_by_id.get(id)) {
+            (Some(_), None) => {
+                // Removed entities lose their revision; the shape bump above
+                // already dirties their past readers.
+                ENTITY_REVISIONS.with_borrow_mut(|r| { r.remove(&(key, id.clone())); });
+            }
+            (Some(old), Some(new)) if old == new => {}
+            _ => bump_entity(key, id),
         }
     }
 }
@@ -999,6 +1005,10 @@ impl LiveReads {
         let sub = self.entities.entry(key).or_default();
         sub.shape.get_or_insert_with(|| shapes.get(key).copied().unwrap_or(0));
         let Some(field) = entity_field(key) else { return };
+        // Entities absent from this read are no longer subscribed.
+        let present: Vec<String> = list.as_array().into_iter().flatten()
+            .filter_map(|entry| entry[field].as_str().map(str::to_owned)).collect();
+        sub.entities.retain(|id, _| present.contains(id));
         for entry in list.as_array().into_iter().flatten() {
             if let Some(id) = entry[field].as_str() {
                 let revision = revisions.get(&(key, id.to_owned())).copied().unwrap_or(0);

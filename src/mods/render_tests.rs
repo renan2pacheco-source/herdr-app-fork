@@ -2041,3 +2041,96 @@ fn panes_readers_track_the_entities_they_read() {
         assert!(!snapshot_changed(9_102));
     }).join().unwrap();
 }
+
+/// Reordering the same entries bumps the shape revision, dirtying every
+/// reader of the key even though no entity changed.
+#[test]
+fn panes_reorder_dirties_all_readers() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_201, Rc::downgrade(&a));
+            copies.insert(9_202, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1", "title": "one"}, {"pane": "p2", "title": "two"}]));
+        read(&a, "panes", |s| &s.panes);
+        read(&b, "panes", |s| &s.panes);
+        publish_panes(json!([{"pane": "p2", "title": "two"}, {"pane": "p1", "title": "one"}]));
+        assert!(snapshot_changed(9_201), "reorder dirties A");
+        assert!(snapshot_changed(9_202), "reorder dirties B");
+        assert!(!snapshot_changed(9_201));
+        assert!(!snapshot_changed(9_202));
+    }).join().unwrap();
+}
+
+/// A program-background change dirties only readers of that pane.
+#[test]
+fn pane_program_background_dirties_only_its_readers() {
+    std::thread::spawn(|| {
+        use super::{publish_pane_program_background, publish_panes, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_301, Rc::downgrade(&a));
+            copies.insert(9_302, Rc::downgrade(&b));
+        });
+        publish_panes(json!([{"pane": "p1"}]));
+        read(&a, "panes", |s| &s.panes);
+        publish_panes(json!([{"pane": "p1"}, {"pane": "p2"}]));
+        read(&b, "panes", |s| &s.panes);
+        assert!(snapshot_changed(9_301), "membership change dirties A once");
+        assert!(!snapshot_changed(9_302));
+        assert!(publish_pane_program_background("p2", Some(crate::vt::Rgb(24, 87, 149))));
+        assert!(!snapshot_changed(9_301), "A never read p2");
+        assert!(snapshot_changed(9_302), "B read p2");
+        assert!(!snapshot_changed(9_301));
+        assert!(!snapshot_changed(9_302));
+    }).join().unwrap();
+}
+
+/// Per-entity isolation holds for the `spaces` key too.
+#[test]
+fn spaces_readers_track_the_entities_they_read() {
+    std::thread::spawn(|| {
+        use super::{publish_spaces, read, snapshot_changed, LiveReads, LIVE_READS};
+        let a = Rc::new(RefCell::new(LiveReads::default()));
+        let b = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| {
+            copies.insert(9_401, Rc::downgrade(&a));
+            copies.insert(9_402, Rc::downgrade(&b));
+        });
+        publish_spaces(json!([{"id": "s1", "name": "One"}]));
+        read(&a, "spaces", |s| &s.spaces);
+        publish_spaces(json!([{"id": "s1", "name": "One"}, {"id": "s2", "name": "Two"}]));
+        read(&b, "spaces", |s| &s.spaces);
+        assert!(snapshot_changed(9_401), "membership change dirties A once");
+        assert!(!snapshot_changed(9_402));
+        publish_spaces(json!([{"id": "s1", "name": "One"}, {"id": "s2", "name": "Two!"}]));
+        assert!(!snapshot_changed(9_401), "A never read s2");
+        assert!(snapshot_changed(9_402), "B read s2");
+        assert!(!snapshot_changed(9_401));
+        assert!(!snapshot_changed(9_402));
+    }).join().unwrap();
+}
+
+/// A changed pane field republished through `publish_panes` reaches entity
+/// readers with the new value (mods-level guard for the Phase C entry cache:
+/// a window-level `publish_model` test needs a full AppWindow harness).
+#[test]
+fn republished_pane_entry_reaches_readers_with_new_value() {
+    std::thread::spawn(|| {
+        use super::{publish_panes, read, snapshot_changed, to_host, LiveReads, LIVE_READS};
+        let reads = Rc::new(RefCell::new(LiveReads::default()));
+        LIVE_READS.with_borrow_mut(|copies| { copies.insert(9_501, Rc::downgrade(&reads)); });
+        publish_panes(json!([{"pane": "p1", "cwd": "/old"}]));
+        let first = read(&reads, "panes", |s| &s.panes);
+        assert_eq!(first, to_host(&json!([{"pane": "p1", "cwd": "/old", "program_background": null}])));
+        assert!(!snapshot_changed(9_501));
+        publish_panes(json!([{"pane": "p1", "cwd": "/new"}]));
+        assert!(snapshot_changed(9_501));
+        let second = read(&reads, "panes", |s| &s.panes);
+        assert_eq!(second, to_host(&json!([{"pane": "p1", "cwd": "/new", "program_background": null}])));
+    }).join().unwrap();
+}
