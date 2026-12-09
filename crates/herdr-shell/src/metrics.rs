@@ -57,6 +57,9 @@ pub struct RuntimeMetrics {
     materialize_time: Duration,
     structure_repeats: u64,
     structure_changes: u64,
+    shm_surface_reads: u64,
+    shm_surface_read_time: Duration,
+    shm_surface_cache_hits: u64,
 }
 
 impl RuntimeMetrics {
@@ -127,6 +130,21 @@ impl RuntimeMetrics {
     /// belongs to the frame budget.
     pub fn materialize_time(&self) -> Duration {
         self.materialize_time
+    }
+
+    /// Shared-memory browser frames loaded while materializing `shmSurface`.
+    pub fn shm_surface_reads(&self) -> u64 {
+        self.shm_surface_reads
+    }
+
+    /// Time spent checking, reading, and decoding shared-memory browser frames.
+    pub fn shm_surface_read_time(&self) -> Duration {
+        self.shm_surface_read_time
+    }
+
+    /// `shmSurface` reads served from the decoded-image cache.
+    pub fn shm_surface_cache_hits(&self) -> u64 {
+        self.shm_surface_cache_hits
     }
 
     pub fn mean_script_render(&self) -> Duration {
@@ -205,6 +223,15 @@ impl RuntimeMetrics {
             structure_changes: self
                 .structure_changes
                 .saturating_sub(earlier.structure_changes),
+            shm_surface_reads: self
+                .shm_surface_reads
+                .saturating_sub(earlier.shm_surface_reads),
+            shm_surface_read_time: self
+                .shm_surface_read_time
+                .saturating_sub(earlier.shm_surface_read_time),
+            shm_surface_cache_hits: self
+                .shm_surface_cache_hits
+                .saturating_sub(earlier.shm_surface_cache_hits),
         }
     }
 }
@@ -232,6 +259,9 @@ pub(crate) struct Metrics {
     materialize_nanos: Cell<u64>,
     structure_repeats: Cell<u64>,
     structure_changes: Cell<u64>,
+    shm_surface_reads: Cell<u64>,
+    shm_surface_read_nanos: Cell<u64>,
+    shm_surface_cache_hits: Cell<u64>,
 }
 
 impl Metrics {
@@ -309,6 +339,20 @@ impl Metrics {
         counter.set(counter.get() + 1);
     }
 
+    pub(crate) fn record_shm_surface_read(&self, elapsed: Duration, cache_hit: bool) {
+        self.shm_surface_reads
+            .set(self.shm_surface_reads.get() + 1);
+        self.shm_surface_read_nanos.set(
+            self.shm_surface_read_nanos
+                .get()
+                .saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)),
+        );
+        if cache_hit {
+            self.shm_surface_cache_hits
+                .set(self.shm_surface_cache_hits.get() + 1);
+        }
+    }
+
     pub fn read(&self) -> RuntimeMetrics {
         RuntimeMetrics {
             script_renders: self.script_renders.get(),
@@ -320,10 +364,31 @@ impl Metrics {
             materialize_time: Duration::from_nanos(self.materialize_nanos.get()),
             structure_repeats: self.structure_repeats.get(),
             structure_changes: self.structure_changes.get(),
+            shm_surface_reads: self.shm_surface_reads.get(),
+            shm_surface_read_time: Duration::from_nanos(self.shm_surface_read_nanos.get()),
+            shm_surface_cache_hits: self.shm_surface_cache_hits.get(),
         }
     }
 }
 
 fn elapsed_nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod shm_surface_tests {
+    use super::*;
+
+    #[test]
+    fn shm_surface_reads_accumulate_time_and_cache_hits() {
+        let metrics = Metrics::default();
+        metrics.record_shm_surface_read(Duration::from_micros(20), true);
+        metrics.record_shm_surface_read(Duration::from_micros(30), false);
+
+        let reading = metrics.read();
+        assert_eq!(reading.shm_surface_reads(), 2);
+        assert_eq!(reading.shm_surface_read_time(), Duration::from_micros(50));
+        assert_eq!(reading.shm_surface_cache_hits(), 1);
+        assert_eq!(reading.since(&RuntimeMetrics::default()).shm_surface_reads(), 2);
+    }
 }

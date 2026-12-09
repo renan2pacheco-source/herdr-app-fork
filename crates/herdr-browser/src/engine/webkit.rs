@@ -15,6 +15,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use webkit2gtk::{
     CookieManagerExt, FindControllerExt, FindOptions, HardwareAccelerationPolicy, LoadEvent,
     ScriptDialog, ScriptDialogType, SettingsExt, URIRequestExt, UserContentInjectedFrames,
@@ -92,6 +93,60 @@ struct WebKitTab {
     bgra_buf: Vec<u8>,
     picker_active: Rc<Cell<bool>>,
     pressed_buttons: gdk::ModifierType,
+    snapshot_pending: bool,
+    snapshot_result: Rc<RefCell<Option<std::result::Result<gtk::cairo::Surface, gdk::glib::Error>>>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CaptureStageMetrics {
+    pub cairo_data_ns: u128,
+    pub cairo_data_samples: u64,
+    pub snapshot_data_ns: u128,
+    pub snapshot_data_samples: u64,
+    pub pixbuf_data_ns: u128,
+    pub pixbuf_data_samples: u64,
+    pub hash_ns: u128,
+    pub hash_samples: u64,
+    pub copy_ns: u128,
+    pub copy_samples: u64,
+    pub publish_ns: u128,
+    pub publish_samples: u64,
+}
+
+impl CaptureStageMetrics {
+    fn record_cairo_data(&mut self, elapsed: Duration) {
+        self.cairo_data_ns += elapsed.as_nanos();
+        self.cairo_data_samples += 1;
+    }
+
+    fn record_pixbuf_data(&mut self, elapsed: Duration) {
+        self.pixbuf_data_ns += elapsed.as_nanos();
+        self.pixbuf_data_samples += 1;
+    }
+
+    fn record_snapshot_data(&mut self, elapsed: Duration) {
+        self.snapshot_data_ns += elapsed.as_nanos();
+        self.snapshot_data_samples += 1;
+    }
+
+    fn record_hash(&mut self, elapsed: Duration) {
+        self.hash_ns += elapsed.as_nanos();
+        self.hash_samples += 1;
+    }
+
+    fn record_copy(&mut self, elapsed: Duration) {
+        self.copy_ns += elapsed.as_nanos();
+        self.copy_samples += 1;
+    }
+
+    fn record_publish(&mut self, elapsed: Duration) {
+        self.publish_ns += elapsed.as_nanos();
+        self.publish_samples += 1;
+    }
+
+    fn drain(&mut self) -> Self {
+        std::mem::take(self)
+    }
 }
 
 fn physical_size(logical_width: u32, logical_height: u32, scale: f64, gtk_scale: i32) -> (i32, i32) {
@@ -121,6 +176,8 @@ pub struct WebKitEngine {
     tab_order: Vec<String>,
     active_tab_id: Option<String>,
     capture_tick: u64,
+    capture_timing_enabled: bool,
+    capture_stage_metrics: CaptureStageMetrics,
     next_id: Rc<Cell<u64>>,
     appearance: Rc<RefCell<String>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -132,6 +189,111 @@ pub struct WebKitEngine {
 }
 
 impl WebKitEngine {
+    /// Benchmark-only one-shot WebKit snapshot probe; does not publish or mutate a frame.
+    pub fn benchmark_snapshot_probe(&mut self, tab_id: &str, timeout: Duration) -> Result<Duration> {
+        use webkit2gtk::{SnapshotOptions, SnapshotRegion};
+        let tab = self.tabs.get(tab_id).context("benchmark tab missing")?;
+        let expected_size = (tab.phys_width as i32, tab.phys_height as i32);
+        let webview = tab.webview.clone();
+        let result = Rc::new(RefCell::new(None));
+        let callback_result = Rc::clone(&result);
+        let started = Instant::now();
+        webview.snapshot(SnapshotRegion::Visible, SnapshotOptions::NONE, None::<&gio::Cancellable>, move |r| {
+            *callback_result.borrow_mut() = Some(r);
+        });
+        let context = gdk::glib::MainContext::default();
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if result.borrow().is_some() {
+                break;
+            }
+            self.pump_events();
+            anyhow::ensure!(started.elapsed() < timeout, "WebKit snapshot timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let surface = result.borrow_mut().take().context("snapshot callback returned no result")??;
+        let mut image = gtk::cairo::ImageSurface::try_from(surface)
+            .map_err(|_| anyhow::anyhow!("snapshot surface is not a Cairo image surface"))?;
+        anyhow::ensure!(image.format() == gtk::cairo::Format::ARgb32, "unsupported snapshot format: {:?}", image.format());
+        anyhow::ensure!(image.width() > 0 && image.height() > 0, "snapshot has empty dimensions");
+        anyhow::ensure!((image.width(), image.height()) == expected_size, "snapshot dimensions {}x{} differ from expected {}x{}", image.width(), image.height(), expected_size.0, expected_size.1);
+        image.flush();
+        let stride = image.stride() as usize;
+        let data = image.data().map_err(|e| anyhow::anyhow!("snapshot pixels unreadable: {e}"))?;
+        anyhow::ensure!(data.len() >= stride, "snapshot pixel buffer is too short");
+        // Benchmark page's top-left body background is #111; Cairo ARgb32 is native-endian.
+        #[cfg(target_endian = "little")]
+        let pixel = [data[0], data[1], data[2], data[3]]; // B,G,R,A
+        #[cfg(target_endian = "big")]
+        let pixel = [data[3], data[2], data[1], data[0]]; // A,R,G,B
+        anyhow::ensure!(pixel == [17, 17, 17, 255], "unexpected snapshot top-left BGRA pixel: {pixel:?}");
+        Ok(started.elapsed())
+    }
+
+    /// Benchmark-only snapshot-to-SHM pipeline. Production capture remains unchanged.
+    pub fn benchmark_snapshot_capture(&mut self, tab_id: &str, timeout: Duration) -> Result<Duration> {
+        use webkit2gtk::{SnapshotOptions, SnapshotRegion};
+        let tab = self.tabs.get(tab_id).context("benchmark tab missing")?;
+        let expected_size = (tab.phys_width as i32, tab.phys_height as i32);
+        let webview = tab.webview.clone();
+        let result = Rc::new(RefCell::new(None));
+        let callback_result = Rc::clone(&result);
+        let started = Instant::now();
+        webview.snapshot(SnapshotRegion::Visible, SnapshotOptions::NONE, None::<&gio::Cancellable>, move |r| {
+            *callback_result.borrow_mut() = Some(r);
+        });
+        let context = gdk::glib::MainContext::default();
+        loop {
+            while context.pending() { context.iteration(false); }
+            if result.borrow().is_some() { break; }
+            self.pump_events();
+            anyhow::ensure!(started.elapsed() < timeout, "WebKit snapshot timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let surface = result.borrow_mut().take().context("snapshot callback returned no result")??;
+        let mut image = gtk::cairo::ImageSurface::try_from(surface)
+            .map_err(|_| anyhow::anyhow!("snapshot surface is not a Cairo image surface"))?;
+        anyhow::ensure!(image.format() == gtk::cairo::Format::ARgb32, "unsupported snapshot format: {:?}", image.format());
+        anyhow::ensure!((image.width(), image.height()) == expected_size, "snapshot dimensions {}x{} differ from expected {}x{}", image.width(), image.height(), expected_size.0, expected_size.1);
+        image.flush();
+        let stride = image.stride() as usize;
+        let width = image.width() as u32;
+        let height = image.height() as u32;
+        let data = image.data().map_err(|e| anyhow::anyhow!("snapshot pixels unreadable: {e}"))?;
+        anyhow::ensure!(stride >= width as usize * 4 && data.len() >= stride * height as usize, "snapshot pixel buffer is too short");
+        let src: &[u8] = &data;
+        let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
+        let step = (src.len() / 4096).max(1) | 1;
+        for (i, &b) in src.iter().step_by(step).enumerate() {
+            sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+            sig = sig.wrapping_mul(0x100000001b3);
+        }
+        {
+            let tab = self.tabs.get_mut(tab_id).context("benchmark tab missing")?;
+            if sig == tab.last_frame_sig
+                && width == tab.phys_width
+                && height == tab.phys_height
+                && tab.frame_seq > 0
+            {
+                tab.dirty.set(false);
+                return Ok(started.elapsed());
+            }
+        }
+        let row_bytes = width as usize * 4;
+        let tab = self.tabs.get_mut(tab_id).context("benchmark tab missing")?;
+        tab.bgra_buf.resize(row_bytes * height as usize, 0);
+        copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
+        write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf)?;
+        tab.phys_width = width;
+        tab.phys_height = height;
+        tab.last_frame_sig = sig;
+        tab.frame_seq = tab.frame_seq.wrapping_add(1);
+        tab.dirty.set(false);
+        Ok(started.elapsed())
+    }
+
     pub fn new(base_dir: &Path) -> Result<Self> {
         // OffscreenWindow's GDK backend has no OpenGL support; disable WebKit's
         // GL/DMA-BUF compositor before GTK/WebKit initializes so it renders via Cairo.
@@ -155,6 +317,8 @@ impl WebKitEngine {
             tab_order: Vec::new(),
             active_tab_id: None,
             capture_tick: 0,
+            capture_timing_enabled: false,
+            capture_stage_metrics: CaptureStageMetrics::default(),
             next_id: Rc::new(Cell::new(1)),
             appearance: Rc::new(RefCell::new("system".to_owned())),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
@@ -418,15 +582,18 @@ impl WebKitEngine {
         self.capture_tick = self.capture_tick.wrapping_add(1);
         let tick = self.capture_tick;
         let active_id = self.active_tab_id.clone();
+        let capture_stage_metrics = &mut self.capture_stage_metrics;
+        let capture_timing_enabled = self.capture_timing_enabled;
         for tab in self.tabs.values_mut() {
-            if !tab.dirty.get() && tab.frame_seq > 0 {
+            let is_active = active_id.as_deref() == Some(tab.id.as_str());
+            if !should_capture_tab(tab.dirty.get(), tab.frame_seq, is_active) {
                 continue;
             }
-            let is_active = active_id.as_deref() == Some(tab.id.as_str());
             if !is_active && tab.frame_seq > 0 && tick % 25 != 0 {
                 continue;
             }
             let mut captured = false;
+            let cairo_started = capture_timing_enabled.then(Instant::now);
             if let Some(surface) = tab.window.surface() {
                 if let Ok(mut img) = gtk::cairo::ImageSurface::try_from(surface) {
                     if img.format() == gtk::cairo::Format::ARgb32 {
@@ -434,12 +601,19 @@ impl WebKitEngine {
                         let h = img.height().max(1) as u32;
                         let stride = img.stride() as usize;
                         if let Ok(data) = img.data() {
+                            if let Some(started) = cairo_started {
+                                capture_stage_metrics.record_cairo_data(started.elapsed());
+                            }
                             let src: &[u8] = &data;
                             let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
+                            let hash_started = capture_timing_enabled.then(Instant::now);
                             let step = (src.len() / 4096).max(1) | 1;
                             for (i, &b) in src.iter().step_by(step).enumerate() {
                                 sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
                                 sig = sig.wrapping_mul(0x100000001b3);
+                            }
+                            if let Some(started) = hash_started {
+                                capture_stage_metrics.record_hash(started.elapsed());
                             }
                             if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                                 tab.dirty.set(false);
@@ -447,13 +621,15 @@ impl WebKitEngine {
                             }
                             let row_bytes = (w as usize) * 4;
                             let needed = row_bytes * (h as usize);
+                            let copy_started = capture_timing_enabled.then(Instant::now);
                             if tab.bgra_buf.len() != needed {
                                 tab.bgra_buf.resize(needed, 0);
                             }
-                            for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(row_bytes).enumerate() {
-                                let src_row = &src[y * stride..y * stride + row_bytes];
-                                dst_row.copy_from_slice(src_row);
+                            copy_cairo_rows(src, w as usize, h as usize, stride, &mut tab.bgra_buf);
+                            if let Some(started) = copy_started {
+                                capture_stage_metrics.record_copy(started.elapsed());
                             }
+                            let publish_started = capture_timing_enabled.then(Instant::now);
                             match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
                                 Ok(()) => {
                                     tab.phys_width = w;
@@ -464,29 +640,44 @@ impl WebKitEngine {
                                 }
                                 Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                             }
+                            if let Some(started) = publish_started {
+                                capture_stage_metrics.record_publish(started.elapsed());
+                            }
                             captured = true;
                         }
                     }
                 }
             }
             if !captured {
+                if capture_snapshot_frame(tab, capture_stage_metrics, capture_timing_enabled) {
+                    continue;
+                }
+                let pixbuf_started = capture_timing_enabled.then(Instant::now);
                 if let Some(pixbuf) = tab.window.pixbuf() {
                     let w = pixbuf.width().max(1) as u32;
                     let h = pixbuf.height().max(1) as u32;
                     let channels = pixbuf.n_channels() as usize;
                     let rowstride = pixbuf.rowstride() as usize;
                     let src = unsafe { pixbuf.pixels() };
+                    if let Some(started) = pixbuf_started {
+                        capture_stage_metrics.record_pixbuf_data(started.elapsed());
+                    }
                     let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
+                    let hash_started = capture_timing_enabled.then(Instant::now);
                     let step = (src.len() / 4096).max(1) | 1;
                     for (i, &b) in src.iter().step_by(step).enumerate() {
                         sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
                         sig = sig.wrapping_mul(0x100000001b3);
+                    }
+                    if let Some(started) = hash_started {
+                        capture_stage_metrics.record_hash(started.elapsed());
                     }
                     if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                         tab.dirty.set(false);
                         continue;
                     }
                     let needed = (w as usize) * (h as usize) * 4;
+                    let copy_started = capture_timing_enabled.then(Instant::now);
                     if tab.bgra_buf.len() != needed {
                         tab.bgra_buf.resize(needed, 0);
                     }
@@ -509,6 +700,10 @@ impl WebKitEngine {
                             }
                         }
                     }
+                    if let Some(started) = copy_started {
+                        capture_stage_metrics.record_copy(started.elapsed());
+                    }
+                    let publish_started = capture_timing_enabled.then(Instant::now);
                     match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
                         Ok(()) => {
                             tab.phys_width = w;
@@ -519,9 +714,22 @@ impl WebKitEngine {
                         }
                         Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                     }
+                    if let Some(started) = publish_started {
+                        capture_stage_metrics.record_publish(started.elapsed());
+                    }
                 }
             }
         }
+    }
+
+    pub fn take_capture_stage_metrics(&mut self) -> CaptureStageMetrics {
+        self.capture_timing_enabled = false;
+        self.capture_stage_metrics.drain()
+    }
+
+    pub fn start_capture_stage_metrics(&mut self) {
+        self.capture_stage_metrics = CaptureStageMetrics::default();
+        self.capture_timing_enabled = true;
     }
 
     /// Forces GTK pumping and frame capture if the target tab has not produced a frame yet.
@@ -716,6 +924,8 @@ impl WebKitEngine {
             bgra_buf: Vec::new(),
             picker_active,
             pressed_buttons: gdk::ModifierType::empty(),
+            snapshot_pending: false,
+            snapshot_result: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1867,6 +2077,124 @@ pub fn start_picker_script(engine: &mut WebKitEngine, tab_id: &str) -> Result<()
     Ok(())
 }
 
+fn should_capture_tab(dirty: bool, frame_seq: u64, is_active: bool) -> bool {
+    dirty || frame_seq == 0 || is_active
+}
+
+fn capture_snapshot_frame(
+    tab: &mut WebKitTab,
+    metrics: &mut CaptureStageMetrics,
+    timing: bool,
+) -> bool {
+    use webkit2gtk::{SnapshotOptions, SnapshotRegion};
+    let started = timing.then(Instant::now);
+    if !tab.snapshot_pending {
+        *tab.snapshot_result.borrow_mut() = None;
+        let result = Rc::clone(&tab.snapshot_result);
+        tab.webview.snapshot(
+            SnapshotRegion::Visible,
+            SnapshotOptions::NONE,
+            None::<&gio::Cancellable>,
+            move |snapshot| *result.borrow_mut() = Some(snapshot),
+        );
+        tab.snapshot_pending = true;
+    }
+
+    // Synchronous capture API: wait briefly while dispatching GTK/GLib, never queue parallel snapshots.
+    let deadline = Instant::now() + Duration::from_millis(12);
+    let context = gdk::glib::MainContext::default();
+    while tab.snapshot_result.borrow().is_none() && Instant::now() < deadline {
+        if context.pending() {
+            context.iteration(false);
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let Some(result) = tab.snapshot_result.borrow_mut().take() else {
+        return false; // Keep pending true; next capture consumes this request or falls back to Pixbuf.
+    };
+    tab.snapshot_pending = false;
+    let Ok(surface) = result else { return false };
+    let Ok(mut image) = gtk::cairo::ImageSurface::try_from(surface) else {
+        return false;
+    };
+    if image.format() != gtk::cairo::Format::ARgb32
+        || image.width() <= 0
+        || image.height() <= 0
+        || image.width() as u32 != tab.phys_width
+        || image.height() as u32 != tab.phys_height
+    {
+        return false;
+    }
+    image.flush();
+    let width = image.width() as u32;
+    let height = image.height() as u32;
+    let stride = image.stride() as usize;
+    let Ok(data) = image.data() else { return false };
+    if stride < width as usize * 4 || data.len() < stride * height as usize {
+        return false;
+    }
+    if let Some(started) = started {
+        metrics.record_snapshot_data(started.elapsed());
+    }
+    let src: &[u8] = &data;
+    let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
+    let hash_started = timing.then(Instant::now);
+    let step = (src.len() / 4096).max(1) | 1;
+    for (i, &b) in src.iter().step_by(step).enumerate() {
+        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        sig = sig.wrapping_mul(0x100000001b3);
+    }
+    if let Some(started) = hash_started {
+        metrics.record_hash(started.elapsed());
+    }
+    if sig == tab.last_frame_sig
+        && width == tab.phys_width
+        && height == tab.phys_height
+        && tab.frame_seq > 0
+    {
+        tab.dirty.set(false);
+        return true;
+    }
+    let row_bytes = width as usize * 4;
+    tab.bgra_buf.resize(row_bytes * height as usize, 0);
+    let copy_started = timing.then(Instant::now);
+    copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
+    if let Some(started) = copy_started {
+        metrics.record_copy(started.elapsed());
+    }
+    let publish_started = timing.then(Instant::now);
+    let published = write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf);
+    if let Some(started) = publish_started {
+        metrics.record_publish(started.elapsed());
+    }
+    if published.is_err() {
+        return false;
+    }
+    tab.last_frame_sig = sig;
+    tab.frame_seq = tab.frame_seq.wrapping_add(1);
+    tab.dirty.set(false);
+    true
+}
+
+fn copy_cairo_rows(src: &[u8], width: usize, height: usize, stride: usize, dst: &mut [u8]) {
+    let row_bytes = width * 4;
+    let byte_len = row_bytes * height;
+    debug_assert!(stride >= row_bytes);
+    debug_assert!(src.len() >= stride * height);
+    debug_assert!(dst.len() >= byte_len);
+
+    if stride == row_bytes {
+        dst[..byte_len].copy_from_slice(&src[..byte_len]);
+        return;
+    }
+
+    for (y, dst_row) in dst[..byte_len].chunks_exact_mut(row_bytes).enumerate() {
+        let src_row = &src[y * stride..y * stride + row_bytes];
+        dst_row.copy_from_slice(src_row);
+    }
+}
+
 fn write_shm_frame(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
     let tmp = path.with_extension("bgra.tmp");
     let mut f = OpenOptions::new()
@@ -1902,6 +2230,54 @@ fn secure_private_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_tab_is_polled_for_snapshots_even_when_not_dirty() {
+        assert!(should_capture_tab(false, 1, true));
+        assert!(!should_capture_tab(false, 1, false));
+        assert!(should_capture_tab(false, 0, false));
+        assert!(should_capture_tab(true, 1, false));
+    }
+
+    #[test]
+    fn capture_stage_metrics_accumulate_samples_and_drain() {
+        let mut metrics = CaptureStageMetrics::default();
+        metrics.record_cairo_data(std::time::Duration::from_millis(2));
+        metrics.record_cairo_data(std::time::Duration::from_millis(3));
+        metrics.record_pixbuf_data(std::time::Duration::from_millis(1));
+        metrics.record_hash(std::time::Duration::from_micros(500));
+        metrics.record_copy(std::time::Duration::from_micros(200));
+        metrics.record_publish(std::time::Duration::from_millis(4));
+
+        assert_eq!(metrics.cairo_data_samples, 2);
+        assert_eq!(metrics.cairo_data_ns, 5_000_000);
+        assert_eq!(metrics.pixbuf_data_samples, 1);
+        assert_eq!(metrics.pixbuf_data_ns, 1_000_000);
+        assert_eq!(metrics.hash_samples, 1);
+        assert_eq!(metrics.hash_ns, 500_000);
+        assert_eq!(metrics.copy_samples, 1);
+        assert_eq!(metrics.copy_ns, 200_000);
+        assert_eq!(metrics.publish_samples, 1);
+        assert_eq!(metrics.publish_ns, 4_000_000);
+
+        let expected = metrics;
+        let drained = metrics.drain();
+        assert_eq!(drained, expected);
+        assert_eq!(metrics, CaptureStageMetrics::default());
+    }
+
+    #[test]
+    fn copies_cairo_rows_with_and_without_stride_padding() {
+        let src = [1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99];
+        let mut dst = [0; 16];
+        copy_cairo_rows(&src, 2, 2, 10, &mut dst);
+        assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+        let mut contiguous = [0; 16];
+        let tight_src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        copy_cairo_rows(&tight_src, 2, 2, 8, &mut contiguous);
+        assert_eq!(contiguous, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    }
 
     fn run_on_gtk_thread<F: FnOnce() + Send + 'static>(f: F) {
         use std::sync::{OnceLock, mpsc};

@@ -1,6 +1,7 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { checking, exec, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
+import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
+import { shouldPollTabList, shouldRequestFrameCapture } from "./frame-polling.js";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -100,6 +101,8 @@ export default class HerdrBrowser extends View {
     this.selectMenu = null;
     this.pendingDialog = null;
     this.lastFrameSig = "";
+    this.lastFrameSeq = 0;
+    this.lastFrameAt = 0;
     this.historySeq = 0;
 
     this.urlInput = InputState.new({ value: "https://www.google.com", placeholder: "Digite um endereço ou pesquise…" });
@@ -385,30 +388,46 @@ export default class HerdrBrowser extends View {
       this.pollTick++;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
-      const visible = true;
-      const active = Boolean(
+      const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
+      const myPaneId = props()?.pane;
+      const paneList = panes?.() || [];
+      const pane = paneList.find((p) => myPaneId ? p.pane === myPaneId : p.mod === "herdr-browser");
+      const frameCaptureVisible = shouldRequestFrameCapture({
+        windowVisible: window()?.visible !== false,
+        paneTab: pane?.tab,
+        focusedTab: focused?.()?.tab,
+        paneZoomed: Boolean(pane?.zoomed),
+        hasZoomedSibling: paneList.some((p) => p.tab === pane?.tab && p.zoomed),
+      });
+      const active = frameCaptureVisible && Boolean(
         tab?.is_loading
         || this.drawMode
         || this.pickingElement
         || Boolean(this.pendingDialog)
         || (Date.now() - this.lastInteractionAt < 1500)
+        || (Date.now() - this.lastFrameAt < 600)
       );
-      const heartbeat = this.pollTick % 63 === 0;
-      const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
-      const checkTabs = visible && active
-        ? (hasBridge || this.pollTick % 25 === 0)
-        : heartbeat;
-      const checkEvents = visible
-        ? (this.pickingElement || Boolean(this.selectMenu) || Boolean(this.pendingDialog) || this.pollTick % 6 === 0)
-        : heartbeat;
+      const checkTabs = shouldPollTabList({ visible: true, active, hasBridge, pollTick: this.pollTick });
+      const checkEvents = this.pickingElement
+        || Boolean(this.selectMenu)
+        || Boolean(this.pendingDialog)
+        || this.pollTick % 6 === 0;
       if (this.pollBusy || (!checkTabs && !checkEvents)) return;
       this.pollBusy = true;
       cx.spawn(async (cx) => {
         try {
           if (checkTabs) {
-            const list = await this.fastRpc("tab.list", {}, ["tabs"]);
+            const list = await this.fastRpc(
+              "tab.list",
+              { capture_demand: frameCaptureVisible },
+              ["tabs"],
+            );
             if (Array.isArray(list)) {
               const selected = list.find((t) => t.id === this.activeTabId) || list.find((t) => t.active) || list[0];
+              if (selected?.frame_seq > 0 && selected.frame_seq !== this.lastFrameSeq) {
+                this.lastFrameSeq = selected.frame_seq;
+                this.lastFrameAt = Date.now();
+              }
               const nextFrameSig = selected
                 ? `${selected.id}|${selected.frame_seq ?? ""}|${selected.is_loading ? 1 : 0}`
                 : "";

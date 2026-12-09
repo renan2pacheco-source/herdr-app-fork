@@ -21,6 +21,16 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(result["window"], 1)
         self.assertEqual(result["render_to_paint_ms"], 0.02)
 
+    def test_frames_since_reports_browser_shared_memory_cost(self):
+        with tempfile.TemporaryDirectory(prefix="herdr-bench-test-") as root:
+            with open(os.path.join(root, "frames.jsonl"), "w") as f:
+                f.write('{"shm_surface_reads":12,"shm_surface_read_ms":4.5,"shm_surface_cache_hits":3}\n')
+            with patch.object(bench, "ROOT", root):
+                result = bench.frames_since(0)
+        self.assertEqual(result["shm_surface_reads"], 12)
+        self.assertEqual(result["shm_surface_read_ms"], 4.5)
+        self.assertEqual(result["shm_surface_cache_hits"], 3)
+
     @unittest.skipUnless(sys.platform == "win32", "native Windows process accounting")
     def test_native_cpu_and_memory_account_for_real_work(self):
         before, rss = bench.windows_process(os.getpid())

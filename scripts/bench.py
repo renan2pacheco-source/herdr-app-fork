@@ -253,7 +253,7 @@ def frames_since(offset):
         lines = f.readlines()[offset:]
     rows = [json.loads(l) for l in lines if l.strip()]
     n = max(len(rows), 1)
-    totals = {k: sum(r.get(k, 0) for r in rows) for k in ("window", "terminal", "grid", "rows", "window_ms", "frame_ms", "scripts", "script_ms", "materialize", "materialize_ms")}
+    totals = {k: sum(r.get(k, 0) for r in rows) for k in ("window", "terminal", "grid", "rows", "window_ms", "frame_ms", "scripts", "script_ms", "materialize", "materialize_ms", "shm_surface_reads", "shm_surface_read_ms", "shm_surface_cache_hits")}
     result = {k: round(v / n, 1) for k, v in totals.items()}
     result["render_to_paint_ms"] = round(totals["frame_ms"] / totals["window"], 3) if totals["window"] else None
     return result
@@ -314,6 +314,7 @@ def measure(name, app, seconds, sample):
           f"draws/s window {row['window']:5.1f} terminal {row['terminal']:5.1f} grid {row['grid']:5.1f} rows {row['rows']:6.1f}  "
           f"render {row['window_ms']:5.1f} frame {row['frame_ms']:5.1f} ms/s  "
           f"mods: js {row['scripts']:4.1f}/s {row['script_ms']:5.1f} ms/s, native {row['materialize']:4.1f}/s {row['materialize_ms']:5.1f} ms/s  "
+          f"browser shm {row['shm_surface_reads']:4.1f}/s {row['shm_surface_read_ms']:5.1f} ms/s cache {row['shm_surface_cache_hits']:4.1f}/s  "
           f"{row['app_mb']} MB",
           flush=True)
     return row

@@ -47,12 +47,18 @@ pub static SCRIPT_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static SCRIPT_US: AtomicU64 = AtomicU64::new(0);
 pub static MATERIALIZE: AtomicU64 = AtomicU64::new(0);
 pub static MATERIALIZE_US: AtomicU64 = AtomicU64::new(0);
+pub static SHM_SURFACE_READS: AtomicU64 = AtomicU64::new(0);
+pub static SHM_SURFACE_READ_US: AtomicU64 = AtomicU64::new(0);
+pub static SHM_SURFACE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub fn note_mods(m: &herdr_shell::metrics::RuntimeMetrics) {
     SCRIPT_RENDERS.store(m.script_renders(), Relaxed);
     SCRIPT_US.store(m.script_render_time().as_micros() as u64, Relaxed);
     MATERIALIZE.store(m.materializations(), Relaxed);
     MATERIALIZE_US.store(m.materialize_time().as_micros() as u64, Relaxed);
+    SHM_SURFACE_READS.store(m.shm_surface_reads(), Relaxed);
+    SHM_SURFACE_READ_US.store(m.shm_surface_read_time().as_micros() as u64, Relaxed);
+    SHM_SURFACE_CACHE_HITS.store(m.shm_surface_cache_hits(), Relaxed);
 }
 
 /// Adds the time until it's dropped to a counter.
@@ -77,20 +83,23 @@ pub fn start() {
     std::thread::spawn(move || {
         use std::io::Write;
         let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
-        let mut last = [0u64; 4];
+        let mut last = [0u64; 7];
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed)];
+            let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed), SHM_SURFACE_READS.load(Relaxed), SHM_SURFACE_READ_US.load(Relaxed), SHM_SURFACE_CACHE_HITS.load(Relaxed)];
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n.saturating_sub(l)).collect();
             last = now;
             let _ = writeln!(
                 f,
-                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{}}}"#,
+                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"shm_surface_reads":{},"shm_surface_read_ms":{},"shm_surface_cache_hits":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{}}}"#,
                 d[0],
                 d[1] as f64 / 1000.0,
                 d[2],
                 d[3] as f64 / 1000.0,
+                d[4],
+                d[5] as f64 / 1000.0,
+                d[6],
                 WINDOW.swap(0, Relaxed),
                 TERMINAL.swap(0, Relaxed),
                 GRID.swap(0, Relaxed),

@@ -1131,10 +1131,7 @@ fn respond_to_line(
 ) -> (RpcResponse, bool, bool) {
     match serde_json::from_str::<RpcRequest>(line) {
         Ok(req) => {
-            let active = !matches!(
-                req.method.as_str(),
-                "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
-            );
+            let active = rpc_is_active(&req.method, &req.params);
             let is_shutdown = req.method == "daemon.shutdown";
             (
                 handle_rpc(&req, engine, store, deltas, listener, pending),
@@ -1155,6 +1152,23 @@ fn respond_to_line(
     }
 }
 
+fn rpc_is_read_only(method: &str, params: &serde_json::Value) -> bool {
+    matches!(
+        method,
+        "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+    ) && !(method == "tab.list" && params["capture_demand"].as_bool() == Some(true))
+}
+
+fn rpc_is_active(method: &str, params: &serde_json::Value) -> bool {
+    if method == "tab.list" && params["capture_demand"].as_bool() == Some(true) {
+        return true;
+    }
+    !matches!(
+        method,
+        "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+    )
+}
+
 fn drain_pending_readonly(
     listener: &UnixListener,
     pending: &mut Vec<(UnixStream, String)>,
@@ -1170,12 +1184,7 @@ fn drain_pending_readonly(
             continue;
         };
         match serde_json::from_str::<RpcRequest>(&line) {
-            Ok(req)
-                if matches!(
-                    req.method.as_str(),
-                    "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
-                ) =>
-            {
+            Ok(req) if rpc_is_read_only(&req.method, &req.params) => {
                 let resp = handle_rpc(&req, engine, store, deltas, listener, pending);
                 write_resp(&mut stream, &resp);
             }
@@ -2016,6 +2025,19 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_browser_frame_demand_keeps_capture_rpc_active_only_when_requested() {
+        let no_demand = json!({});
+        let demand = json!({"capture_demand": true});
+
+        assert!(!rpc_is_active("tab.list", &no_demand));
+        assert!(rpc_is_active("tab.list", &demand));
+        assert!(!rpc_is_read_only("tab.list", &demand));
+        assert!(rpc_is_read_only("tab.list", &no_demand));
+        assert!(!rpc_is_active("page.poll_events", &no_demand));
+        assert!(rpc_is_active("tab.activate", &no_demand));
+    }
 
     #[test]
     fn agent_help_documents_structured_queries_and_target_locators() {

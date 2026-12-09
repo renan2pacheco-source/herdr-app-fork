@@ -1142,7 +1142,7 @@ fn materialize_component(
         | Component::VideoSurface(_)
         | Component::ShmSurface(_)
         | Component::Path { .. } => {
-            materialize_media_component(node, id, component, inherited, parts, window, cx)
+            materialize_media_component(runtime, node, id, component, inherited, parts, window, cx)
         }
         Component::Accordion(_)
         | Component::AccordionItem
@@ -1761,6 +1761,7 @@ fn materialize_overlay_component(
 
 #[inline(never)]
 fn materialize_media_component(
+    runtime: &Rc<ShellRuntime>,
     node: &SpecNode,
     id: SpecId,
     component: Component,
@@ -1875,7 +1876,7 @@ fn materialize_media_component(
         Component::ShmSurface(path) => {
             warn_unhonoured_a11y(&behavior, "shmSurface", &[]);
             let source = match (!checking())
-                .then(|| read_shm_render_image(&path))
+                .then(|| read_shm_render_image(&path, runtime.metrics()))
                 .flatten()
             {
                 Some(image) => gpui::ImageSource::Render(image),
@@ -4534,7 +4535,21 @@ struct ShmCacheEntry {
     image: Arc<gpui::RenderImage>,
 }
 
-fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
+fn read_shm_render_image(
+    path: &str,
+    metrics: &crate::metrics::Metrics,
+) -> Option<Arc<gpui::RenderImage>> {
+    let started = std::time::Instant::now();
+    let mut cache_hit = false;
+    let result = read_shm_render_image_inner(path, &mut cache_hit);
+    metrics.record_shm_surface_read(started.elapsed(), cache_hit);
+    result
+}
+
+fn read_shm_render_image_inner(
+    path: &str,
+    cache_hit: &mut bool,
+) -> Option<Arc<gpui::RenderImage>> {
     const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<(
@@ -4565,10 +4580,14 @@ fn read_shm_render_image(path: &str) -> Option<Arc<gpui::RenderImage>> {
     {
         #[cfg(unix)]
         if entry.ino == ino {
+            *cache_hit = true;
             return Some(Arc::clone(&entry.image));
         }
         #[cfg(not(unix))]
-        return Some(Arc::clone(&entry.image));
+        {
+            *cache_hit = true;
+            return Some(Arc::clone(&entry.image));
+        }
     }
 
     use std::io::Read as _;
