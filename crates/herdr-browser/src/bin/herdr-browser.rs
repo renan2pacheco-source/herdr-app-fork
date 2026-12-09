@@ -68,13 +68,18 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DaemonCmd>,
     },
-    /// Open URL in a tab (starts daemon automatically)
+    /// Open URL in a tab (starts daemon automatically); --wait waits for load before returning. On wait failure, the tab remains open.
     Open {
         url: String,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long)]
         show: bool,
+        /// Wait for the page's load state before returning; the tab remains open if waiting fails
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
     },
     /// List open tabs
     Tabs,
@@ -82,11 +87,16 @@ enum Cmd {
     Switch { tab_id: String },
     /// Close a tab
     Close { tab_id: String },
-    /// Navigate an existing tab
+    /// Navigate an existing tab; --wait waits for load before returning. On wait failure, navigation remains in effect.
     Goto {
         url: String,
         #[arg(long)]
         tab: Option<String>,
+        /// Wait for the page's load state before returning; navigation remains in effect if waiting fails
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
     },
     Back {
         #[arg(long)]
@@ -122,7 +132,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10000)]
         timeout_ms: u64,
     },
-    /// Accessibility/interactive snapshot with optional --delta diff
+    /// Accessibility/interactive snapshot with optional --delta diff and --json output
     Snapshot {
         #[arg(long)]
         tab: Option<String>,
@@ -140,6 +150,8 @@ enum Cmd {
         urls: bool,
         #[arg(long)]
         expect_url: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Read visible text from the page or an element
     Text {
@@ -472,7 +484,7 @@ fn main() -> Result<()> {
             print_agent_help();
             Ok(())
         }
-        Cmd::Open { url, profile, show } => {
+        Cmd::Open { url, profile, show, wait, timeout_ms } => {
             let norm = normalize_url(&url);
             let res = send_rpc(
                 "tab.create",
@@ -480,6 +492,10 @@ fn main() -> Result<()> {
             )?;
             if show {
                 show_browser_pane(&norm);
+            }
+            if wait {
+                let tab_id = res.get("id").and_then(|v| v.as_str()).context("tab.create response missing tab id")?;
+                wait_for_page(Some(tab_id), Some("load"), None, None, None, timeout_ms)?;
             }
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -499,8 +515,12 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Goto { url, tab } => {
+        Cmd::Goto { url, tab, wait, timeout_ms } => {
             let res = send_rpc("tab.goto", json!({ "tab_id": tab, "url": normalize_url(&url) }))?;
+            if wait {
+                let tab_id = res.get("tab_id").and_then(|v| v.as_str()).context("tab.goto response missing tab id")?;
+                wait_for_page(Some(tab_id), Some("load"), None, None, None, timeout_ms)?;
+            }
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -527,23 +547,11 @@ fn main() -> Result<()> {
                     "--load must be 'domcontentloaded' or 'load'"
                 );
             }
-            let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(5000));
-            let res = send_rpc_with_timeout(
-                "page.wait",
-                json!({
-                    "tab_id": tab,
-                    "load": load,
-                    "selector": selector,
-                    "text": text,
-                    "url": url,
-                    "timeout_ms": timeout_ms,
-                }),
-                rpc_timeout,
-            )?;
+            let res = wait_for_page(tab.as_deref(), load.as_deref(), selector.as_deref(), text.as_deref(), url.as_deref(), timeout_ms)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Snapshot { tab, interactive, delta, full, selector, depth, urls, expect_url } => {
+        Cmd::Snapshot { tab, interactive, delta, full, selector, depth, urls, expect_url, json } => {
             let res = send_rpc(
                 "page.snapshot",
                 json!({
@@ -552,11 +560,7 @@ fn main() -> Result<()> {
                     "expect_url": expect_url
                 }),
             )?;
-            if let Some(content) = res.get("content").and_then(|v| v.as_str()) {
-                println!("{content}");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
+            println!("{}", format_snapshot_output(&res, json));
             Ok(())
         }
         Cmd::Text { selector, tab, expect_url } => {
@@ -790,6 +794,48 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn format_snapshot_output(res: &serde_json::Value, json: bool) -> String {
+    if !json {
+        if let Some(content) = res.get("content").and_then(|v| v.as_str()) {
+            return content.to_owned();
+        }
+    }
+    serde_json::to_string_pretty(res).expect("serializing a JSON value cannot fail")
+}
+
+fn wait_params(
+    tab_id: Option<&str>,
+    load: Option<&str>,
+    selector: Option<&str>,
+    text: Option<&str>,
+    url: Option<&str>,
+    timeout_ms: u64,
+) -> serde_json::Value {
+    json!({
+        "tab_id": tab_id,
+        "load": load,
+        "selector": selector,
+        "text": text,
+        "url": url,
+        "timeout_ms": timeout_ms,
+    })
+}
+
+fn wait_for_page(
+    tab_id: Option<&str>,
+    load: Option<&str>,
+    selector: Option<&str>,
+    text: Option<&str>,
+    url: Option<&str>,
+    timeout_ms: u64,
+) -> Result<serde_json::Value> {
+    send_rpc_with_timeout(
+        "page.wait",
+        wait_params(tab_id, load, selector, text, url, timeout_ms),
+        Duration::from_millis(timeout_ms.saturating_add(5000)),
+    )
 }
 
 fn find_herdr_app_bin() -> Option<std::path::PathBuf> {
@@ -1449,6 +1495,8 @@ fn dispatch_rpc(
                 "title": val.get("title").cloned().unwrap_or(json!("")),
                 "content": content,
                 "refs_count": val.get("refs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                "refs": val.get("refs").cloned().unwrap_or(json!([])),
+                "lines": val.get("lines").cloned().unwrap_or(json!([])),
             }))
         }
         "page.text" => {
@@ -1879,6 +1927,60 @@ fn print_agent_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_text_output_prints_only_content() {
+        let res = json!({"content": "hello", "refs": [], "lines": []});
+        assert_eq!(format_snapshot_output(&res, false), "hello");
+    }
+
+    #[test]
+    fn snapshot_text_output_without_content_is_pretty_json() {
+        let res = json!({"refs": [], "lines": []});
+        assert_eq!(format_snapshot_output(&res, false), serde_json::to_string_pretty(&res).unwrap());
+    }
+
+    #[test]
+    fn snapshot_json_output_keeps_complete_object() {
+        let res = json!({"content": "hello", "refs": [{"id": "e1"}], "lines": ["hello"]});
+        let output = format_snapshot_output(&res, true);
+        assert_eq!(output, serde_json::to_string_pretty(&res).unwrap());
+        assert!(output.contains("\"refs\""));
+        assert!(output.contains("\"lines\""));
+    }
+
+    #[test]
+    fn wait_params_support_load_only() {
+        assert_eq!(
+            wait_params(Some("tab-1"), Some("load"), None, None, None, 10000),
+            json!({
+                "tab_id": "tab-1", "load": "load", "selector": null,
+                "text": null, "url": null, "timeout_ms": 10000
+            })
+        );
+    }
+
+    #[test]
+    fn wait_params_support_load_and_url() {
+        assert_eq!(
+            wait_params(Some("tab-1"), Some("load"), None, None, Some("/ready"), 2000),
+            json!({
+                "tab_id": "tab-1", "load": "load", "selector": null,
+                "text": null, "url": "/ready", "timeout_ms": 2000
+            })
+        );
+    }
+
+    #[test]
+    fn wait_params_without_criteria_match_existing_null_parameters() {
+        assert_eq!(
+            wait_params(None, None, None, None, None, 10000),
+            json!({
+                "tab_id": null, "load": null, "selector": null,
+                "text": null, "url": null, "timeout_ms": 10000
+            })
+        );
+    }
 
     #[test]
     fn normalize_url_handles_local_ipv6_zero_file_and_search() {

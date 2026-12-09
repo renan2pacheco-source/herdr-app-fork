@@ -74,6 +74,7 @@ export default class HerdrBrowser extends View {
     this.submenu = null; // "viewport" | "appearance" | null
     this.modal = null;   // "cookies" | "profiles" | "extensions" | "history" | "settings" | null
     this.findOpen = false;
+    this.findStatus = null;
     this.drawMode = false;
     this.strokes = [];
     this.activeStroke = null;
@@ -142,6 +143,9 @@ export default class HerdrBrowser extends View {
     this.scrollTimerScheduled = false;
     this.scrollInFlight = false;
     this.moveInFlight = false;
+    this.pendingMove = null;
+    this.viewportRetry = new Map();
+    this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
 
@@ -246,25 +250,34 @@ export default class HerdrBrowser extends View {
     ).catch(() => {});
   }
 
-  async sendMouseMove(pt, tabId) {
-    if (this.moveInFlight) return;
+  sendMouseMove(pt, tabId) {
     this.lastInteractionAt = Date.now();
+    this.pendingMove = { x: Math.round(pt.x), y: Math.round(pt.y), tabId };
+    if (this.moveInFlight) return;
     this.moveInFlight = true;
-    const x = Math.round(pt.x);
-    const y = Math.round(pt.y);
-    try {
-      await this.enqueueInput(() =>
-        this.fastRpc(
-          "page.mouse",
-          { tab_id: tabId, kind: "move", x, y, button: 0 },
-          ["mouse", "move", String(x), String(y), "--tab", tabId],
-        )
-      );
-    } catch {
-      // Ignore transient mouse move RPC errors
-    } finally {
-      this.moveInFlight = false;
-    }
+    return this._drainMove();
+  }
+
+  _drainMove() {
+    return this.enqueueInput(async () => {
+      const move = this.pendingMove;
+      this.pendingMove = null;
+      try {
+        if (move) {
+          await this.fastRpc(
+            "page.mouse",
+            { tab_id: move.tabId, kind: "move", x: move.x, y: move.y, button: 0 },
+            ["mouse", "move", String(move.x), String(move.y), "--tab", move.tabId],
+          ).catch(() => {});
+        }
+      } finally {
+        if (this.pendingMove) {
+          this._drainMove();
+        } else {
+          this.moveInFlight = false;
+        }
+      }
+    }).catch(() => {});
   }
 
   sendKey(kind, key, tabId, mods = 0) {
@@ -291,13 +304,13 @@ export default class HerdrBrowser extends View {
     }
     if (!this.scrollTimerScheduled && !this.scrollInFlight) {
       this.scrollTimerScheduled = true;
-      cx.timer.after(16, () => {
-        this.flushScroll().catch(() => {});
+      cx.timer.after(16, (cx) => {
+        this.flushScroll(cx).catch(() => {});
       });
     }
   }
 
-  async flushScroll() {
+  async flushScroll(cx) {
     this.scrollTimerScheduled = false;
     if (this.scrollInFlight || this.closed) return;
     while (this.scrollPending && !this.closed) {
@@ -316,6 +329,10 @@ export default class HerdrBrowser extends View {
       } finally {
         this.scrollInFlight = false;
       }
+    }
+    if (this.scrollPending && !this.scrollTimerScheduled && !this.closed) {
+      this.scrollTimerScheduled = true;
+      cx.timer.after(16, (cx) => this.flushScroll(cx).catch(() => {}));
     }
   }
 
@@ -375,13 +392,11 @@ export default class HerdrBrowser extends View {
         || Boolean(this.pendingDialog)
         || (Date.now() - this.lastInteractionAt < 1500)
       );
-      const frameSig = tab ? `${tab.id}|${tab.frame_seq ?? ""}|${tab.is_loading ? 1 : 0}` : "";
-      if (tab?.shm_path && !overlayOpen && visible && (frameSig !== this.lastFrameSig || (tab.frame_seq == null && active))) {
-        this.lastFrameSig = frameSig;
-        cx.notify();
-      }
       const heartbeat = this.pollTick % 63 === 0;
-      const checkTabs = visible && active ? this.pollTick % 25 === 0 : heartbeat;
+      const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
+      const checkTabs = visible && active
+        ? (hasBridge || this.pollTick % 25 === 0)
+        : heartbeat;
       const checkEvents = visible
         ? (this.pickingElement || Boolean(this.selectMenu) || Boolean(this.pendingDialog) || this.pollTick % 6 === 0)
         : heartbeat;
@@ -392,9 +407,19 @@ export default class HerdrBrowser extends View {
           if (checkTabs) {
             const list = await this.fastRpc("tab.list", {}, ["tabs"]);
             if (Array.isArray(list)) {
-              const sig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}|${t.frame_seq ?? ""}`).join(";");
-              if (sig !== this.lastTabsSig) {
-                this.lastTabsSig = sig;
+              const selected = list.find((t) => t.id === this.activeTabId) || list.find((t) => t.active) || list[0];
+              const nextFrameSig = selected
+                ? `${selected.id}|${selected.frame_seq ?? ""}|${selected.is_loading ? 1 : 0}`
+                : "";
+              if (nextFrameSig !== this.lastFrameSig) {
+                this.lastFrameSig = nextFrameSig;
+                const localSelected = this.tabs.find((t) => t.id === selected?.id);
+                if (localSelected) localSelected.frame_seq = selected.frame_seq;
+                cx.notify();
+              }
+              const metaSig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`).join(";");
+              if (metaSig !== this.lastTabsSig) {
+                this.lastTabsSig = metaSig;
                 this.tabs = list;
                 const serverActive = list.find((t) => t.active)?.id || null;
                 const tabChanged = Boolean(serverActive && serverActive !== this.lastServerActiveId);
@@ -491,9 +516,31 @@ export default class HerdrBrowser extends View {
     }
   }
 
-  switchTab(tabId, cx) {
+  activateTab(tabId, cx) {
+    const previousServerId = this.lastServerActiveId;
+    const seq = ++this.activateSeq;
     this.activeTabId = tabId;
-    this.lastServerActiveId = tabId;
+    this.lastViewportSync = "";
+    this.viewportRetry.clear();
+    cx.spawn(async (cx) => {
+      try {
+        await this.fastRpc("tab.activate", { tab_id: tabId }, ["switch", tabId]);
+        if (seq !== this.activateSeq) return;
+        this.lastServerActiveId = tabId;
+        this.error = null;
+      } catch (err) {
+        if (seq !== this.activateSeq) return;
+        this.activeTabId = previousServerId;
+        this.lastServerActiveId = previousServerId;
+        this.error = String(err);
+        this.syncUrlFromActive(cx, true);
+      }
+      cx.notify();
+    });
+  }
+
+  switchTab(tabId, cx) {
+    this.activateTab(tabId, cx);
     this.urlEditing = false;
     const nextTab = this.activeTab();
     if (nextTab && typeof nextTab.zoom === "number") {
@@ -502,7 +549,6 @@ export default class HerdrBrowser extends View {
     this.syncUrlFromActive(cx, true);
     this.syncViewportToPane(this.viewSize);
     cx.notify();
-    this.fastRpc("tab.activate", { tab_id: tabId }, ["switch", tabId]).catch(() => {});
   }
 
   navigate(url, cx) {
@@ -620,7 +666,8 @@ export default class HerdrBrowser extends View {
     cx.spawn(async (cx) => {
       const args = ["find", q, "--tab", tab.id];
       if (!forward) args.push("--prev");
-      await this.fastRpc("page.find", { tab_id: tab.id, query: q, forward }, args).catch(() => {});
+      const status = await this.fastRpc("page.find", { tab_id: tab.id, query: q, forward }, args).catch(() => null);
+      this.findStatus = status && typeof status.total_matches === "number" ? status : null;
       cx.notify();
     });
   }
@@ -658,12 +705,16 @@ export default class HerdrBrowser extends View {
     ) {
       return;
     }
+    const attempts = this.viewportRetry.get(key) || 0;
+    if (attempts >= 2) return;
+    this.viewportRetry.set(key, attempts + 1);
     this.lastViewportSync = key;
     this.fastRpc(
       "tab.viewport",
       { tab_id: tab.id, width: w, height: h, mobile: false, scale },
       ["viewport", String(w), String(h), "--scale", String(scale), "--tab", tab.id],
     ).then((updated) => {
+      this.viewportRetry.delete(key);
       if (updated && updated.id === tab.id) {
         tab.width = updated.width || w;
         tab.height = updated.height || h;
@@ -671,7 +722,9 @@ export default class HerdrBrowser extends View {
         if (updated.phys_height) tab.phys_height = updated.phys_height;
         tab.scale = updated.scale || scale;
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (this.lastViewportSync === key) this.lastViewportSync = "";
+    });
   }
 
   selectOption(opt, cx) {
@@ -784,6 +837,7 @@ export default class HerdrBrowser extends View {
   clearFind(cx) {
     const tab = this.activeTab();
     this.findOpen = false;
+    this.findStatus = null;
     if (tab) {
       this.fastRpc("page.find", { tab_id: tab.id, query: "", forward: true }, ["find", "", "--tab", tab.id]).catch(() => {});
     }
@@ -921,9 +975,9 @@ export default class HerdrBrowser extends View {
     this.modal = null;
     const existing = this.tabs.find((t) => t.profile_id === profileId);
     if (existing) {
-      this.activeTabId = existing.id;
-      this.syncUrlFromActive(cx);
-      cx.notify();
+      this.activateTab(existing.id, cx);
+      this.syncUrlFromActive(cx, true);
+      this.syncViewportToPane(this.viewSize);
     } else {
       this.newTab(cx);
     }
@@ -1384,6 +1438,13 @@ export default class HerdrBrowser extends View {
           .child(uiIcon("search", t.muted, 13))
           .child(div().w(240).h(26).px(8).rounded(6).bg(t.surface).border_1().border_color(t.input).flex().items_center()
             .child(Input.new(this.findInput).h_full().text_size(11.5)))
+          .child(this.findStatus
+            ? div().w(76).text_size(11)
+              .text_color(this.findStatus.total_matches === 0 ? t.blocked : t.muted)
+              .child(this.findStatus.total_matches === 0
+                ? "sem resultados"
+                : `${this.findStatus.active_match}/${this.findStatus.total_matches}`)
+            : div())
           .child(this.iconBtn("find-prev", "chevron-up", "Anterior", (_e, cx) => this.runFind(false, cx), t))
           .child(this.iconBtn("find-next", "chevron-down", "Próximo", (_e, cx) => this.runFind(true, cx), t))
           .child(this.iconBtn("find-close", "x", "Fechar busca", (_e, cx) => this.clearFind(cx), t))

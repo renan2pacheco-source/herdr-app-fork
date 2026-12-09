@@ -1184,6 +1184,34 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
   are Herdr's; duplicate with `mod.clone` before editing.
 
+### Browser for agents
+
+`herdr-browser` is a local Rust/WebKitGTK daemon with a CLI; the `herdr-browser`
+mod in Herdr uses the same daemon. A terminal agent can drive a page like this:
+
+```sh
+herdr-browser open https://example.com
+herdr-browser wait --load load
+herdr-browser snapshot --json
+herdr-browser click @e1
+herdr-browser wait --load load
+herdr-browser text # or console / network
+```
+
+`snapshot` normally prints only accessible text. `snapshot --json` prints the
+complete object: `url`, `title`, `content`, `refs_count`, structured `refs`
+(each with ref/role/tag/label/value/states/href/x/y), and `lines`. Refs such as
+`@eN` come from the latest snapshot and go stale after navigation or re-render;
+take a fresh snapshot before using them. Use `--tab <id>` to select a tab for
+actions. `--expect-url` checks a URL substring *before* the action; it does not
+wait. Errors are text on stderr with an exit code, not a uniform JSON envelope,
+so scripts must check the exit status. Use `-h`/`--help` or `agent-help` for the
+full reference; `open ... --show` opens/focuses the panel in Herdr. `open` and
+`goto` accept `--wait` (optionally with `--timeout-ms`) to return only after the
+page finishes loading; a timeout leaves the tab open. Preserve existing
+CLI/RPC names and formats when changing the contract: installed scripts depend
+on them.
+
 ### Orchestration runs
 
 The shipped `orchestrate` mod is available from the command palette as
