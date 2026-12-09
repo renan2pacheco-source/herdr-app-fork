@@ -1,10 +1,18 @@
 import { View, div, svg, videoSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { appHome, checking, exec, props, readTextFile, theme, writeTextFile } from "herdr";
+import { appHome, checking, exec, props, readTextFile, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { start as startVideo } from "android/video";
 
 const HEADER = 40;
 const PAD = 12;
+
+function activeSpaceId() {
+  return spaces().find((s) => s.active)?.id ?? "local";
+}
+
+function serialKey() {
+  return `panel.serial:${activeSpaceId()}`;
+}
 
 const ANDROID_KEY = {
   HOME: 3,
@@ -31,7 +39,8 @@ function uiIcon(name, color, size = 14) {
 
 export default class HerdrSim extends View {
   init(_props, cx) {
-    this.serial = props()?.serial ?? "";
+    this.serial = props()?.serial ?? shared(serialKey()) ?? "";
+    this.spaceKey = serialKey();
     this.devices = []; // [{ id, name, os, booted, avd }]
     this.picking = false;
     this.booting = new Set();
@@ -59,6 +68,18 @@ export default class HerdrSim extends View {
     // Reconecta quando o AVD boots depois de o mod ter sido iniciado.
     this.retry = cx.timer.every(3000, (timerCx) => {
       if (this.closed || this.picking) return;
+      const key = serialKey();
+      if (key !== this.spaceKey) {
+        this.spaceKey = key;
+        const wanted = shared(key) ?? "";
+        if (wanted !== this.serial) {
+          this.stop(timerCx);
+          this.serial = wanted;
+          if (wanted) this.start(timerCx);
+        }
+        timerCx.notify();
+        return;
+      }
       if (this.status === "disconnected" && this.serial && !this.serial.startsWith("avd:")) {
         this.start(timerCx);
       } else if (this.status === "idle") {
@@ -186,12 +207,14 @@ export default class HerdrSim extends View {
     }
     this.stop(cx);
     this.serial = device.id;
+    setShared(serialKey(), this.serial);
     this.start(cx);
   }
 
   bootAvd(device, cx) {
     if (!device?.avd || this.booting.has(device.id) || this.stopping.has(device.id)) return;
     this.serial = device.id;
+    setShared(serialKey(), this.serial);
     this.booting.add(device.id);
     this.error = null;
     cx.notify();
@@ -211,8 +234,9 @@ export default class HerdrSim extends View {
         this.devices = await this.fetchDevices();
         if (this.closed) return;
         if (serial) {
-          if (this.serial === device.id) {
+          if (this.serial === device.id || this.serial.startsWith("avd:")) {
             this.serial = serial;
+            setShared(serialKey(), this.serial);
             this.start(cx);
             return;
           }
@@ -313,6 +337,7 @@ export default class HerdrSim extends View {
             || this.devices.find((d) => d.id === serial)
             || this.devices[0];
           this.serial = next ? next.id : "";
+          setShared(serialKey(), this.serial);
         }
       } catch (e) {
         this.stopping.delete(serial);
