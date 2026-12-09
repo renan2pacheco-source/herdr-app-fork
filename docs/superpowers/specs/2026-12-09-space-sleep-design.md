@@ -12,7 +12,7 @@ Reduzir recursos encerrando os processos de um workspace ao colocá-lo para dorm
 ## Requisitos
 
 - Dormir continua encerrando os processos via `space.close`.
-- Acordar recria a primeira pane de cada aba e as panes adicionais por splits; agentes com comando de retomada continuam usando os comandos já definidos.
+- Acordar recria a primeira pane de cada aba e as panes adicionais por splits; retoma Claude, Codex, OpenCode, Cursor Agent, Command Code e Mistral Vibe com seus comandos CLI de continuação.
 - Não apagar o snapshot se a recriação do workspace não ocorreu.
 - Se uma restauração parcial expirar, a próxima tentativa continua no mesmo workspace e não repete comandos já enfileirados.
 - Sidebar e menu contextual devem produzir o mesmo snapshot e comportamento.

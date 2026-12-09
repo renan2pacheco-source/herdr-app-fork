@@ -14,7 +14,7 @@
 
 - Sleep ends processes through `space.close`.
 - Do not change core API or add dependencies.
-- Resume only with already-supported CLI continuation commands.
+- Use each installed agent CLI's documented continuation command: Claude, Codex, OpenCode, Cursor Agent, Command Code and Mistral Vibe.
 
 ## Review Focus
 
