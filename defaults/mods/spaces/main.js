@@ -69,7 +69,7 @@ function sleepSpace(spaceId) {
     tabs,
   };
   setShared(SLEEPING_KEY, [snap, ...getSleepingSpaces()].slice(0, 50));
-  run("space.close", { id: space.id });
+  run("space.close", { id: space.id, confirmed: true });
   return true;
 }
 

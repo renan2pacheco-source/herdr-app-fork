@@ -5,6 +5,9 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace(/^import .*;\n/gm, "")
   .replace("export default class Spaces", "class Spaces")
   .replace(/^export /gm, "");
+const menuSource = await readFile(new URL("../defaults/mods/menu/main.js", import.meta.url), "utf8");
+const menuSleepSource = menuSource.match(/function sleepSpace\(spaceId\) \{[\s\S]*?\n\}/)?.[0];
+if (!menuSleepSource) throw new Error("Could not locate menu sleepSpace");
 
 function setup(options: { delay?: number; publish?: boolean } = {}) {
   const store = new Map<string, unknown>();
@@ -118,7 +121,7 @@ function setup(options: { delay?: number; publish?: boolean } = {}) {
 test("sleepSpace saves snapshot and closes space, wakeSpace restores it", async () => {
   const h = setup();
   expect(h.sleepSpace("sp-1")).toBe(true);
-  expect(h.calls).toContainEqual({ name: "space.close", args: { id: "sp-1" } });
+  expect(h.calls).toContainEqual({ name: "space.close", args: { id: "sp-1", confirmed: true } });
 
   const sleeping = h.getSleepingSpaces();
   expect(sleeping).toHaveLength(1);
@@ -132,6 +135,24 @@ test("sleepSpace saves snapshot and closes space, wakeSpace restores it", async 
   expect(h.calls.some((c: any) => c.name === "tab.new" && c.args.space === "sp-new" && c.args.folder === "/tmp/api/pkg")).toBe(true);
   expect(h.store.get("space.colors")["sp-new"]).toBe("ansi4");
   expect(h.getSleepingSpaces()).toHaveLength(0);
+});
+
+test("context-menu sleep closes the space with confirmation", () => {
+  const calls: any[] = [];
+  const space = { id: "sp-menu", name: "menu", tabs: [{ id: "t-menu", named: false, name: "1" }] };
+  const menuSleep = new Function(
+    "spaces", "panes", "shared", "setShared", "run", "place",
+    `${menuSleepSource}; return sleepSpace;`,
+  )(
+    () => [space],
+    () => [{ tab: "t-menu", cwd: "/tmp/menu", program: { key: "zsh" } }],
+    () => ({}),
+    () => {},
+    (name: string, args: any) => calls.push({ name, args }),
+    () => "/tmp/menu",
+  );
+  menuSleep("sp-menu");
+  expect(calls).toContainEqual({ name: "space.close", args: { id: "sp-menu", confirmed: true } });
 });
 
 test("wakeSpace restores each extra pane name after publication", async () => {

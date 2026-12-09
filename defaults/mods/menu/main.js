@@ -45,7 +45,7 @@ function sleepSpace(spaceId) {
     tabs,
   };
   setShared("spaces.sleeping", [snap, ...prev].slice(0, 50));
-  run("space.close", { id: space.id });
+  run("space.close", { id: space.id, confirmed: true });
 }
 
 // Where a space is now: its first terminal's live folder, else where it was made.
