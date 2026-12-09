@@ -56,6 +56,15 @@ export default class HerdrSim extends View {
 
     if (checking()) return;
     this.refreshDevices(true, cx);
+    // Reconecta quando o AVD boots depois de o mod ter sido iniciado.
+    this.retry = cx.timer.every(3000, (timerCx) => {
+      if (this.closed || this.picking) return;
+      if (this.status === "disconnected" && this.serial && !this.serial.startsWith("avd:")) {
+        this.start(timerCx);
+      } else if (this.status === "idle") {
+        this.refreshDevices(true, timerCx);
+      }
+    });
   }
 
   async runAndroidCli(args, options) {
@@ -140,6 +149,11 @@ export default class HerdrSim extends View {
       const list = await this.fetchDevices();
       if (this.closed) return;
       this.devices = list;
+      if (this.serial.startsWith("avd:")) {
+        const name = this.serial.slice(4);
+        const booted = list.find((d) => d.booted && (d.avd === name || d.name === name));
+        if (booted) this.serial = booted.id;
+      }
       if (!this.serial && list.length > 0) {
         const firstBooted = list.find((d) => d.booted) ?? list[0];
         this.serial = firstBooted.id;
@@ -438,6 +452,7 @@ export default class HerdrSim extends View {
 
   async close() {
     this.closed = true;
+    this.retry?.cancel();
     this.generation++;
     this.session?.stop();
     this.session = null;
