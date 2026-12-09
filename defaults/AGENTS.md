@@ -1212,6 +1212,20 @@ page finishes loading; a timeout leaves the tab open. Preserve existing
 CLI/RPC names and formats when changing the contract: installed scripts depend
 on them.
 
+`query <target> [--attr NAME]... [--prop NAME]... [--all] [--text] [--index N] [--tab ID] [--expect-url SUBSTR]`
+returns JSON with `matches` containing `tag`, `role`, `attrs`, `props`, `text`,
+and `count`. `target` accepts CSS, `@eN` from the latest snapshot, or
+`role=NAME`, `label=TEXT`, and `text=TEXT` locators; use `--index N` (0-based)
+to choose an occurrence. The same locators work with `click`, `fill`, `type`,
+`select`, `check`, `uncheck`, `hover`, `focus`, and `text --selector`.
+The same reference is available via `herdr-browser agent-help` and
+`herdr-app --skill` for agents inside the app.
+
+```sh
+herdr-browser query "role=button" --text --all
+herdr-browser click "text=Enviar" --index 0
+```
+
 ### Orchestration runs
 
 The shipped `orchestrate` mod is available from the command palette as

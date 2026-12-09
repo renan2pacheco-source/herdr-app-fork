@@ -7,9 +7,9 @@ use herdr_browser::ipc::{
     RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
 };
 use herdr_browser::scripts::{
-    A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_click_js,
-    action_fill_js, action_focus_js, action_hover_js, action_read_text_js, action_select_js,
-    action_type_js, wait_selector_js, wait_text_js,
+    A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_fill_js_indexed,
+    action_focus_js, action_hover_js, action_read_text_js,
+    action_select_js, action_type_js, query_js, with_target_index, wait_selector_js, wait_text_js,
 };
 use herdr_browser::storage::{BrowserSettings, BrowserStore, UserExtension, default_state_dir};
 use herdr_browser::vault::{find_credentials, save_credential};
@@ -157,6 +157,25 @@ enum Cmd {
     Text {
         #[arg(long)]
         selector: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long)]
+        tab: Option<String>,
+        #[arg(long)]
+        expect_url: Option<String>,
+    },
+    Query {
+        target: String,
+        #[arg(long = "attr")]
+        attrs: Vec<String>,
+        #[arg(long = "prop")]
+        props: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        text: bool,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -165,6 +184,8 @@ enum Cmd {
     /// Click an element by @eN ref or CSS selector
     Click {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -173,6 +194,8 @@ enum Cmd {
     /// Fill an input by @eN ref or CSS selector
     Fill {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         value: Option<String>,
         #[arg(long)]
@@ -185,6 +208,8 @@ enum Cmd {
     /// Type text key-by-key into an element by @eN ref or CSS selector
     Type {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         text: Option<String>,
         #[arg(long)]
         value: Option<String>,
@@ -198,6 +223,8 @@ enum Cmd {
     /// Select an option in a <select> element by value or visible label
     Select {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         value: Option<String>,
         #[arg(long = "value")]
         value_flag: Option<String>,
@@ -221,6 +248,8 @@ enum Cmd {
     /// Check a checkbox, radio, or ARIA switch/checkbox
     Check {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -229,6 +258,8 @@ enum Cmd {
     /// Uncheck a checkbox or ARIA switch/checkbox
     Uncheck {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -237,6 +268,8 @@ enum Cmd {
     /// Hover over an element by @eN ref or CSS selector
     Hover {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -245,6 +278,8 @@ enum Cmd {
     /// Focus an element by @eN ref or CSS selector
     Focus {
         target: String,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         tab: Option<String>,
         #[arg(long)]
@@ -563,34 +598,41 @@ fn main() -> Result<()> {
             println!("{}", format_snapshot_output(&res, json));
             Ok(())
         }
-        Cmd::Text { selector, tab, expect_url } => {
+        Cmd::Text { selector, index, tab, expect_url } => {
             let res = send_rpc(
                 "page.text",
-                json!({ "tab_id": tab, "selector": selector, "expect_url": expect_url }),
+                json!({ "tab_id": tab, "selector": selector, "index": index, "expect_url": expect_url }),
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Click { target, tab, expect_url } => {
-            let res = send_rpc("page.click", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+        Cmd::Query { target, attrs, props, all, text, index, tab, expect_url } => {
+            let res = send_rpc("page.query", query_params(tab, target, attrs, props, all, text, index, expect_url))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Fill { target, value, value_stdin, tab, expect_url } => {
+        Cmd::Click { target, index, tab, expect_url } => {
+            let res = send_rpc("page.click", target_params(tab, target, index, expect_url))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Fill { target, index, value, value_stdin, tab, expect_url } => {
             let text = read_text_arg(None, value, value_stdin)?;
-            let res = send_rpc("page.fill", json!({ "tab_id": tab, "target": target, "value": text, "expect_url": expect_url }))?;
+            let mut params = target_params(tab, target, index, expect_url);
+            params["value"] = json!(text);
+            let res = send_rpc("page.fill", params)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Type { target, text, value, value_stdin, tab, expect_url } => {
+        Cmd::Type { target, index, text, value, value_stdin, tab, expect_url } => {
             let input = read_text_arg(text, value, value_stdin)?;
-            let res = send_rpc("page.type", json!({ "tab_id": tab, "target": target, "value": input, "expect_url": expect_url }))?;
+            let res = send_rpc("page.type", json!({ "tab_id": tab, "target": target, "index": index, "value": input, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Select { target, value, value_flag, tab, expect_url } => {
+        Cmd::Select { target, index, value, value_flag, tab, expect_url } => {
             let val = value.or(value_flag).context("option value required")?;
-            let res = send_rpc("page.select", json!({ "tab_id": tab, "target": target, "value": val, "expect_url": expect_url }))?;
+            let res = send_rpc("page.select", json!({ "tab_id": tab, "target": target, "index": index, "value": val, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -607,23 +649,23 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Check { target, tab, expect_url } => {
-            let res = send_rpc("page.check", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+        Cmd::Check { target, index, tab, expect_url } => {
+            let res = send_rpc("page.check", json!({ "tab_id": tab, "target": target, "index": index, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Uncheck { target, tab, expect_url } => {
-            let res = send_rpc("page.uncheck", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+        Cmd::Uncheck { target, index, tab, expect_url } => {
+            let res = send_rpc("page.uncheck", json!({ "tab_id": tab, "target": target, "index": index, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Hover { target, tab, expect_url } => {
-            let res = send_rpc("page.hover", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+        Cmd::Hover { target, index, tab, expect_url } => {
+            let res = send_rpc("page.hover", json!({ "tab_id": tab, "target": target, "index": index, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Focus { target, tab, expect_url } => {
-            let res = send_rpc("page.focus", json!({ "tab_id": tab, "target": target, "expect_url": expect_url }))?;
+        Cmd::Focus { target, index, tab, expect_url } => {
+            let res = send_rpc("page.focus", json!({ "tab_id": tab, "target": target, "index": index, "expect_url": expect_url }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -821,6 +863,22 @@ fn wait_params(
         "url": url,
         "timeout_ms": timeout_ms,
     })
+}
+
+fn query_params(
+    tab: Option<String>, target: String, attrs: Vec<String>, props: Vec<String>,
+    all: bool, text: bool, index: usize, expect_url: Option<String>,
+) -> serde_json::Value {
+    json!({"tab_id":tab,"target":target,"attrs":attrs,"props":props,"all":all,"text":text,"index":index,"expect_url":expect_url})
+}
+
+fn target_params(
+    tab: Option<String>,
+    target: String,
+    index: usize,
+    expect_url: Option<String>,
+) -> serde_json::Value {
+    json!({"tab_id":tab,"target":target,"index":index,"expect_url":expect_url})
 }
 
 fn wait_for_page(
@@ -1503,7 +1561,11 @@ fn dispatch_rpc(
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let selector = p.get("selector").and_then(|v| v.as_str());
-            let expr = action_read_text_js(selector)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = match selector {
+                Some(target) => with_target_index(action_read_text_js(Some(target))?, target, index)?,
+                None => action_read_text_js(None)?,
+            };
             let res = engine.eval_js(&tab_id, &expr)?;
             let text = res.get("value").cloned().unwrap_or(json!(""));
             let tab = engine.list_tabs().into_iter().find(|t| t.id == tab_id);
@@ -1513,11 +1575,24 @@ fn dispatch_rpc(
                 "text": text,
             }))
         }
+        "page.query" => {
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
+            let strings = |key: &str| -> Vec<String> {
+                p.get(key).and_then(|v| v.as_array()).into_iter().flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned)).collect()
+            };
+            let expr = query_js(target, &strings("attrs"), &strings("props"), p.get("all").and_then(|v| v.as_bool()).unwrap_or(false), p.get("text").and_then(|v| v.as_bool()).unwrap_or(false), p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize)?;
+            let res = engine.eval_js(&tab_id, &expr)?;
+            Ok(res.get("value").cloned().unwrap_or(res))
+        }
         "page.click" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let expr = action_click_js(target)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = herdr_browser::scripts::action_click_js_indexed(target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.fill" => {
@@ -1525,7 +1600,8 @@ fn dispatch_rpc(
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let expr = action_fill_js(target, value)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = action_fill_js_indexed(target, value, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.type" => {
@@ -1533,7 +1609,8 @@ fn dispatch_rpc(
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            let expr = action_type_js(target, value)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_type_js(target, value)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.select" => {
@@ -1541,35 +1618,40 @@ fn dispatch_rpc(
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let value = p.get("value").and_then(|v| v.as_str()).context("value required")?;
-            let expr = action_select_js(target, value)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_select_js(target, value)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.check" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let expr = action_check_js(target, true)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_check_js(target, true)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.uncheck" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let expr = action_check_js(target, false)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_check_js(target, false)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.hover" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let expr = action_hover_js(target)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_hover_js(target)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.focus" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
-            let expr = action_focus_js(target)?;
+            let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let expr = with_target_index(action_focus_js(target)?, target, index)?;
             engine.eval_js(&tab_id, &expr)
         }
         "page.dialog_accept" => {
@@ -1907,26 +1989,41 @@ fn dispatch_rpc(
 }
 
 fn print_agent_help() {
-    println!(
+    println!("{}", agent_help_text());
+}
+
+fn agent_help_text() -> &'static str {
+    concat!(
         "herdr-browser (Rust + WebKitGTK, zero Chromium)\n\
          Commands:\n\
-         \x20 open <url> [--profile <id>] [--show]\n\
-         \x20 tabs | switch <tab_id> | close <tab_id> | goto <url> | back | forward | reload [--hard] | stop\n\
+         \x20 open <url> [--profile <id>] [--show] [--wait]\n\
+         \x20 tabs | switch <tab_id> | close <tab_id> | goto <url> [--wait] | back | forward | reload [--hard] | stop\n\
          \x20 wait [--tab <id>] [--load domcontentloaded|load] [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>]\n\
-         \x20 snapshot [--interactive] [--delta] [--full] [--selector <css>] [--depth <n>] [--urls] [--expect-url <substr>]\n\
-         \x20 text [--selector <css|@eN>] [--expect-url <substr>]\n\
-         \x20 click <@eN|css> | fill <@eN|css> [--value <v> | --value-stdin] | type <@eN|css> [<text> | --value <v> | --value-stdin]\n\
-         \x20 select <@eN|css> <value> | check <@eN|css> | uncheck <@eN|css> | hover <@eN|css> | focus <@eN|css>\n\
+         \x20 snapshot [--interactive] [--delta] [--full] [--selector <target>] [--depth <n>] [--urls] [--expect-url <substr>]\n\
+         \x20 snapshot --json returns structured refs/lines\n\
+         \x20 text [--selector <target>] [--index <n>] [--expect-url <substr>]\n\
+         \x20 query <target> [--attr <name>]... [--prop <name>]... [--all] [--text] [--index <n>]\n\
+         \x20 click <target> [--index <n>] | fill <target> [--index <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
+         \x20 select <target> <value> [--index <n>] | check <target> [--index <n>] | uncheck <target> [--index <n>] | hover <target> [--index <n>] | focus <target> [--index <n>]\n\
+         \x20 Targets accept CSS, @eN, role=NAME, label=TEXT, or text=TEXT; --index is 0-based.\n\
          \x20 dialog accept [--text <v>] | dialog dismiss\n\
          \x20 eval <js> | console [--clear] | network [--clear] | screenshot <path.png> | find <query> [--prev]\n\
          \x20 zoom <level> | viewport <w> <h> [--scale <s>] [--mobile] | devtools | pick | events\n\
          \x20 Note: page actions support --tab <id> and --expect-url <substr>."
-    );
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_help_documents_structured_queries_and_target_locators() {
+        let help = agent_help_text();
+        for expected in ["query", "--index", "role=NAME", "snapshot --json"] {
+            assert!(help.contains(expected), "agent help should contain {expected}");
+        }
+    }
 
     #[test]
     fn snapshot_text_output_prints_only_content() {
@@ -1957,6 +2054,22 @@ mod tests {
                 "tab_id": "tab-1", "load": "load", "selector": null,
                 "text": null, "url": null, "timeout_ms": 10000
             })
+        );
+    }
+
+    #[test]
+    fn query_params_preserve_requested_options() {
+        assert_eq!(
+            query_params(Some("tab-2".into()), "text=save".into(), vec!["title".into()], vec!["value".into()], true, true, 3, Some("/account".into())),
+            json!({"tab_id":"tab-2","target":"text=save","attrs":["title"],"props":["value"],"all":true,"text":true,"index":3,"expect_url":"/account"})
+        );
+    }
+
+    #[test]
+    fn target_params_send_action_index() {
+        assert_eq!(
+            target_params(Some("tab".into()), "text=Send".into(), 2, Some("/form".into())),
+            json!({"tab_id":"tab","target":"text=Send","index":2,"expect_url":"/form"})
         );
     }
 

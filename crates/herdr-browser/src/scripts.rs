@@ -266,7 +266,7 @@ pub const A11Y_SNAPSHOT_JS: &str = r#"
 "#;
 
 const RESOLVE_TARGET_JS: &str = r#"
-const resolveTarget = (target) => {
+const resolveTarget = (target, index = 0) => {
   if (typeof target !== 'string' || !target.length) {
     throw new Error('browser_invalid_target: empty target');
   }
@@ -277,19 +277,51 @@ const resolveTarget = (target) => {
     }
     return el;
   }
-  const findInRoot = (root) => {
-    const hit = root.querySelector?.(target);
-    if (hit) return hit;
+  const locator = /^(role|label|text)=(.*)$/is.exec(target);
+  if (locator) {
+    const [, kind, raw] = locator;
+    const needle = raw.trim().toLocaleLowerCase();
+    if (!needle) throw new Error('browser_invalid_target: empty target');
+    const all = [];
+    const semantic = { button:['button'], link:['a[href]'], textbox:['input:not([type="button"]):not([type="checkbox"]):not([type="radio"])','textarea','[contenteditable="true"]'], checkbox:['input[type="checkbox"]'], radio:['input[type="radio"]'], combobox:['select','input'], heading:['h1','h2','h3','h4','h5','h6'] };
+    const visible = (el) => { const w = el.ownerDocument?.defaultView || window; const s = w.getComputedStyle(el), r = el.getBoundingClientRect(); return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && r.width > 0 && r.height > 0; };
+    const label = (el) => {
+      const parts = [el.getAttribute('aria-label'), el.getAttribute('title')];
+      const ids = el.getAttribute('aria-labelledby');
+      if (ids) for (const id of ids.split(/\s+/)) { const l = el.ownerDocument.getElementById(id); if (l) parts.push(l.innerText || l.textContent); }
+      if (el.labels) for (const l of el.labels) parts.push(l.innerText || l.textContent);
+      return parts.filter(Boolean).join(' ').toLocaleLowerCase();
+    };
+    const walk = (root) => {
+      for (const el of root.querySelectorAll?.('*') || []) {
+        const role = (el.getAttribute('role') || '').toLocaleLowerCase();
+        const match = kind.toLowerCase() === 'role'
+          ? (role === needle || (semantic[needle] || []).some(s => el.matches(s)))
+          : kind.toLowerCase() === 'label' ? label(el).includes(needle)
+          : String(el.innerText || el.textContent || el.value || '').toLocaleLowerCase().includes(needle);
+        if (match && visible(el)) all.push(el);
+        if (el.shadowRoot) walk(el.shadowRoot);
+        if (el.tagName === 'IFRAME') try { if (el.contentDocument) walk(el.contentDocument); } catch (_) {}
+      }
+    };
+    walk(document);
+    const hit = all[index];
+    if (!hit || !hit.isConnected) throw new Error('browser_element_not_found: ' + target);
+    return hit;
+  }
+  const findInRoot = (root, found) => {
+    const hits = root.querySelectorAll ? root.querySelectorAll(target) : [];
+    for (const hit of hits) { found.push(hit); if (found.length > index) return found[index]; }
     const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
     for (const node of all) {
       if (node.shadowRoot) {
-        const sub = findInRoot(node.shadowRoot);
+        const sub = findInRoot(node.shadowRoot, found);
         if (sub) return sub;
       }
       if (node.tagName === 'IFRAME') {
         try {
           if (node.contentDocument) {
-            const sub = findInRoot(node.contentDocument);
+            const sub = findInRoot(node.contentDocument, found);
             if (sub) return sub;
           }
         } catch (_) {}
@@ -297,7 +329,7 @@ const resolveTarget = (target) => {
     }
     return null;
   };
-  const el = findInRoot(document);
+  const el = findInRoot(document, []);
   if (!el || !el.isConnected) {
     throw new Error('browser_element_not_found: ' + target);
   }
@@ -305,18 +337,57 @@ const resolveTarget = (target) => {
 };
 "#;
 
+pub fn with_target_index(script: String, target: &str, index: usize) -> Result<String> {
+    let target = serde_json::to_string(target)?;
+    Ok(script.replace(
+        &format!("resolveTarget({target})"),
+        &format!("resolveTarget({target}, {index})"),
+    ))
+}
+
+pub fn query_js(
+    target: &str,
+    attrs: &[String],
+    props: &[String],
+    all: bool,
+    text: bool,
+    index: usize,
+) -> Result<String> {
+    let t = serde_json::to_string(target)?;
+    let a = serde_json::to_string(attrs)?;
+    let p = serde_json::to_string(props)?;
+    Ok(format!(
+        r#"(() => {{ {RESOLVE_TARGET_JS}
+const target={t}, attrs={a}, props={p}, all={all}, includeText={text}, index={index};
+const resolve=(i)=>{{try{{return resolveTarget(target,i);}}catch(e){{const message=String(e); if(message.includes('browser_element_not_found')||message.includes('browser_stale_ref'))throw e; throw new Error('browser_query_target: '+message);}}}};
+const first=all?null:resolve(index);
+const clean=(v)=>{{ if(v===null||v===undefined)return null; try{{return JSON.parse(JSON.stringify(v))}}catch(_){{return String(v)}} }};
+const read=(el,i)=>{{ try{{const at={{}}, pr={{}}; for(const n of attrs)at[n]=el.getAttribute(n); for(const n of props){{pr[n]=el.type==='password'&&n==='value'?'':clean(el[n]);}} const out={{index:i,tag:el.tagName.toLowerCase(),role:el.getAttribute('role'),attrs:at,props:pr}}; if(!out.role)delete out.role; if(includeText)out.text=String(el.innerText||el.textContent||'').slice(0,2000); return out;}}catch(e){{throw new Error('browser_query_read: '+String(e));}} }};
+const els=[]; if(all){{ for(let i=0;i<200;i++){{ try{{els.push(resolve(i));}}catch(e){{if(String(e).includes('browser_element_not_found'))break;throw e;}} }} }} else els.push(first);
+return {{url:location.href,title:document.title,matches:els.map((el,i)=>read(el,all?i:index)),count:els.length}};
+}})()"#
+    ))
+}
+
 pub fn action_click_js(target: &str) -> Result<String> {
+    action_click_js_indexed(target, 0)
+}
+
+pub fn action_click_js_indexed(target: &str, index: usize) -> Result<String> {
     let t_json = serde_json::to_string(target)?;
     Ok(format!(
-        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); const r = el.getBoundingClientRect(); const cx = Math.round(r.left + r.width / 2); const cy = Math.round(r.top + r.height / 2); const doc = el.ownerDocument || document; const win = doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy, button: 0, buttons: 1 }}; if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerover', common)); el.dispatchEvent(new win.PointerEvent('pointerenter', {{ ...common, bubbles: false }})); }} el.dispatchEvent(new win.MouseEvent('mouseover', common)); el.dispatchEvent(new win.MouseEvent('mouseenter', {{ ...common, bubbles: false }})); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerdown', common)); }} el.dispatchEvent(new win.MouseEvent('mousedown', common)); el.focus?.(); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerup', {{ ...common, buttons: 0 }})); }} el.dispatchEvent(new win.MouseEvent('mouseup', {{ ...common, buttons: 0 }})); el.click(); return {{ ok: true, tag: el.tagName.toLowerCase(), x: cx, y: cy }}; }})()"
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}, {index}); el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); const r = el.getBoundingClientRect(); const cx = Math.round(r.left + r.width / 2); const cy = Math.round(r.top + r.height / 2); const doc = el.ownerDocument || document; const win = doc.defaultView || window; const common = {{ bubbles: true, cancelable: true, view: win, clientX: cx, clientY: cy, button: 0, buttons: 1 }}; if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerover', common)); el.dispatchEvent(new win.PointerEvent('pointerenter', {{ ...common, bubbles: false }})); }} el.dispatchEvent(new win.MouseEvent('mouseover', common)); el.dispatchEvent(new win.MouseEvent('mouseenter', {{ ...common, bubbles: false }})); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerdown', common)); }} el.dispatchEvent(new win.MouseEvent('mousedown', common)); el.focus?.(); if (typeof win.PointerEvent === 'function') {{ el.dispatchEvent(new win.PointerEvent('pointerup', {{ ...common, buttons: 0 }})); }} el.dispatchEvent(new win.MouseEvent('mouseup', {{ ...common, buttons: 0 }})); el.click(); return {{ ok: true, tag: el.tagName.toLowerCase(), x: cx, y: cy }}; }})()"
     ))
 }
 
 pub fn action_fill_js(target: &str, value: &str) -> Result<String> {
+    action_fill_js_indexed(target, value, 0)
+}
+pub fn action_fill_js_indexed(target: &str, value: &str, index: usize) -> Result<String> {
     let t_json = serde_json::to_string(target)?;
     let v_json = serde_json::to_string(value)?;
     Ok(format!(
-        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}); const value = {v_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); if (el.isContentEditable) {{ const sel = win.getSelection?.(); const range = doc.createRange(); range.selectNodeContents(el); sel?.removeAllRanges(); sel?.addRange(range); el.dispatchEvent(new win.InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertReplacementText', data: value }})); el.textContent = value; el.dispatchEvent(new win.InputEvent('input', {{ bubbles: true, inputType: 'insertReplacementText', data: value }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.textContent }}; }} const proto = el instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : el instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype : Object.getPrototypeOf(el); const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null; const prev = el.value; if (desc && desc.set) {{ desc.set.call(el, value); }} else {{ el.value = value; }} if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{ el._valueTracker.setValue(prev === value ? '' : String(prev ?? '')); }} el.dispatchEvent(new win.Event('input', {{ bubbles: true }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.value }}; }})()"
+        "(() => {{ {RESOLVE_TARGET_JS} const el = resolveTarget({t_json}, {index}); const value = {v_json}; const doc = el.ownerDocument || document; const win = doc.defaultView || window; el.scrollIntoView({{ block: 'center', inline: 'nearest' }}); el.focus?.(); if (el.isContentEditable) {{ const sel = win.getSelection?.(); const range = doc.createRange(); range.selectNodeContents(el); sel?.removeAllRanges(); sel?.addRange(range); el.dispatchEvent(new win.InputEvent('beforeinput', {{ bubbles: true, cancelable: true, inputType: 'insertReplacementText', data: value }})); el.textContent = value; el.dispatchEvent(new win.InputEvent('input', {{ bubbles: true, inputType: 'insertReplacementText', data: value }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.textContent }}; }} const proto = el instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : el instanceof win.HTMLInputElement ? win.HTMLInputElement.prototype : Object.getPrototypeOf(el); const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null; const prev = el.value; if (desc && desc.set) {{ desc.set.call(el, value); }} else {{ el.value = value; }} if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {{ el._valueTracker.setValue(prev === value ? '' : String(prev ?? '')); }} el.dispatchEvent(new win.Event('input', {{ bubbles: true }})); el.dispatchEvent(new win.Event('change', {{ bubbles: true }})); return {{ ok: true, tag: el.tagName.toLowerCase(), value: el.value }}; }})()"
     ))
 }
 
@@ -612,6 +683,42 @@ mod tests {
         assert!(fill_js.contains("HTMLTextAreaElement.prototype"));
         assert!(fill_js.contains("isContentEditable"));
         assert!(fill_js.contains("_valueTracker"));
+    }
+
+    #[test]
+    fn query_script_requests_fields_limits_text_and_masks_password() {
+        let js = query_js("role=button", &["title".into()], &["value".into()], true, true, 2).unwrap();
+        for needle in ["title", "value", "200", "2000", "el.type==='password'&&n==='value'", "resolveTarget(target,i)"] {
+            assert!(js.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn locators_and_index_are_in_shared_resolver_and_actions() {
+        for needle in ["role|label|text", "all[index]", "findInRoot(document, [])", "querySelectorAll(target)"] {
+            assert!(RESOLVE_TARGET_JS.contains(needle), "missing {needle}");
+        }
+        let click = action_click_js("text=go").unwrap();
+        assert!(click.contains("role|label|text"));
+        assert!(action_read_text_js(Some("label=email")).unwrap().contains("role|label|text"));
+    }
+
+    #[test]
+    fn textbox_semantic_selectors_keep_compound_css_intact() {
+        let js = query_js("role=textbox", &[], &[], false, false, 0).unwrap();
+        assert!(js.contains("textbox:['input:not([type=\"button\"]):not([type=\"checkbox\"]):not([type=\"radio\"])'"));
+        assert!(js.contains(".some(s => el.matches(s))"));
+        assert!(!js.contains(".split(',')"));
+    }
+
+    #[test]
+    fn indexed_action_scripts_pass_index_to_shared_resolver() {
+        let click = action_click_js_indexed("text=Send", 2).unwrap();
+        assert!(click.contains("resolveTarget(\"text=Send\", 2)"));
+        let fill = action_fill_js_indexed("label=Email", "a@b.test", 1).unwrap();
+        assert!(fill.contains("resolveTarget(\"label=Email\", 1)"));
+        let text = with_target_index(action_read_text_js(Some("text=Email")).unwrap(), "text=Email", 3).unwrap();
+        assert!(text.contains("resolveTarget(\"text=Email\", 3)"));
     }
 
     #[test]

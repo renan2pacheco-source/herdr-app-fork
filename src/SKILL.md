@@ -174,6 +174,20 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
+## Browser control
+
+Terminal agents: use `herdr-browser --help` and `herdr-browser agent-help` as the full reference.
+Agents inside Herdr can use the `herdr-browser` mod (same daemon) and, when granted,
+`__herdrBrowserRpc(method, params)`; otherwise use `exec("herdr-browser", args)`.
+Refs such as `@eN` come from the latest `snapshot`; take a new snapshot after
+switching tabs or navigating.
+Pass `--tab <id>` to actions. `--expect-url` validates the URL before an action.
+`query <target>` reads structured attributes/properties; targets accept CSS,
+`@eN`, `role=`, `label=` and `text=`. Actions accept `--index <n>` (0-based)
+to choose a matching occurrence. `snapshot --json` returns structured `refs`
+and `lines`.
+See `defaults/AGENTS.md` → "Browser for agents" for the complete workflow.
+
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
