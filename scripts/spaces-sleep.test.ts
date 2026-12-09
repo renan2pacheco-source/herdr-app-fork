@@ -9,7 +9,7 @@ const menuSource = await readFile(new URL("../defaults/mods/menu/main.js", impor
 const menuSleepSource = menuSource.match(/function sleepSpace\(spaceId\) \{[\s\S]*?\n\}/)?.[0];
 if (!menuSleepSource) throw new Error("Could not locate menu sleepSpace");
 
-function setup(options: { delay?: number; publish?: boolean; holdTerminalOpenAt?: number } = {}) {
+function setup(options: { delay?: number; publish?: boolean; holdTerminalOpenAt?: number; program?: { key: string; app?: string } } = {}) {
   const store = new Map<string, unknown>();
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let currentSpaces: any[] = [
@@ -40,7 +40,7 @@ function setup(options: { delay?: number; publish?: boolean; holdTerminalOpenAt?
     },
   ];
   let currentPanes: any[] = [
-    { tab: "t-1", cwd: "/tmp/api", program: { key: "claude" }, app: "claude-code" },
+    { tab: "t-1", cwd: "/tmp/api", program: options.program ?? { key: "claude" }, app: options.program?.app ?? "claude-code" },
     { tab: "t-2", cwd: "/tmp/api/pkg", program: { key: "zsh" }, app: null },
   ];
   let tick = 0;
@@ -161,6 +161,37 @@ test("context-menu sleep closes the space with confirmation", () => {
   );
   menuSleep("sp-menu");
   expect(calls).toContainEqual({ name: "space.close", args: { id: "sp-menu", confirmed: true } });
+});
+
+test("sidebar and context-menu snapshots resume cursor, Command Code, and Vibe", () => {
+  const cases = [
+    { key: "cursor", app: "cursor", argv: ["cursor-agent", "--continue"] },
+    { key: "command-code", app: "command-code", argv: ["commandcode", "--continue"] },
+    { key: "vibe", app: "vibe", argv: ["vibe", "--continue"] },
+  ];
+  for (const agent of cases) {
+    const h = setup({ program: { key: agent.key, app: agent.app } });
+    h.sleepSpace("sp-1");
+    const sidebarArgv = h.getSleepingSpaces()[0].tabs[0].panes[0].argv;
+
+    const menuCalls: any[] = [];
+    const menuStore = new Map<string, unknown>();
+    const menuSleep = new Function(
+      "spaces", "panes", "shared", "setShared", "run", "place",
+      `${menuSleepSource}; return sleepSpace;`,
+    )(
+      () => [{ id: "sp-menu", name: "menu", tabs: [{ id: "t-menu", named: false, name: "1" }] }],
+      () => [{ tab: "t-menu", cwd: "/tmp/menu", program: { key: agent.key }, app: agent.app }],
+      (key: string) => menuStore.get(key),
+      (key: string, value: unknown) => menuStore.set(key, value),
+      (name: string, args: any) => menuCalls.push({ name, args }),
+      () => "/tmp/menu",
+    );
+    menuSleep("sp-menu");
+    const menuArgv = (menuStore.get("spaces.sleeping") as any[])[0].tabs[0].panes[0].argv;
+    expect(sidebarArgv).toEqual(agent.argv);
+    expect(menuArgv).toEqual(sidebarArgv);
+  }
 });
 
 test("wakeSpace restores each extra pane name after publication", async () => {

@@ -37,6 +37,9 @@ function agentResumeArgv(pane) {
   if (key === "claude" || app === "claude-code") return ["claude", "--continue"];
   if (key === "codex" || app === "codex") return ["codex", "resume", "--last"];
   if (key === "opencode" || app === "opencode") return ["opencode", "--continue"];
+    if (key === "cursor" || app === "cursor" || app === "cursor-agent") return ["cursor-agent", "--continue"];
+    if (key === "command-code" || app === "command-code" || app === "commandcode") return ["commandcode", "--continue"];
+    if (key === "vibe" || app === "vibe" || app === "vibe-rs" || app === "mistral-vibe") return ["vibe", "--continue"];
   return null;
 }
 
