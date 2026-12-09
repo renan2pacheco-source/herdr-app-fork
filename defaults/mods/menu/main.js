@@ -11,12 +11,11 @@ function sleepSpace(spaceId) {
   const space = spaces().find((s) => s.id === spaceId);
   if (!space) return;
   const allPanes = panes();
-  const allTerms = terminals();
   const colors = shared("space.colors") ?? {};
-  const folder = place(space);
-  const agentArgv = (term) => {
-    const key = term?.program?.key;
-    const app = term?.report?.app || key;
+  const folder = place(space, allPanes) || "";
+  const agentArgv = (pane) => {
+    const key = pane?.program?.key;
+    const app = pane?.app || key;
     if (key === "claude" || app === "claude-code") return ["claude", "--continue"];
     if (key === "codex" || app === "codex") return ["codex", "resume", "--last"];
     if (key === "opencode" || app === "opencode") return ["opencode", "--continue"];
@@ -30,7 +29,7 @@ function sleepSpace(spaceId) {
         cwd: p.cwd || folder,
         mod: p.mod ?? null,
         name: p.name ?? null,
-        argv: agentArgv(p.terminal ? allTerms.find((t) => t.address === p.terminal) : null),
+        argv: agentArgv(p),
       })),
   }));
   const prev = Array.isArray(shared("spaces.sleeping")) ? shared("spaces.sleeping") : [];
@@ -50,9 +49,9 @@ function sleepSpace(spaceId) {
 }
 
 // Where a space is now: its first terminal's live folder, else where it was made.
-function place(s) {
+function place(s, allPanes = panes()) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+  return allPanes.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
 // A space's checkout: "main" (a repo's own), "linked" (a worktree), or null.

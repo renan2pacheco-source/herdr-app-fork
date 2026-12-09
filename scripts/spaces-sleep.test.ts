@@ -6,7 +6,7 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace("export default class Spaces", "class Spaces")
   .replace(/^export /gm, "");
 
-function setup() {
+function setup(createSpace = true) {
   const store = new Map<string, unknown>();
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let currentSpaces: any[] = [
@@ -56,7 +56,7 @@ function setup() {
       calls.push({ name, args });
       if (name === "space.close") {
         currentSpaces = currentSpaces.filter((s) => s.id !== args.id);
-      } else if (name === "space.new") {
+      } else if (name === "space.new" && createSpace) {
         currentSpaces.push({
           id: "sp-new",
           name: (args.name as string) || "api",
@@ -101,6 +101,26 @@ test("sleepSpace saves snapshot and closes space, wakeSpace restores it", () => 
   expect(h.calls.some((c: any) => c.name === "tab.new" && c.args.space === "sp-new" && c.args.folder === "/tmp/api/pkg")).toBe(true);
   expect(h.store.get("space.colors")["sp-new"]).toBe("ansi4");
   expect(h.getSleepingSpaces()).toHaveLength(0);
+});
+
+test("wakeSpace splits every extra pane in each restored tab", () => {
+  const h = setup();
+  h.sleepSpace("sp-1");
+  const [snap] = h.getSleepingSpaces();
+  snap.tabs[0].panes.push({ cwd: "/tmp/api/src", mod: null, name: "extra", argv: null });
+  h.wakeSpace(snap.id);
+  expect(h.calls.filter((c: any) => c.name === "pane.split")).toHaveLength(1);
+});
+
+test("wakeSpace retains snapshot when space.new does not create a space", () => {
+  const h = setup();
+  h.sleepSpace("sp-1");
+  const [snap] = h.getSleepingSpaces();
+  const failed = setup(false);
+  failed.sleepSpace("sp-1");
+  const [failedSnap] = failed.getSleepingSpaces();
+  failed.wakeSpace(failedSnap.id);
+  expect(failed.getSleepingSpaces()).toHaveLength(1);
 });
 
 test("checkAutoSleep only sleeps idle non-active non-working spaces", () => {

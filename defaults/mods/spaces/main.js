@@ -90,24 +90,37 @@ function wakeSpace(snapId) {
   if (firstPane?.argv) spaceArgs.argv = firstPane.argv;
   run("space.new", spaceArgs);
   const created = spaces().find((s) => !beforeIds.has(s.id));
-  if (created) {
-    if (snap.color) {
-      const colors = shared("space.colors") ?? {};
-      setShared("space.colors", { ...colors, [created.id]: snap.color });
-    }
-    for (let i = 1; i < (snap.tabs?.length ?? 0); i++) {
+  if (!created) return true;
+  if (snap.color) {
+    const colors = shared("space.colors") ?? {};
+    setShared("space.colors", { ...colors, [created.id]: snap.color });
+  }
+  for (let i = 1; i < (snap.tabs?.length ?? 0); i++) {
+    const tab = snap.tabs[i];
+    const pane0 = tab?.panes?.[0];
+    const tabArgs = {
+      space: created.id,
+      folder: pane0?.cwd || snap.folder || undefined,
+      focus: false,
+    };
+    if (tab?.name) tabArgs.name = tab.name;
+    if (pane0?.mod) tabArgs.mod = pane0.mod;
+    else if (pane0?.argv) tabArgs.argv = pane0.argv;
+    run("tab.new", tabArgs);
+  }
+  for (let i = 0; i < (snap.tabs?.length ?? 0); i++) {
       const tab = snap.tabs[i];
-      const pane0 = tab?.panes?.[0];
-      const tabArgs = {
-        space: created.id,
-        folder: pane0?.cwd || snap.folder || undefined,
-        focus: false,
-      };
-      if (tab?.name) tabArgs.name = tab.name;
-      if (pane0?.mod) tabArgs.mod = pane0.mod;
-      else if (pane0?.argv) tabArgs.argv = pane0.argv;
-      run("tab.new", tabArgs);
-    }
+      const restoredTab = (spaces().find((s) => s.id === created.id)?.tabs ?? [])[i];
+      const first = (tab?.panes ?? [])[0];
+      if (!restoredTab || !first) continue;
+      for (const pane of tab.panes.slice(1)) {
+        const anchor = panes().find((p) => p.tab === restoredTab.id);
+        const args = { direction: "right" };
+        if (anchor?.pane) args.pane = anchor.pane;
+        if (pane.mod) args.mod = pane.mod;
+        else if (pane.argv) args.argv = pane.argv;
+        run("pane.split", args);
+      }
   }
   setShared(SLEEPING_KEY, list.filter((item) => item.id !== snapId));
   return true;
