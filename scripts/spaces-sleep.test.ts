@@ -9,7 +9,7 @@ const menuSource = await readFile(new URL("../defaults/mods/menu/main.js", impor
 const menuSleepSource = menuSource.match(/function sleepSpace\(spaceId\) \{[\s\S]*?\n\}/)?.[0];
 if (!menuSleepSource) throw new Error("Could not locate menu sleepSpace");
 
-function setup(options: { delay?: number; publish?: boolean } = {}) {
+function setup(options: { delay?: number; publish?: boolean; holdTerminalOpenAt?: number } = {}) {
   const store = new Map<string, unknown>();
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let currentSpaces: any[] = [
@@ -44,22 +44,28 @@ function setup(options: { delay?: number; publish?: boolean } = {}) {
     { tab: "t-2", cwd: "/tmp/api/pkg", program: { key: "zsh" }, app: null },
   ];
   let tick = 0;
-  const pending: Array<{ at: number; apply: () => void }> = [];
+  let spaceNo = 0;
+  let terminalOpenNo = 0;
+  let released = false;
+  const pending: Array<{ at: number; hold?: boolean; apply: () => void }> = [];
   const apply = (name: string, args: Record<string, unknown>) => {
     if (name === "space.close") currentSpaces = currentSpaces.filter((s) => s.id !== args.id);
     if (name === "space.new") currentSpaces.push({
-      id: "sp-new", name: (args.name as string) || "api", named: Boolean(args.name),
+      id: `sp-new-${++spaceNo}`, name: (args.name as string) || "api", named: Boolean(args.name),
       folder: (args.folder as string) || "", machine: (args.machine as string) || null,
       active: true, status: null,
-      tabs: [{ id: "t-new-1", name: (args.tab as string) || "1", named: Boolean(args.tab) }],
+      tabs: [{ id: `t-new-${spaceNo}-1`, name: (args.tab as string) || "1", named: Boolean(args.tab) }],
     });
     if (name === "tab.new") {
       const space = currentSpaces.find((s) => s.id === args.space);
-      const id = `t-new-${space.tabs.length + 1}`;
+      const id = `t-${space.id}-${space.tabs.length + 1}`;
       space.tabs.push({ id, name: args.name || String(space.tabs.length + 1), named: Boolean(args.name) });
       currentPanes.push({ tab: id, pane: `p-${id}`, cwd: args.folder });
     }
-    if (name === "space.new") currentPanes.push({ tab: "t-new-1", pane: "p-t-new-1", cwd: args.folder });
+    if (name === "space.new") {
+      const space = currentSpaces[currentSpaces.length - 1];
+      currentPanes.push({ tab: space.tabs[0].id, pane: `p-${space.tabs[0].id}`, cwd: args.folder });
+    }
     if (name === "pane.focus") currentPanes.forEach((p) => { p.focused = p.pane === args.pane; });
     if (name === "tab.select") {
       const tab = currentSpaces.flatMap((s) => s.tabs).find((t) => t.id === args.id);
@@ -93,8 +99,10 @@ function setup(options: { delay?: number; publish?: boolean } = {}) {
     (name: string, args: Record<string, unknown> = {}) => {
       calls.push({ name, args });
       if (name === "space.close") apply(name, args);
-      else if (options.publish !== false)
-        pending.push({ at: tick + (options.delay ?? 0), apply: () => apply(name, args) });
+      else if (options.publish !== false) {
+        const hold = name === "terminal.open" && ++terminalOpenNo === options.holdTerminalOpenAt;
+        pending.push({ at: tick + (options.delay ?? 0), hold, apply: () => apply(name, args) });
+      }
     },
     ...Array(4).fill(() => ({})),
     (k: string) => store.get(k),
@@ -110,11 +118,11 @@ function setup(options: { delay?: number; publish?: boolean } = {}) {
 
   const cx = { sleep: async (_ms: number) => {
     tick++;
-    for (const item of [...pending]) if (item.at <= tick) {
+    for (const item of [...pending]) if (item.at <= tick && (!item.hold || released)) {
       pending.splice(pending.indexOf(item), 1);
       item.apply();
     }
-  } };
+  }, release() { released = true; } };
   return { ...env, store, calls, cx, getSpaces: () => currentSpaces };
 }
 
@@ -132,8 +140,8 @@ test("sleepSpace saves snapshot and closes space, wakeSpace restores it", async 
 
   expect(await h.wakeSpace(sleeping[0].id, h.cx)).toBe(true);
   expect(h.calls.some((c: any) => c.name === "space.new" && c.args.name === "api" && c.args.tab === "server")).toBe(true);
-  expect(h.calls.some((c: any) => c.name === "tab.new" && c.args.space === "sp-new" && c.args.folder === "/tmp/api/pkg")).toBe(true);
-  expect(h.store.get("space.colors")["sp-new"]).toBe("ansi4");
+  expect(h.calls.some((c: any) => c.name === "tab.new" && c.args.space === "sp-new-1" && c.args.folder === "/tmp/api/pkg")).toBe(true);
+  expect(h.store.get("space.colors")["sp-new-1"]).toBe("ansi4");
   expect(h.getSleepingSpaces()).toHaveLength(0);
 });
 
@@ -188,6 +196,25 @@ test("wakeSpace waits for publication and retains snapshot on timeout", async ()
   await failed.wakeSpace(failedSnap.id, { sleep: async () => { waits++; await failed.cx.sleep(50); } });
   expect(waits).toBeGreaterThan(0);
   expect(failed.getSleepingSpaces()).toHaveLength(1);
+});
+
+test("wake retry resumes the same partially restored space without duplicate commands", async () => {
+  const h = setup({ holdTerminalOpenAt: 2 });
+  h.sleepSpace("sp-1");
+  const [snap] = h.getSleepingSpaces();
+  snap.tabs[0].panes.push(
+    { cwd: "/tmp/api/src", mod: null, name: "first-extra", argv: null },
+    { cwd: "/tmp/api/test", mod: null, name: "second-extra", argv: null },
+  );
+  expect(await h.wakeSpace(snap.id, h.cx)).toBe(false);
+  expect(h.calls.filter((c: any) => c.name === "space.new")).toHaveLength(1);
+  expect(h.calls.filter((c: any) => c.name === "terminal.open")).toHaveLength(2);
+
+  h.cx.release();
+  expect(await h.wakeSpace(snap.id, h.cx)).toBe(true);
+  expect(h.calls.filter((c: any) => c.name === "space.new")).toHaveLength(1);
+  expect(h.calls.filter((c: any) => c.name === "terminal.open")).toHaveLength(2);
+  expect(h.getSpaces().filter((s: any) => s.id.startsWith("sp-new-")).map((s: any) => s.id)).toEqual(["sp-new-1"]);
 });
 
 test("checkAutoSleep only sleeps idle non-active non-working spaces", () => {

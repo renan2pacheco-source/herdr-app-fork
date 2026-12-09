@@ -87,7 +87,23 @@ async function wakeSpace(snapId, cx) {
   const list = getSleepingSpaces();
   const snap = list.find((item) => item.id === snapId);
   if (!snap) return false;
-  const beforeIds = new Set(spaces().map((s) => s.id));
+  const initialIds = spaces().map((s) => s.id);
+  let progress = snap.restore ?? { before: initialIds, tabs: [], panes: [], inflight: null };
+  const save = () => {
+    const current = getSleepingSpaces();
+    const item = current.find((entry) => entry.id === snapId);
+    if (!item) return;
+    item.restore = progress;
+    setShared(SLEEPING_KEY, current);
+  };
+  const observeSpace = () => spaces().find((s) => s.id === progress.spaceId)
+    ?? spaces().find((s) => !progress.before.includes(s.id));
+  let created = observeSpace();
+  if (created && !progress.spaceId) {
+    progress.spaceId = created.id;
+    progress.inflight = null;
+    save();
+  }
   const firstTab = snap.tabs?.[0];
   const firstPane = firstTab?.panes?.[0];
   const spaceArgs = {
@@ -98,22 +114,40 @@ async function wakeSpace(snapId, cx) {
   if (snap.named && snap.name) spaceArgs.name = snap.name;
   if (firstTab?.name) spaceArgs.tab = firstTab.name;
   if (firstPane?.argv) spaceArgs.argv = firstPane.argv;
-  run("space.new", spaceArgs);
-  let created;
-  if (!await waitFor(cx, () => {
-    created = spaces().find((s) => !beforeIds.has(s.id));
+  if (!created && progress.inflight?.kind !== "space") {
+    progress.before = spaces().map((s) => s.id);
+    progress.inflight = { kind: "space" };
+    save();
+    run("space.new", spaceArgs);
+  }
+  if (!created && !await waitFor(cx, () => {
+    created = observeSpace();
     return Boolean(created);
   })) return false;
+  created ??= observeSpace();
+  if (!created) return false;
+  if (progress.spaceId !== created.id) {
+    progress.spaceId = created.id;
+    if (progress.inflight?.kind === "space") progress.inflight = null;
+    save();
+  }
   if (snap.color) {
     const colors = shared("space.colors") ?? {};
     setShared("space.colors", { ...colors, [created.id]: snap.color });
   }
-  const restoredTabs = [];
-  if (!await waitFor(cx, () => {
-    const live = spaces().find((s) => s.id === created.id);
-    if (live?.tabs?.[0]) restoredTabs[0] = live.tabs[0];
-    return Boolean(restoredTabs[0]);
-  })) return false;
+  progress.tabs ??= [];
+  progress.panes ??= [];
+  const liveSpace = () => spaces().find((s) => s.id === progress.spaceId);
+  const tabAt = (i) => liveSpace()?.tabs?.[i];
+  if (!progress.tabs[0] && progress.inflight?.kind === "space") {
+    if (!await waitFor(cx, () => Boolean(tabAt(0)))) return false;
+    progress.tabs[0] = tabAt(0).id;
+    progress.inflight = null;
+    save();
+  } else if (!progress.tabs[0] && tabAt(0)) {
+    progress.tabs[0] = tabAt(0).id;
+    save();
+  }
   for (let i = 1; i < (snap.tabs?.length ?? 0); i++) {
     const tab = snap.tabs[i];
     const pane0 = tab?.panes?.[0];
@@ -125,47 +159,121 @@ async function wakeSpace(snapId, cx) {
     if (tab?.name) tabArgs.name = tab.name;
     if (pane0?.mod) tabArgs.mod = pane0.mod;
     else if (pane0?.argv) tabArgs.argv = pane0.argv;
-    run("tab.new", tabArgs);
-    if (!await waitFor(cx, () => {
-      const live = spaces().find((s) => s.id === created.id);
-      if (live?.tabs?.[i]) restoredTabs[i] = live.tabs[i];
-      return Boolean(restoredTabs[i]);
-    })) return false;
+    if (!progress.tabs[i] && progress.inflight?.kind !== "tab") {
+      progress.inflight = { kind: "tab", index: i };
+      save();
+      run("tab.new", tabArgs);
+    }
+    if (!progress.tabs[i] && !await waitFor(cx, () => Boolean(tabAt(i)))) return false;
+    if (!progress.tabs[i]) {
+      progress.tabs[i] = tabAt(i).id;
+      progress.inflight = null;
+      save();
+    }
   }
   for (let i = 0; i < (snap.tabs?.length ?? 0); i++) {
     const tab = snap.tabs[i];
-    const restoredTab = restoredTabs[i];
-    if (!restoredTab) return false;
+    const restoredTabId = progress.tabs[i];
+    if (!restoredTabId) return false;
     const savedPanes = tab?.panes ?? [];
-    const tabPanes = () => panes().filter((p) => p.tab === restoredTab.id);
+    const tabPanes = () => panes().filter((p) => p.tab === restoredTabId);
+    progress.panes[i] ??= [];
     if (!await waitFor(cx, () => tabPanes().length >= Math.min(savedPanes.length, 1))) return false;
     let livePanes = tabPanes();
+    if (!progress.panes[i][0] && livePanes[0]) {
+      progress.panes[i][0] = livePanes[0].pane;
+      save();
+    }
     const rename = (saved, live) => {
-      if (saved?.name != null && live?.pane) run("pane.rename", { pane: live.pane, name: saved.name });
+      if (saved?.name != null && live?.pane && live.name !== saved.name) {
+        const inflight = progress.inflight;
+        if (inflight?.kind !== "rename" || inflight.pane !== live.pane) {
+          progress.inflight = { kind: "rename", pane: live.pane, name: saved.name };
+          save();
+          run("pane.rename", { pane: live.pane, name: saved.name });
+        }
+        return true;
+      }
+      return false;
     };
-    rename(savedPanes[0], livePanes[0]);
-    if (savedPanes[0]?.name != null && livePanes[0]?.pane
-      && !await waitFor(cx, () => tabPanes().some((p) => p.pane === livePanes[0].pane && p.name === savedPanes[0].name))) return false;
-    for (const saved of savedPanes.slice(1)) {
-      const before = new Set(livePanes.map((p) => p.pane));
+    if (rename(savedPanes[0], livePanes[0])) {
+      const firstId = livePanes[0].pane;
+      if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === firstId && p.name === savedPanes[0].name))) return false;
+      progress.inflight = null;
+      save();
+    }
+    for (let j = 1; j < savedPanes.length; j++) {
+      const saved = savedPanes[j];
+      if (progress.panes[i][j]) {
+        livePanes = tabPanes();
+        const existing = livePanes.find((p) => p.pane === progress.panes[i][j]);
+        if (existing) {
+          if (rename(saved, existing)) {
+            if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === existing.pane && p.name === saved.name))) return false;
+            progress.inflight = null;
+            save();
+          }
+          continue;
+        }
+      }
+      const inflight = progress.inflight;
+      if (inflight?.kind === "focus" && inflight.tab === i && inflight.index === j) {
+        if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === inflight.pane && p.focused))) return false;
+        progress.inflight = { kind: "pane", tab: i, index: j, before: inflight.before };
+        save();
+        const args = { place: "right", folder: saved.cwd || snap.folder || undefined };
+        if (saved.argv) args.argv = saved.argv;
+        run("terminal.open", args);
+      }
+      const currentInflight = progress.inflight;
+      if (currentInflight?.kind === "pane" && currentInflight.tab === i && currentInflight.index === j) {
+        if (!await waitFor(cx, () => {
+          livePanes = tabPanes();
+          const added = livePanes.find((p) => !currentInflight.before.includes(p.pane));
+          if (!added) return false;
+          progress.panes[i][j] = added.pane;
+          progress.inflight = null;
+          save();
+          return true;
+        })) return false;
+      } else {
+      const before = tabPanes().map((p) => p.pane);
+      livePanes = tabPanes();
       const anchor = livePanes[livePanes.length - 1];
       if (!anchor?.pane) return false;
+      progress.inflight = { kind: "pane", tab: i, index: j, before };
+      save();
       if (saved.mod) {
         run("pane.split", { direction: "right", pane: anchor.pane, mod: saved.mod });
       } else {
-        run("pane.focus", { pane: anchor.pane });
-        if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === anchor.pane && p.focused))) return false;
+        if (!anchor.focused) {
+          progress.inflight = { kind: "focus", tab: i, index: j, pane: anchor.pane, before };
+          save();
+          run("pane.focus", { pane: anchor.pane });
+          if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === anchor.pane && p.focused))) return false;
+          progress.inflight = { kind: "pane", tab: i, index: j, before };
+          save();
+        }
         const args = { place: "right", folder: saved.cwd || snap.folder || undefined };
         if (saved.argv) args.argv = saved.argv;
         run("terminal.open", args);
       }
       if (!await waitFor(cx, () => {
         livePanes = tabPanes();
-        return livePanes.some((p) => !before.has(p.pane));
+        const added = livePanes.find((p) => !before.includes(p.pane));
+        if (!added) return false;
+        progress.panes[i][j] = added.pane;
+        progress.inflight = null;
+        save();
+        return true;
       })) return false;
-      const added = livePanes.find((p) => !before.has(p.pane));
-      rename(saved, added);
-      if (saved.name != null && !await waitFor(cx, () => tabPanes().some((p) => p.pane === added.pane && p.name === saved.name))) return false;
+      }
+      const added = tabPanes().find((p) => p.pane === progress.panes[i][j]);
+      if (rename(saved, added)) {
+        if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === added.pane && p.name === saved.name))) return false;
+        progress.inflight = null;
+        save();
+      }
     }
   }
   setShared(SLEEPING_KEY, list.filter((item) => item.id !== snapId));
