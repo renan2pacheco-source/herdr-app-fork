@@ -6,7 +6,7 @@ const source = (await readFile(new URL("../defaults/mods/spaces/main.js", import
   .replace("export default class Spaces", "class Spaces")
   .replace(/^export /gm, "");
 
-function setup(createSpace = true) {
+function setup(options: { delay?: number; publish?: boolean } = {}) {
   const store = new Map<string, unknown>();
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let currentSpaces: any[] = [
@@ -36,10 +36,45 @@ function setup(createSpace = true) {
       tabs: [{ id: "t-3", name: "1", named: false }],
     },
   ];
-  const currentPanes = [
+  let currentPanes: any[] = [
     { tab: "t-1", cwd: "/tmp/api", program: { key: "claude" }, app: "claude-code" },
     { tab: "t-2", cwd: "/tmp/api/pkg", program: { key: "zsh" }, app: null },
   ];
+  let tick = 0;
+  const pending: Array<{ at: number; apply: () => void }> = [];
+  const apply = (name: string, args: Record<string, unknown>) => {
+    if (name === "space.close") currentSpaces = currentSpaces.filter((s) => s.id !== args.id);
+    if (name === "space.new") currentSpaces.push({
+      id: "sp-new", name: (args.name as string) || "api", named: Boolean(args.name),
+      folder: (args.folder as string) || "", machine: (args.machine as string) || null,
+      active: true, status: null,
+      tabs: [{ id: "t-new-1", name: (args.tab as string) || "1", named: Boolean(args.tab) }],
+    });
+    if (name === "tab.new") {
+      const space = currentSpaces.find((s) => s.id === args.space);
+      const id = `t-new-${space.tabs.length + 1}`;
+      space.tabs.push({ id, name: args.name || String(space.tabs.length + 1), named: Boolean(args.name) });
+      currentPanes.push({ tab: id, pane: `p-${id}`, cwd: args.folder });
+    }
+    if (name === "space.new") currentPanes.push({ tab: "t-new-1", pane: "p-t-new-1", cwd: args.folder });
+    if (name === "pane.focus") currentPanes.forEach((p) => { p.focused = p.pane === args.pane; });
+    if (name === "tab.select") {
+      const tab = currentSpaces.flatMap((s) => s.tabs).find((t) => t.id === args.id);
+      if (tab) currentPanes.forEach((p) => { p.focused = p.tab === tab.id; });
+    }
+    if (name === "pane.split") {
+      const anchor = currentPanes.find((p) => p.pane === args.pane);
+      currentPanes.push({ tab: anchor?.tab, pane: `p-extra-${currentPanes.length}`, cwd: anchor?.cwd, mod: args.mod });
+    }
+    if (name === "terminal.open") {
+      const anchor = currentPanes.find((p) => p.focused);
+      currentPanes.push({ tab: anchor?.tab, pane: `p-terminal-${currentPanes.length}`, cwd: args.folder, argv: args.argv });
+    }
+    if (name === "pane.rename") {
+      const pane = currentPanes.find((p) => p.pane === args.pane);
+      if (pane) pane.name = args.name;
+    }
+  };
   store.set("space.colors", { "sp-1": "ansi4", "sp-2": "ansi2" });
 
   const env = new Function(
@@ -54,20 +89,9 @@ function setup(createSpace = true) {
     () => currentPanes,
     (name: string, args: Record<string, unknown> = {}) => {
       calls.push({ name, args });
-      if (name === "space.close") {
-        currentSpaces = currentSpaces.filter((s) => s.id !== args.id);
-      } else if (name === "space.new" && createSpace) {
-        currentSpaces.push({
-          id: "sp-new",
-          name: (args.name as string) || "api",
-          named: Boolean(args.name),
-          folder: (args.folder as string) || "",
-          machine: (args.machine as string) || null,
-          active: true,
-          status: null,
-          tabs: [{ id: "t-new-1", name: (args.tab as string) || "1", named: Boolean(args.tab) }],
-        });
-      }
+      if (name === "space.close") apply(name, args);
+      else if (options.publish !== false)
+        pending.push({ at: tick + (options.delay ?? 0), apply: () => apply(name, args) });
     },
     ...Array(4).fill(() => ({})),
     (k: string) => store.get(k),
@@ -81,10 +105,17 @@ function setup(createSpace = true) {
     (k: string, v: unknown) => store.set(k, v),
   );
 
-  return { ...env, store, calls, getSpaces: () => currentSpaces };
+  const cx = { sleep: async (_ms: number) => {
+    tick++;
+    for (const item of [...pending]) if (item.at <= tick) {
+      pending.splice(pending.indexOf(item), 1);
+      item.apply();
+    }
+  } };
+  return { ...env, store, calls, cx, getSpaces: () => currentSpaces };
 }
 
-test("sleepSpace saves snapshot and closes space, wakeSpace restores it", () => {
+test("sleepSpace saves snapshot and closes space, wakeSpace restores it", async () => {
   const h = setup();
   expect(h.sleepSpace("sp-1")).toBe(true);
   expect(h.calls).toContainEqual({ name: "space.close", args: { id: "sp-1" } });
@@ -96,30 +127,45 @@ test("sleepSpace saves snapshot and closes space, wakeSpace restores it", () => 
   expect(sleeping[0].tabs).toHaveLength(2);
   expect(sleeping[0].tabs[0].panes[0].argv).toEqual(["claude", "--continue"]);
 
-  expect(h.wakeSpace(sleeping[0].id)).toBe(true);
+  expect(await h.wakeSpace(sleeping[0].id, h.cx)).toBe(true);
   expect(h.calls.some((c: any) => c.name === "space.new" && c.args.name === "api" && c.args.tab === "server")).toBe(true);
   expect(h.calls.some((c: any) => c.name === "tab.new" && c.args.space === "sp-new" && c.args.folder === "/tmp/api/pkg")).toBe(true);
   expect(h.store.get("space.colors")["sp-new"]).toBe("ansi4");
   expect(h.getSleepingSpaces()).toHaveLength(0);
 });
 
-test("wakeSpace splits every extra pane in each restored tab", () => {
+test("wakeSpace restores each extra pane name after publication", async () => {
   const h = setup();
   h.sleepSpace("sp-1");
   const [snap] = h.getSleepingSpaces();
-  snap.tabs[0].panes.push({ cwd: "/tmp/api/src", mod: null, name: "extra", argv: null });
-  h.wakeSpace(snap.id);
+  snap.tabs[0].panes.push({ cwd: "/tmp/api/src", mod: "files", name: "extra", argv: null });
+  await h.wakeSpace(snap.id, h.cx);
   expect(h.calls.filter((c: any) => c.name === "pane.split")).toHaveLength(1);
+  expect(h.calls.some((c: any) => c.name === "pane.rename" && c.args.name === "extra")).toBe(true);
 });
 
-test("wakeSpace retains snapshot when space.new does not create a space", () => {
+test("wakeSpace restores terminal panes with saved cwd across tabs", async () => {
+  const h = setup({ delay: 2 });
+  h.sleepSpace("sp-1");
+  const [snap] = h.getSleepingSpaces();
+  snap.tabs[0].panes.push({ cwd: "/tmp/api/src", mod: null, name: "first-extra", argv: null });
+  snap.tabs[1].panes.push({ cwd: "/tmp/api/pkg/tests", mod: null, name: "second-extra", argv: ["codex", "resume", "--last"] });
+  await h.wakeSpace(snap.id, h.cx);
+  expect(h.calls.some((c: any) => c.name === "terminal.open" && c.args.folder === "/tmp/api/src")).toBe(true);
+  expect(h.calls.some((c: any) => c.name === "terminal.open" && c.args.folder === "/tmp/api/pkg/tests" && c.args.argv[0] === "codex")).toBe(true);
+  expect(h.calls.filter((c: any) => c.name === "tab.new")).toHaveLength(1);
+});
+
+test("wakeSpace waits for publication and retains snapshot on timeout", async () => {
   const h = setup();
   h.sleepSpace("sp-1");
   const [snap] = h.getSleepingSpaces();
-  const failed = setup(false);
+  const failed = setup({ publish: false });
   failed.sleepSpace("sp-1");
   const [failedSnap] = failed.getSleepingSpaces();
-  failed.wakeSpace(failedSnap.id);
+  let waits = 0;
+  await failed.wakeSpace(failedSnap.id, { sleep: async () => { waits++; await failed.cx.sleep(50); } });
+  expect(waits).toBeGreaterThan(0);
   expect(failed.getSleepingSpaces()).toHaveLength(1);
 });
 

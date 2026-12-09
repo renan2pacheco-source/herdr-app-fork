@@ -73,7 +73,17 @@ function sleepSpace(spaceId) {
   return true;
 }
 
-function wakeSpace(snapId) {
+async function waitFor(cx, predicate, timeout = 5000) {
+  let elapsed = 0;
+  while (elapsed < timeout) {
+    if (predicate()) return true;
+    await cx.sleep(50);
+    elapsed += 50;
+  }
+  return predicate();
+}
+
+async function wakeSpace(snapId, cx) {
   const list = getSleepingSpaces();
   const snap = list.find((item) => item.id === snapId);
   if (!snap) return false;
@@ -89,12 +99,21 @@ function wakeSpace(snapId) {
   if (firstTab?.name) spaceArgs.tab = firstTab.name;
   if (firstPane?.argv) spaceArgs.argv = firstPane.argv;
   run("space.new", spaceArgs);
-  const created = spaces().find((s) => !beforeIds.has(s.id));
-  if (!created) return true;
+  let created;
+  if (!await waitFor(cx, () => {
+    created = spaces().find((s) => !beforeIds.has(s.id));
+    return Boolean(created);
+  })) return false;
   if (snap.color) {
     const colors = shared("space.colors") ?? {};
     setShared("space.colors", { ...colors, [created.id]: snap.color });
   }
+  const restoredTabs = [];
+  if (!await waitFor(cx, () => {
+    const live = spaces().find((s) => s.id === created.id);
+    if (live?.tabs?.[0]) restoredTabs[0] = live.tabs[0];
+    return Boolean(restoredTabs[0]);
+  })) return false;
   for (let i = 1; i < (snap.tabs?.length ?? 0); i++) {
     const tab = snap.tabs[i];
     const pane0 = tab?.panes?.[0];
@@ -107,20 +126,47 @@ function wakeSpace(snapId) {
     if (pane0?.mod) tabArgs.mod = pane0.mod;
     else if (pane0?.argv) tabArgs.argv = pane0.argv;
     run("tab.new", tabArgs);
+    if (!await waitFor(cx, () => {
+      const live = spaces().find((s) => s.id === created.id);
+      if (live?.tabs?.[i]) restoredTabs[i] = live.tabs[i];
+      return Boolean(restoredTabs[i]);
+    })) return false;
   }
   for (let i = 0; i < (snap.tabs?.length ?? 0); i++) {
-      const tab = snap.tabs[i];
-      const restoredTab = (spaces().find((s) => s.id === created.id)?.tabs ?? [])[i];
-      const first = (tab?.panes ?? [])[0];
-      if (!restoredTab || !first) continue;
-      for (const pane of tab.panes.slice(1)) {
-        const anchor = panes().find((p) => p.tab === restoredTab.id);
-        const args = { direction: "right" };
-        if (anchor?.pane) args.pane = anchor.pane;
-        if (pane.mod) args.mod = pane.mod;
-        else if (pane.argv) args.argv = pane.argv;
-        run("pane.split", args);
+    const tab = snap.tabs[i];
+    const restoredTab = restoredTabs[i];
+    if (!restoredTab) return false;
+    const savedPanes = tab?.panes ?? [];
+    const tabPanes = () => panes().filter((p) => p.tab === restoredTab.id);
+    if (!await waitFor(cx, () => tabPanes().length >= Math.min(savedPanes.length, 1))) return false;
+    let livePanes = tabPanes();
+    const rename = (saved, live) => {
+      if (saved?.name != null && live?.pane) run("pane.rename", { pane: live.pane, name: saved.name });
+    };
+    rename(savedPanes[0], livePanes[0]);
+    if (savedPanes[0]?.name != null && livePanes[0]?.pane
+      && !await waitFor(cx, () => tabPanes().some((p) => p.pane === livePanes[0].pane && p.name === savedPanes[0].name))) return false;
+    for (const saved of savedPanes.slice(1)) {
+      const before = new Set(livePanes.map((p) => p.pane));
+      const anchor = livePanes[livePanes.length - 1];
+      if (!anchor?.pane) return false;
+      if (saved.mod) {
+        run("pane.split", { direction: "right", pane: anchor.pane, mod: saved.mod });
+      } else {
+        run("pane.focus", { pane: anchor.pane });
+        if (!await waitFor(cx, () => tabPanes().some((p) => p.pane === anchor.pane && p.focused))) return false;
+        const args = { place: "right", folder: saved.cwd || snap.folder || undefined };
+        if (saved.argv) args.argv = saved.argv;
+        run("terminal.open", args);
       }
+      if (!await waitFor(cx, () => {
+        livePanes = tabPanes();
+        return livePanes.some((p) => !before.has(p.pane));
+      })) return false;
+      const added = livePanes.find((p) => !before.has(p.pane));
+      rename(saved, added);
+      if (saved.name != null && !await waitFor(cx, () => tabPanes().some((p) => p.pane === added.pane && p.name === saved.name))) return false;
+    }
   }
   setShared(SLEEPING_KEY, list.filter((item) => item.id !== snapId));
   return true;
@@ -744,7 +790,7 @@ export default class Spaces extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .tooltip(`Acordar ${snap.name}${snap.folder ? ` (${snap.folder})` : ""}`)
-        .on_click(() => wakeSpace(snap.id))
+        .on_click((_e, c) => { c.spawn(async taskCx => { await wakeSpace(snap.id, taskCx); taskCx.notify(); }); })
         .child(h_flex().size(18).flex_none().rounded(5).bg(fill).opacity(0.55).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(snap.name)))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(snap.name))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(meta))
