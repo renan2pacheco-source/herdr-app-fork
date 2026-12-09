@@ -381,10 +381,11 @@ export default class HerdrBrowser extends View {
   startPolling(cx) {
     cx.timer.every(16, (cx) => {
       if (this.closed) return;
+      if (window()?.visible === false) return;
       this.pollTick++;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
-      const visible = window()?.visible !== false;
+      const visible = true;
       const active = Boolean(
         tab?.is_loading
         || this.drawMode
