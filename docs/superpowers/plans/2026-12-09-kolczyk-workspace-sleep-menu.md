@@ -35,6 +35,6 @@
 - Add a local `sleepSpace(spaceId)` handler; no new core command or API.
 
 - [ ] Add `sleepSpace(spaceId)` to snapshot workspace metadata, tabs and panes, then save it under `spaces.sleeping` before calling `run("space.close", { id: space.id, confirmed: true })`.
-- [ ] Add `["Dormir workspace", "custom.sleep_space", { id: tg.id }]` to the `space` menu and route the command to `sleepSpace`.
+- [ ] Add `["Dormir workspace", "custom.sleep_space", { id: tg.id }]` after “Alterar ícone…” in the `space` menu and route it to `sleepSpace` so it stays visible in the fixed-height popup.
 - [ ] Run `herdr-app check /home/renan/.config/herdr-app/mods/kolczyk`; expect exit 0 and `check passed`.
 - [ ] Verify the context menu retains “Alterar ícone…” and shows “Dormir workspace”; verify `herdr-app status` has no mod errors.

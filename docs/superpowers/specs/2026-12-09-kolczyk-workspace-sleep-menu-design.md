@@ -4,6 +4,8 @@
 
 Disponibilizar “Dormir workspace” no menu de contexto que o layout pessoal
 `orca-look` realmente abre ao clicar com o botão direito em um workspace.
+Posicionar a ação logo após “Alterar ícone…” para mantê-la visível no popup de
+altura fixa, mesmo quando o menu tem várias opções de worktree.
 
 ## Objetivos e limites
 
