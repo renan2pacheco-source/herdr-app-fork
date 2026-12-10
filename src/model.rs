@@ -289,6 +289,21 @@ impl Model {
         self.spaces.iter().find(|p| p.tabs.iter().any(|c| c.id == node || c.root.find(node).is_some()))
     }
 
+    /// Whether `pane_id` belongs to a space going through sleep or wake. Such a
+    /// space kills its terminals on purpose (and respawns them on wake), so the
+    /// exit events must not prune its panes and delete the persisted sleep state.
+    pub fn pane_sleep_managed(&self, pane_id: &str) -> bool {
+        self.space_of(pane_id)
+            .and_then(|space| space.sleep_state())
+            .is_some_and(|sleep| {
+                sleep.get("version").and_then(Value::as_i64) == Some(1)
+                    && matches!(
+                        sleep.get("state").and_then(Value::as_str),
+                        Some("stopping" | "sleeping" | "waking")
+                    )
+            })
+    }
+
     /// The tab holding a node (pane, container).
     pub fn tab_of(&self, node: &str) -> Option<&Tab> {
         self.tabs().find(|c| c.root.find(node).is_some())
@@ -789,6 +804,38 @@ mod tests {
             assert!(!space.sleeping());
             assert!(space.sleep_state().is_none());
         }
+
+    #[test]
+    fn pane_sleep_managed_covers_stopping_sleeping_waking_and_clears_on_wake() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+        m.add_space("o", "other", "/o", Tab::new("t2", "", "q", "t2"));
+        // No sleep state: ordinary exit events may prune the pane.
+        assert!(!m.pane_sleep_managed("p"));
+
+        for state in ["stopping", "sleeping", "waking"] {
+            m.space_mut("s").unwrap().set_sleep_state(
+                json!({ "version": 1, "state": state, "panes": [] }),
+            );
+            assert!(m.pane_sleep_managed("p"), "{state} must own its panes");
+            // Another space's pane is never managed by this sleep state.
+            assert!(!m.pane_sleep_managed("q"));
+        }
+
+        // A future/unknown version must not silently claim panes.
+        m.space_mut("s").unwrap().set_sleep_state(
+            json!({ "version": 99, "state": "sleeping" }),
+        );
+        assert!(!m.pane_sleep_managed("p"));
+
+        // Wake completes and clears the snapshot: the pane is prunable again.
+        m.space_mut("s").unwrap().set_sleep_state(
+            json!({ "version": 1, "state": "sleeping" }),
+        );
+        assert!(m.pane_sleep_managed("p"));
+        m.space_mut("s").unwrap().clear_sleep_state();
+        assert!(!m.pane_sleep_managed("p"));
+    }
 
     #[test]
     fn replacing_terminal_keeps_pane_ids_and_tree_and_rejects_nonterminals() {

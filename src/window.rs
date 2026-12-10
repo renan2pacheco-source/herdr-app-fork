@@ -2739,6 +2739,9 @@ impl AppWindow {
         }
         let missing = self.model.tabs().flat_map(|c| c.root.terminals()).chain(self.chrome.terminals())
             .filter_map(|n| n.terminal().filter(|a| !self.live.contains_key(*a) && !self.just_born(a)).map(|a| (n.id.clone(), a.to_owned())))
+            // Sleep kills terminals on purpose but keeps their panes: checking
+            // them as closed would prune the sleeping workspace and its snapshot.
+            .filter(|(pane, _)| !self.model.pane_sleep_managed(pane))
             .collect::<Vec<_>>();
         if !missing.is_empty() && !self.checking_closed {
             self.check_closed(missing, window, cx);
@@ -2912,6 +2915,11 @@ impl AppWindow {
                 return self.sync(window, cx);
             }
             if closed && self.model.address_of(block).as_deref() == Some(t.address.as_str()) {
+                // Sleep/wake killed this terminal on purpose and keeps the pane to
+                // respawn into: pruning here would remove the space and its sleep state.
+                if self.model.pane_sleep_managed(block) {
+                    return;
+                }
                 self.model.remove_pane(block);
                 return self.sync(window, cx);
             }
@@ -3149,7 +3157,9 @@ impl AppWindow {
                     Ok(v) => matches!(v["reason"].as_str(), Some("exited" | "killed")),
                     Err(e) => crate::hc::error_kind(&e) == Some("not_found"),
                 };
-                if closed {
+                // A sleeping/waking space owns this dead terminal: keep its panes
+                // and snapshot for wake instead of pruning the whole workspace.
+                if closed && !self.model.pane_sleep_managed(&pane) {
                     self.notify_launch_failure(&addr, window, cx);
                     self.model.remove_pane(&pane);
                     changed = true;
