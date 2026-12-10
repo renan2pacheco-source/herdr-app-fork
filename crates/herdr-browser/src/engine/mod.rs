@@ -31,6 +31,8 @@ pub struct TabInfo {
     pub scale: f64,
     pub shm_path: String,
     pub frame_seq: u64,
+    #[serde(default)]
+    pub document_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

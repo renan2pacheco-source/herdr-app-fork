@@ -86,6 +86,7 @@ struct WebKitTab {
     mobile: bool,
     shm_path: PathBuf,
     frame_seq: u64,
+    document_generation: Rc<Cell<u64>>,
     last_frame_sig: u64,
     dirty: Rc<Cell<bool>>,
     closed: Rc<Cell<bool>>,
@@ -884,6 +885,7 @@ impl WebKitEngine {
         });
 
         let state = Rc::new(RefCell::new(TabRuntimeState::new(initial_url)));
+        let document_generation = Rc::new(Cell::new(0u64));
         Self::wire_webview_signals(
             &id,
             &profile_id,
@@ -896,6 +898,7 @@ impl WebKitEngine {
             &picker_active,
             &dirty,
             &closed,
+            &document_generation,
         );
 
         let shm_path = ctx
@@ -917,6 +920,7 @@ impl WebKitEngine {
             mobile: false,
             shm_path,
             frame_seq: 0,
+            document_generation,
             last_frame_sig: 0,
             dirty,
             closed,
@@ -941,6 +945,7 @@ impl WebKitEngine {
         picker_active: &Rc<Cell<bool>>,
         dirty: &Rc<Cell<bool>>,
         closed: &Rc<Cell<bool>>,
+        document_generation: &Rc<Cell<u64>>,
     ) {
         // Track load lifecycle, URL/title, back/forward state, and history on Finished.
         let st_load = state.clone();
@@ -948,6 +953,7 @@ impl WebKitEngine {
         let prof_load = profile_id.to_owned();
         let picker_nav = picker_active.clone();
         let dirty_load = dirty.clone();
+        let document_generation_load = document_generation.clone();
         let app_load = ctx.appearance.clone();
         let crash_attempts = Rc::new(Cell::new(0u32));
         let crash_attempts_load = crash_attempts.clone();
@@ -966,6 +972,7 @@ impl WebKitEngine {
                     st.is_loading = true;
                 }
                 LoadEvent::Committed => {
+                    document_generation_load.set(document_generation_load.get().wrapping_add(1));
                     st.load_state = LoadState::Committed;
                     st.is_loading = true;
                     picker_nav.set(false);
@@ -1178,6 +1185,7 @@ impl WebKitEngine {
             scale: tab.scale,
             shm_path: tab.shm_path.to_string_lossy().into_owned(),
             frame_seq: tab.frame_seq,
+            document_generation: tab.document_generation.get(),
         }
     }
 }

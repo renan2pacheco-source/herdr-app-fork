@@ -1046,6 +1046,21 @@ fn check_expect_url(engine: &WebKitEngine, tab_id: &str, expect_url: Option<&str
     Ok(())
 }
 
+fn actual_document_generation(engine: &WebKitEngine, tab_id: &str) -> u64 {
+    engine.list_tabs()
+        .into_iter()
+        .find(|tab| tab.id == tab_id)
+        .map(|tab| tab.document_generation)
+        .unwrap_or(0)
+}
+
+fn check_document_generation(expected: Option<u64>, actual: u64) -> Result<()> {
+    if let Some(expected) = expected {
+        anyhow::ensure!(expected == actual, "browser_document_changed: generation changed from {expected} to {actual}");
+    }
+    Ok(())
+}
+
 fn nav_summary(engine: &WebKitEngine, tab_id: &str) -> Result<serde_json::Value> {
     let tab = engine
         .list_tabs()
@@ -1746,7 +1761,14 @@ fn dispatch_rpc(
             } else {
                 lines.join("\n")
             };
+            let document_generation = engine.list_tabs()
+                .into_iter()
+                .find(|tab| tab.id == tab_id)
+                .map(|tab| tab.document_generation)
+                .unwrap_or(0);
             Ok(json!({
+                "tab_id": tab_id,
+                "document_generation": document_generation,
                 "url": val.get("url").cloned().unwrap_or(json!("")),
                 "title": val.get("title").cloned().unwrap_or(json!("")),
                 "content": content,
@@ -1788,6 +1810,7 @@ fn dispatch_rpc(
         "page.click" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            check_document_generation(p.get("document_generation").and_then(|v| v.as_u64()), actual_document_generation(engine, &tab_id))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let expr = herdr_browser::scripts::action_click_js_indexed(target, index)?;
@@ -1796,6 +1819,7 @@ fn dispatch_rpc(
         "page.fill" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
             check_expect_url(engine, &tab_id, p.get("expect_url").and_then(|v| v.as_str()))?;
+            check_document_generation(p.get("document_generation").and_then(|v| v.as_u64()), actual_document_generation(engine, &tab_id))?;
             let target = p.get("target").and_then(|v| v.as_str()).context("target required")?;
             let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
             let index = p.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -2214,6 +2238,13 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_document_generation_is_rejected() {
+        assert!(check_document_generation(Some(3), 4).is_err());
+        assert!(check_document_generation(Some(3), 3).is_ok());
+        assert!(check_document_generation(None, 4).is_ok());
+    }
 
     #[test]
     fn rpc_wait_concurrency_classification() {
