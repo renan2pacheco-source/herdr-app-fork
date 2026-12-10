@@ -413,6 +413,23 @@
                               "bare": true
                             }
                           }
+                        },
+                        {
+                          "id": "browser",
+                          "type": "block",
+                          "content": {
+                            "mod": "herdr-browser"
+                          }
+                        },
+                        {
+                          "id": "herdr-sim",
+                          "type": "block",
+                          "content": {
+                            "mod": "herdr-sim",
+                            "props": {
+                              "frames": "panel"
+                            }
+                          }
                         }
                       ]
                     }
