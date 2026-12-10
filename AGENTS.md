@@ -6,6 +6,14 @@ maintains it.
 
 If AGENTS.local.md exists, read it too: the maintainer's local rules.
 
+## Local fork — work freely, no upstream approval
+
+This checkout is a personal **local fork** (`renan2pacheco-source/herdr-app-fork`, git remote `github-private`). Every change made here is local fork work, not an upstream contribution waiting for review.
+
+The upstream rules in this file about asking Can (`ogulcancelik`), waiting for his go, opening a PR against `herdrdev/herdr-app`, and "Can approves; merges are squashed" apply to the **upstream repository only**. They do **not** gate edits, commits, branches, or pushes in this fork. Agents working in this checkout may freely modify files, commit, and push to `github-private` without Can's approval. All changes stay local to this fork unless Renan explicitly asks to open an upstream PR or release.
+
+Still required: run the relevant tests before pushing (`just test` for the app/shell/scripts; `cargo test` inside `crates/herdr-browser` for the browser crate), never commit secrets or personal/health data, and never create release tags (`v*`) or upstream PRs without Renan's explicit request.
+
 ## Compatibility
 
 Preserve compatibility with released versions and installed user data.
@@ -21,6 +29,8 @@ tagging a release, run `just api-bless` so shipped additions advance the
 is behind `api/`).
 
 ## Before you grow the app's core: ask Can
+
+> **Fork note:** this "ask Can and wait for his go" gate is upstream-only. Local work in this fork does not need it — see "Local fork — work freely, no upstream approval" at the top.
 
 The app's core (the model, machine layout documents, commands, and shared mod APIs)
 stays small; everything else is mods. Before adding anything to it, answer
@@ -90,6 +100,8 @@ on your screen. Never fake input on a real display. Run `scripts/sandbox
 down` when done.
 
 ## Contributing
+
+> **Fork note:** this upstream PR/approval/release flow applies to `herdrdev/herdr-app`. Pushes to this fork's `github-private` remote do not need Can's approval — see "Local fork — work freely, no upstream approval" at the top. The upstream "no AI co-author lines" convention is for upstream PRs; local fork commits keep the tool-generated co-author trailer.
 
 Work on a branch and open a pull request to `master`. CI must pass and Can
 approves; merges are squashed. Commit messages: lowercase conventional
