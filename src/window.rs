@@ -546,6 +546,9 @@ pub struct AppWindow {
     watched: Watched,
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
+    /// Addresses this core has listed as live since the app started: an end for an
+    /// address never seen here is a restarted/rebooted core, not a manual exit.
+    seen_live: HashSet<String>,
     listed_once: bool,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
@@ -675,6 +678,7 @@ impl AppWindow {
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
+            seen_live: HashSet::new(),
             listed_once: false,
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
@@ -2632,6 +2636,7 @@ impl AppWindow {
             obj.remove(crate::hc::AGENT_SINCE);
         }
         self.live = live;
+        self.seen_live.extend(self.live.keys().cloned());
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);
@@ -2851,6 +2856,16 @@ impl AppWindow {
                 self.cwds.insert(addr.clone(), cwd.clone());
                 let repo = last.as_ref().is_none_or(|l| l.cwd != cwd || l.repo); // until git says otherwise
                 self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo });
+                // Persist how to resume this pane after a core restart/reboot, before
+                // the folder-info task below takes ownership of `cwd`.
+                if let Some(pane) = self.model.pane_of(addr.as_str()) {
+                    let app = rec.pointer("/program/key").and_then(Value::as_str)
+                        .or_else(|| rec.pointer("/report/app").and_then(Value::as_str));
+                    let argv = resume_space_agent(app);
+                    if self.model.update_relaunch(&pane, &cwd, argv.as_deref()) {
+                        moved = true;
+                    }
+                }
                 // Another machine's terminal (`vps/t7`): git runs there.
                 todo.entry((addr.split_once('/').map(|(m, _)| m.to_owned()), cwd)).or_insert_with(Vec::new).push(addr.clone());
             } else if let Some(last) = last {
@@ -3153,20 +3168,55 @@ impl AppWindow {
                     changed = true;
                 }
             } else if self.model.address_of(&pane).as_deref() == Some(&addr) {
-                let closed = match result {
-                    Ok(v) => matches!(v["reason"].as_str(), Some("exited" | "killed")),
-                    Err(e) => crate::hc::error_kind(&e) == Some("not_found"),
+                let (closed, not_found) = match &result {
+                    Ok(v) => (matches!(v["reason"].as_str(), Some("exited" | "killed")), false),
+                    Err(e) => {
+                        let nf = crate::hc::error_kind(e) == Some("not_found");
+                        (nf, nf)
+                    }
                 };
-                // A sleeping/waking space owns this dead terminal: keep its panes
-                // and snapshot for wake instead of pruning the whole workspace.
-                if closed && !self.model.pane_sleep_managed(&pane) {
-                    self.notify_launch_failure(&addr, window, cx);
-                    self.model.remove_pane(&pane);
-                    changed = true;
+                if closed {
+                    if self.model.pane_sleep_managed(&pane) {
+                        // Sleep/wake killed this on purpose; the skeleton stays for wake.
+                    } else if not_found
+                        && !self.seen_live.contains(&addr)
+                        && self.recover_lost_after_restart(&pane, window, cx)
+                    {
+                        // The current core never ran this saved terminal: the server
+                        // restarted without it (a reboot). Keep the workspace skeleton
+                        // and mark it sleeping with its resume info; the person wakes
+                        // it on click and the known agents continue via their CLI flags.
+                        changed = true;
+                    } else {
+                        self.notify_launch_failure(&addr, window, cx);
+                        self.model.remove_pane(&pane);
+                        changed = true;
+                    }
                 }
             }
         }
         if changed { self.sync(window, cx); }
+    }
+
+    /// Orca-style reboot recovery: a terminal from the saved document is unknown to
+    /// the current core (`not_found`) and was never seen live this session, so the
+    /// server restarted without it. Keep the workspace and persist it as `sleeping`
+    /// with the saved cwd/agent resume argv; the existing `space.wake` respawns it on
+    /// click. Returns false when there is nothing to recover (caller prunes normally).
+    fn recover_lost_after_restart(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(space_id) = self.model.space_of(pane).map(|s| s.id.clone()) else { return false; };
+        if self.model.space(&space_id).and_then(|s| s.sleep_state()).is_some() {
+            return false;
+        }
+        let Some(state) = self.model.recovery_sleep_state(&space_id) else { return false; };
+        {
+            let Some(space) = self.model.space_mut(&space_id) else { return false; };
+            space.set_sleep_state(state);
+        }
+        self.save();
+        self.publish(cx);
+        self.flush_documents(false, window, cx);
+        true
     }
 
     fn just_born(&self, addr: &str) -> bool {

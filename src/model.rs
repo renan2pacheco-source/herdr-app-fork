@@ -304,6 +304,96 @@ impl Model {
             })
     }
 
+    /// Upserts the saved relaunch info (cwd + agent resume argv) for a pane, kept
+    /// in the unknown document field `rest.relaunch` so it round-trips with no API
+    /// change. Returns whether anything changed (caller then persists).
+    pub fn update_relaunch(&mut self, pane_id: &str, cwd: &str, argv: Option<&[String]>) -> bool {
+        let Some(space_id) = self.space_of(pane_id).map(|s| s.id.clone()) else { return false };
+        let tab_id = self.tab_of(pane_id).map(|t| t.id.clone());
+        let Some(space) = self.space_mut(&space_id) else { return false };
+        let Some(panes) = space
+            .rest
+            .entry("relaunch".to_owned())
+            .or_insert_with(|| json!({ "version": 1, "panes": {} }))
+            .get_mut("panes")
+            .and_then(|p| p.as_object_mut())
+        else {
+            return false;
+        };
+        let Some(obj) = panes.entry(pane_id.to_owned()).or_insert_with(|| json!({})).as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(tab) = tab_id {
+            if obj.get("tab").and_then(Value::as_str) != Some(tab.as_str()) {
+                obj.insert("tab".into(), json!(tab));
+                changed = true;
+            }
+        }
+        if !cwd.is_empty() && obj.get("cwd").and_then(Value::as_str) != Some(cwd) {
+            obj.insert("cwd".into(), json!(cwd));
+            changed = true;
+        }
+        if let Some(argv) = argv {
+            let value = json!(argv);
+            if obj.get("argv") != Some(&value) {
+                obj.insert("argv".into(), value);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Builds the persisted `sleeping` snapshot for a space whose terminals the
+    /// core lost after a restart/reboot. Panes, tabs and order stay; wake respawns
+    /// each one in its saved cwd with the saved agent resume argv. Returns None when
+    /// the space has no terminal pane to restore.
+    pub fn recovery_sleep_state(&self, space_id: &str) -> Option<Value> {
+        let space = self.space(space_id)?;
+        let relaunch = space
+            .rest
+            .get("relaunch")
+            .and_then(|r| r.get("panes"))
+            .and_then(|p| p.as_object());
+        let mut panes = Vec::new();
+        for tab in &space.tabs {
+            for node in tab.root.terminals() {
+                let Some(address) = node.terminal() else { continue };
+                let pane_id = node.id.clone();
+                let info = relaunch.and_then(|p| p.get(&pane_id));
+                let cwd = info
+                    .and_then(|i| i["cwd"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| space.folder.clone());
+                let argv = info.and_then(|i| i.get("argv")).cloned().unwrap_or_else(|| json!([]));
+                let name = node.title.clone();
+                panes.push(json!({
+                    "space": space.id,
+                    "tab": tab.id,
+                    "pane": pane_id,
+                    "terminal": address,
+                    "cwd": cwd,
+                    "name": name,
+                    "argv": argv
+                }));
+            }
+        }
+        if panes.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "version": 1,
+            "state": "sleeping",
+            "machine": space.machine,
+            "panes": panes,
+            "targets": [],
+            "restored": [],
+            "error": null,
+            "recovered": true
+        }))
+    }
+
     /// The tab holding a node (pane, container).
     pub fn tab_of(&self, node: &str) -> Option<&Tab> {
         self.tabs().find(|c| c.root.find(node).is_some())
@@ -835,6 +925,58 @@ mod tests {
         assert!(m.pane_sleep_managed("p"));
         m.space_mut("s").unwrap().clear_sleep_state();
         assert!(!m.pane_sleep_managed("p"));
+    }
+
+    #[test]
+    fn relaunch_info_persists_cwd_argv_and_feeds_recovery_sleep_state() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+
+        // Unknown pane: nothing stored.
+        assert!(!m.update_relaunch("nope", "/x", None));
+
+        // First sighting stores tab, cwd and the agent resume argv.
+        let argv = vec!["claude".to_string(), "--continue".to_string()];
+        assert!(m.update_relaunch("p", "/work/sub", Some(&argv)));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p"];
+        assert_eq!(relaunch["tab"], json!("t"));
+        assert_eq!(relaunch["cwd"], json!("/work/sub"));
+        assert_eq!(relaunch["argv"], json!(["claude", "--continue"]));
+
+        // A later update without argv keeps the saved resume command and, as nothing
+        // changed, reports no update.
+        assert!(!m.update_relaunch("p", "/work/sub", None));
+        assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["p"]["argv"], json!(["claude", "--continue"]));
+        // Same data again: no change.
+        assert!(!m.update_relaunch("p", "/work/sub", Some(&argv)));
+
+        // Recovery builds a sleeping snapshot the wake command accepts.
+        let state = m.recovery_sleep_state("s").expect("recovery state");
+        assert_eq!(state["version"], json!(1));
+        assert_eq!(state["state"], json!("sleeping"));
+        assert_eq!(state["recovered"], json!(true));
+        let panes = state["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0]["pane"], json!("p"));
+        assert_eq!(panes[0]["tab"], json!("t"));
+        assert_eq!(panes[0]["cwd"], json!("/work/sub"));
+        assert_eq!(panes[0]["argv"], json!(["claude", "--continue"]));
+
+        // Marking the space with it makes the pane sleep-managed (no prune) and sleeping.
+        m.space_mut("s").unwrap().set_sleep_state(state);
+        assert!(m.pane_sleep_managed("p"));
+        assert!(m.space("s").unwrap().sleeping());
+    }
+
+    #[test]
+    fn recovery_without_saved_relaunch_falls_back_to_space_folder_and_shell() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+        let state = m.recovery_sleep_state("s").expect("recovery state");
+        let pane = &state["panes"][0];
+        assert_eq!(pane["cwd"], json!("/work"));
+        assert_eq!(pane["argv"], json!([]));
+        assert_eq!(state["state"], json!("sleeping"));
     }
 
     #[test]
