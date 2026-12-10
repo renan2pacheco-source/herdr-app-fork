@@ -187,7 +187,9 @@ retry or replay an action after timeout.
 `query <target>` reads structured attributes/properties; targets accept CSS,
 `@eN`, `role=`, `label=` and `text=`. Actions accept `--index <n>` (0-based)
 to choose a matching occurrence. `snapshot --json` returns structured `refs`
-and `lines`.
+and `lines`, plus `tab_id` and `document_generation`; pass that
+`document_generation` to `click`/`fill` so a stale ref fails with
+`browser_document_changed`.
 See `defaults/AGENTS.md` → "Browser for agents" for the complete workflow.
 
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;

@@ -2221,11 +2221,12 @@ fn agent_help_text() -> &'static str {
          \x20 open <url> [--profile <id>] [--show] [--wait]\n\
          \x20 tabs | switch <tab_id> | close <tab_id> | goto <url> [--wait] | back | forward | reload [--hard] | stop\n\
          \x20 wait [--tab <id>] [--load domcontentloaded|load] [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>]\n\
-         \x20 snapshot [--interactive] [--delta] [--full] [--selector <target>] [--depth <n>] [--urls] [--expect-url <substr>]\n\
-         \x20 snapshot --json returns structured refs/lines\n\
+         \x20 snapshot [--interactive] [--delta] [--full] [--selector <target>] [--depth <n>] [--urls] [--expect-url <substr>] [--json]\n\
+         \x20 snapshot --json returns structured refs/lines plus tab_id and document_generation\n\
          \x20 text [--selector <target>] [--index <n>] [--expect-url <substr>]\n\
          \x20 query <target> [--attr <name>]... [--prop <name>]... [--all] [--text] [--index <n>]\n\
          \x20 click <target> [--index <n>] | fill <target> [--index <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
+         \x20 click/fill accept document_generation from a snapshot to reject stale refs with browser_document_changed.\n\
          \x20 select <target> <value> [--index <n>] | check <target> [--index <n>] | uncheck <target> [--index <n>] | hover <target> [--index <n>] | focus <target> [--index <n>]\n\
          \x20 Targets accept CSS, @eN, role=NAME, label=TEXT, or text=TEXT; --index is 0-based.\n\
          \x20 dialog accept [--text <v>] | dialog dismiss\n\
@@ -2267,11 +2268,22 @@ mod tests {
     }
 
     #[test]
-    fn agent_help_documents_structured_queries_and_target_locators() {
+    fn agent_help_text_contains_current_contract() {
         let help = agent_help_text();
-        for expected in ["query", "--index", "role=NAME", "snapshot --json"] {
+        for expected in [
+            "query",
+            "--index",
+            "role=NAME",
+            "snapshot --json",
+            "--timeout-ms",
+            "--tab <id>",
+            "--expect-url",
+            "document_generation",
+            "browser_document_changed",
+        ] {
             assert!(help.contains(expected), "agent help should contain {expected}");
         }
+        assert!(!help.contains("snapshot --json --delta"));
     }
 
     #[test]
