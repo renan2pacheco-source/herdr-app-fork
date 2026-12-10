@@ -265,12 +265,7 @@ impl WebKitEngine {
         let data = image.data().map_err(|e| anyhow::anyhow!("snapshot pixels unreadable: {e}"))?;
         anyhow::ensure!(stride >= width as usize * 4 && data.len() >= stride * height as usize, "snapshot pixel buffer is too short");
         let src: &[u8] = &data;
-        let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
-        let step = (src.len() / 4096).max(1) | 1;
-        for (i, &b) in src.iter().step_by(step).enumerate() {
-            sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
-            sig = sig.wrapping_mul(0x100000001b3);
-        }
+        let sig = frame_signature(src, width, height);
         {
             let tab = self.tabs.get_mut(tab_id).context("benchmark tab missing")?;
             if sig == tab.last_frame_sig
@@ -606,13 +601,8 @@ impl WebKitEngine {
                                 capture_stage_metrics.record_cairo_data(started.elapsed());
                             }
                             let src: &[u8] = &data;
-                            let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
                             let hash_started = capture_timing_enabled.then(Instant::now);
-                            let step = (src.len() / 4096).max(1) | 1;
-                            for (i, &b) in src.iter().step_by(step).enumerate() {
-                                sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
-                                sig = sig.wrapping_mul(0x100000001b3);
-                            }
+                            let sig = frame_signature(src, w, h);
                             if let Some(started) = hash_started {
                                 capture_stage_metrics.record_hash(started.elapsed());
                             }
@@ -663,13 +653,8 @@ impl WebKitEngine {
                     if let Some(started) = pixbuf_started {
                         capture_stage_metrics.record_pixbuf_data(started.elapsed());
                     }
-                    let mut sig: u64 = ((w as u64) << 32) ^ (h as u64) ^ 0xcbf29ce484222325;
                     let hash_started = capture_timing_enabled.then(Instant::now);
-                    let step = (src.len() / 4096).max(1) | 1;
-                    for (i, &b) in src.iter().step_by(step).enumerate() {
-                        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
-                        sig = sig.wrapping_mul(0x100000001b3);
-                    }
+                    let sig = frame_signature(src, w, h);
                     if let Some(started) = hash_started {
                         capture_stage_metrics.record_hash(started.elapsed());
                     }
@@ -2145,14 +2130,9 @@ fn capture_snapshot_frame(
     if let Some(started) = started {
         metrics.record_snapshot_data(started.elapsed());
     }
-    let src: &[u8] = &data;
-    let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
     let hash_started = timing.then(Instant::now);
-    let step = (src.len() / 4096).max(1) | 1;
-    for (i, &b) in src.iter().step_by(step).enumerate() {
-        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
-        sig = sig.wrapping_mul(0x100000001b3);
-    }
+    let src: &[u8] = &data;
+    let sig = frame_signature(src, width, height);
     if let Some(started) = hash_started {
         metrics.record_hash(started.elapsed());
     }
@@ -2183,6 +2163,23 @@ fn capture_snapshot_frame(
     tab.frame_seq = tab.frame_seq.wrapping_add(1);
     tab.dirty.set(false);
     true
+}
+
+const FRAME_SIGNATURE_LANES: usize = 256;
+
+fn frame_signature(src: &[u8], width: u32, height: u32) -> u64 {
+    let mut fold = [0u8; FRAME_SIGNATURE_LANES];
+    for chunk in src.chunks(FRAME_SIGNATURE_LANES) {
+        for (lane, &b) in fold.iter_mut().zip(chunk) {
+            *lane ^= b;
+        }
+    }
+    let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
+    for (i, &b) in fold.iter().enumerate() {
+        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        sig = sig.wrapping_mul(0x100000001b3);
+    }
+    sig
 }
 
 fn copy_cairo_rows(src: &[u8], width: usize, height: usize, stride: usize, dst: &mut [u8]) {
@@ -2238,6 +2235,29 @@ fn secure_private_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_hash_detects_change_outside_sampled_byte() {
+        let mut frame = vec![0u8; 1920 * 1080 * 4];
+        let base = frame_signature(&frame, 1920, 1080);
+        for offset in [1usize, 4096, 100_003, frame.len() / 2 + 17, frame.len() - 2] {
+            frame[offset] = 7;
+            assert_ne!(frame_signature(&frame, 1920, 1080), base, "change at byte {offset} was missed");
+            frame[offset] = 0;
+        }
+        assert_eq!(frame_signature(&frame, 1920, 1080), base);
+        assert_ne!(frame_signature(&frame, 1280, 1080), base);
+        assert_ne!(frame_signature(&frame, 1920, 720), base);
+    }
+
+    #[test]
+    fn frame_hash_covers_tiny_buffers_exactly() {
+        let a = [1u8, 2, 3, 4];
+        let mut b = a;
+        assert_eq!(frame_signature(&a, 1, 1), frame_signature(&b, 1, 1));
+        b[3] = 9;
+        assert_ne!(frame_signature(&a, 1, 1), frame_signature(&b, 1, 1));
+    }
 
     #[test]
     fn active_tab_is_polled_for_snapshots_even_when_not_dirty() {
