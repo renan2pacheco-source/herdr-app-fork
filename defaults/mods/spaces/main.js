@@ -31,48 +31,14 @@ function setAutoSleepConfig(next) {
   });
 }
 
-function agentResumeArgv(pane) {
-  const key = pane?.program?.key;
-  const app = pane?.app || key;
-  if (key === "claude" || app === "claude-code") return ["claude", "--continue"];
-  if (key === "codex" || app === "codex") return ["codex", "resume", "--last"];
-  if (key === "opencode" || app === "opencode") return ["opencode", "--continue"];
-    if (key === "cursor" || app === "cursor" || app === "cursor-agent") return ["cursor-agent", "--continue"];
-    if (key === "command-code" || app === "command-code" || app === "commandcode") return ["commandcode", "--continue"];
-    if (key === "vibe" || app === "vibe" || app === "vibe-rs" || app === "mistral-vibe") return ["vibe", "--continue"];
-  return null;
-}
-
+// Sleep now lives in the app (`space.sleep`): the space, its tabs and panes
+// stay in place with their ids and order while the core ends their terminals;
+// `space.wake` restarts them (known agents resume). Snapshots saved by the
+// old mod-side sleep are still woken by wakeSpace below.
 function sleepSpace(spaceId) {
   const space = spaces().find((s) => s.id === spaceId);
-  if (!space) return false;
-  const allPanes = panes();
-  const colors = shared("space.colors") ?? {};
-  const folder = place(space, allPanes) || "";
-  const tabs = (space.tabs ?? []).map((tab) => ({
-    name: tab.named ? tab.name : "",
-    panes: allPanes
-      .filter((p) => p.tab === tab.id)
-      .map((p) => ({
-        cwd: p.cwd || folder,
-        mod: p.mod ?? null,
-        name: p.name ?? null,
-        argv: agentResumeArgv(p),
-      })),
-  }));
-  const snap = {
-    id: `${space.id}:${Date.now()}`,
-    name: space.name,
-    named: Boolean(space.named),
-    folder,
-    machine: space.machine ?? null,
-    branch: space.branch ?? null,
-    color: colors[space.id] ?? null,
-    sleptAt: Date.now(),
-    tabs,
-  };
-  setShared(SLEEPING_KEY, [snap, ...getSleepingSpaces()].slice(0, 50));
-  run("space.close", { id: space.id, confirmed: true });
+  if (!space || space.sleeping) return false;
+  run("space.sleep", { id: space.id });
   return true;
 }
 
@@ -431,7 +397,7 @@ export default class Spaces extends View {
     if (!cfg.enabled) return;
     const cutoff = cfg.idleMinutes * 60000;
     for (const s of sp) {
-      if (s.active || s.status === "working" || s.status === "blocked") continue;
+      if (s.active || s.sleeping || s.status === "working" || s.status === "blocked") continue;
       const last = this.lastActivity[s.id] ?? now;
       if (now - last >= cutoff) {
         if (sleepSpace(s.id)) delete this.lastActivity[s.id];
@@ -831,7 +797,10 @@ export default class Spaces extends View {
         if (from !== null && over === w.id && from !== w.id) {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) run("space.select", { id: w.id });
+        } else if (from === w.id) {
+          if (w.sleeping) run("space.wake", { id: w.id });
+          else run("space.select", { id: w.id });
+        }
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
@@ -841,7 +810,8 @@ export default class Spaces extends View {
           .items_center()
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(spaceAvatar(w.name))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
+          .when(w.sleeping, el => el.child(svg("mods/workspace-chrome/moon.svg").size(12).flex_none().text_color(t.dim)))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(w.sleeping ? t.dim : t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
   }
@@ -857,13 +827,16 @@ export default class Spaces extends View {
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click(() => { if (w.sleeping) run("space.wake", { id: w.id }); else run("space.select", { id: w.id }); })
       .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
   sleepingSection(t, cx) {
-    const sleeping = getSleepingSpaces();
+    // Only snapshots from the old mod-side sleep; spaces sleeping through
+    // `space.sleep` stay as rows in the normal list above.
+    const live = spaces();
+    const sleeping = getSleepingSpaces().filter((snap) => !live.some((s) => snap.id.startsWith(`${s.id}:`)));
     if (!sleeping.length) return [];
     const header = h_flex()
       .id("sleeping-header")

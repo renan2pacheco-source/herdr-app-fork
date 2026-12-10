@@ -341,6 +341,75 @@ mod tests {
         assert!(!serde_json::to_string(&Document::capture(&model(), None)).unwrap().contains("rest"), "nothing extra: no field");
     }
 
+
+    #[test]
+    fn sleep_and_unknown_fields_roundtrip_through_capture_and_replace() {
+            let text = serde_json::json!({
+                "spaces": [{
+                    "id": "s", "name": "work", "folder": "/work", "future_space": {"keep": true},
+                    "sleep": {
+                        "state": "sleeping",
+                        "panes": [{"pane": "p", "cwd": "/work/src", "argv": ["claude", "--continue"]}],
+                        "killed": ["t1"]
+                    },
+                    "tabs": [{
+                        "id": "t", "name": "build",
+                        "root": {"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]},
+                        "future_tab": ["preserved"]
+                    }]
+                }]
+            });
+            let read: Document = serde_json::from_value(text.clone()).unwrap();
+            let mut model = Model::default();
+            read.replace(&mut model, None);
+            assert_eq!(
+                model.space("s").unwrap().rest["sleep"],
+                text["spaces"][0]["sleep"]
+            );
+
+            let written = serde_json::to_value(Document::capture(&model, None)).unwrap();
+            assert_eq!(written["spaces"][0]["sleep"], text["spaces"][0]["sleep"]);
+            assert_eq!(
+                written["spaces"][0]["future_space"],
+                text["spaces"][0]["future_space"]
+            );
+            assert_eq!(
+                written["spaces"][0]["tabs"][0]["future_tab"],
+                text["spaces"][0]["tabs"][0]["future_tab"]
+            );
+        }
+
+    #[test]
+    fn legacy_document_without_sleep_stays_without_sleep() {
+            let text = serde_json::json!({
+                "spaces": [{
+                    "id": "s", "name": "work", "folder": "/work", "future": 7,
+                    "tabs": [{"id":"t","name":"","root":{"id":"t","type":"row","children":[{"id":"p","type":"block","content":{"terminal":"t1"}}]}}]
+                }]
+            });
+            let doc: Document = serde_json::from_value(text.clone()).unwrap();
+            let mut model = Model::default();
+            doc.replace(&mut model, None);
+            assert!(!model.space("s").unwrap().rest.contains_key("sleep"));
+            assert_eq!(
+                serde_json::to_value(Document::capture(&model, None)).unwrap(),
+                text
+            );
+        }
+
+    #[test]
+    fn explicit_null_sleep_roundtrips_as_an_unknown_space_field() {
+            let text = serde_json::json!({"spaces":[{"id":"s","name":"","folder":"","sleep":null,"tabs":[{"id":"t","name":"","root":{"id":"","type":"row","children":[]}}]}]});
+            let doc: Document = serde_json::from_value(text.clone()).unwrap();
+            let mut model = Model::default();
+            doc.replace(&mut model, None);
+            assert!(model.space("s").unwrap().rest.contains_key("sleep"));
+            assert_eq!(
+                serde_json::to_value(Document::capture(&model, None)).unwrap(),
+                text
+            );
+        }
+
     #[test]
     fn shared_fields_can_be_omitted() {
         let doc: Document = serde_json::from_value(serde_json::json!({"spaces":[{"id":"s","tabs":[{"id":"t"}]}]})).unwrap();

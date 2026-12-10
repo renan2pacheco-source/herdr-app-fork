@@ -147,6 +147,8 @@ export interface SpaceInfo {
   branch: string | null;
   /** The shown space. */
   active: boolean;
+  /** Sleeping (space.sleep): terminals ended, panes kept for space.wake. */
+  sleeping: boolean;
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];

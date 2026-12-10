@@ -153,6 +153,26 @@ impl Tab {
 }
 
 impl Space {
+    pub fn sleeping(&self) -> bool {
+        self.rest.get("sleep").and_then(Value::as_object)
+            .and_then(|sleep| sleep.get("state")).and_then(Value::as_str)
+            == Some("sleeping")
+    }
+
+    pub fn sleep_state(&self) -> Option<&Value> {
+        self.rest.get("sleep")
+    }
+
+    pub fn set_sleep_state(&mut self, state: Value) {
+        self.rest.insert("sleep".into(), state);
+    }
+
+    pub fn clear_sleep_state(&mut self) {
+        self.rest.remove("sleep");
+    }
+}
+
+impl Space {
     pub fn tab(&self, id: &str) -> Option<&Tab> {
         self.tabs.iter().find(|c| c.id == id)
     }
@@ -170,6 +190,19 @@ impl Space {
 }
 
 impl Model {
+    /// Repoint one existing terminal pane without changing its id or tree position.
+    pub fn replace_pane_terminal(&mut self, pane: &str, address: &str) -> bool {
+        let Some(node) = self.tabs().find_map(|tab| tab.root.find(pane)) else { return false };
+        if node.terminal().is_none() { return false; }
+        let Some(node) = self.spaces.iter_mut().flat_map(|space| &mut space.tabs)
+            .find_map(|tab| tab.root.find_mut(pane)) else { return false };
+        if let crate::layout::Kind::Block { content: Content::Terminal { terminal } } = &mut node.kind {
+            *terminal = address.to_owned();
+            true
+        } else {
+            false
+        }
+    }
     pub fn fresh_id(&mut self, prefix: &str) -> String {
         use std::hash::{BuildHasher, Hasher};
         let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -698,6 +731,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
         "machine": p.machine,
         "branch": branch,
         "active": m.active.as_deref() == Some(&p.id),
+        "sleeping": p.sleeping(),
         "status": m.rollup(&all),
         "tabs": tabs,
     })
@@ -736,6 +770,68 @@ mod tests {
         m.space_mut("p1").unwrap().name = "api".into();
         assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "api");
     }
+
+
+    #[test]
+    fn space_sleep_state_can_be_set_read_and_cleared() {
+            let mut m = Model::default();
+            m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+            let space = m.space_mut("s").unwrap();
+            assert!(!space.sleeping());
+            assert!(space.sleep_state().is_none());
+
+            let state = json!({"state":"sleeping","panes":[{"pane":"p","cwd":"/work"}]});
+            space.set_sleep_state(state.clone());
+            assert!(space.sleeping());
+            assert_eq!(space.sleep_state(), Some(&state));
+
+            space.clear_sleep_state();
+            assert!(!space.sleeping());
+            assert!(space.sleep_state().is_none());
+        }
+
+    #[test]
+    fn replacing_terminal_keeps_pane_ids_and_tree_and_rejects_nonterminals() {
+            let mut m = Model::default();
+            m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "old"));
+            m.split_with(
+                "p",
+                Axis::Row,
+                Node::block(
+                    "mod-pane",
+                    Content::Mod {
+                        name: "viewer".into(),
+                        props: Value::Null,
+                    },
+                ),
+            );
+            let before = m.tab("t").unwrap().root.clone();
+            assert!(m.replace_pane_terminal("p", "new"));
+            let root = &m.tab("t").unwrap().root;
+            assert_eq!(
+                root.panes()
+                    .iter()
+                    .map(|pane| pane.id.as_str())
+                    .collect::<Vec<_>>(),
+                before
+                    .panes()
+                    .iter()
+                    .map(|pane| pane.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(root.find("p").unwrap().terminal(), Some("new"));
+            assert_eq!(root.find("mod-pane"), before.find("mod-pane"));
+            assert_eq!(
+                root.find("t").unwrap().children().len(),
+                before.find("t").unwrap().children().len()
+            );
+            assert!(!m.replace_pane_terminal("mod-pane", "unexpected"));
+            assert!(!m.replace_pane_terminal("missing", "unexpected"));
+            assert_eq!(
+                m.tab("t").unwrap().root.find("p").unwrap().terminal(),
+                Some("new")
+            );
+        }
 
     #[test]
     fn alerts_follow_herdr() {

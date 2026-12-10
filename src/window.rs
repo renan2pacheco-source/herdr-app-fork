@@ -3285,6 +3285,368 @@ impl AppWindow {
         self.kill(doomed, cx);
     }
 
+    fn sleep_space(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(id) = id.or_else(|| self.model.active.clone()) else {
+                return self.fail("no space to sleep");
+            };
+            let Some(space) = self.model.space(&id).cloned() else {
+                return self.fail(format!("no space {id:?}"));
+            };
+            let prior = space.sleep_state().cloned();
+            if space.sleeping() {
+                return self.fail(format!("space {id:?} is already sleeping"));
+            }
+            if let Some(state) = &prior
+                && (state["version"] != 1 || state["state"] != "stopping")
+            {
+                return self.fail(format!("space {id:?} has an unsupported sleep state"));
+            }
+            let machine = space.machine.clone();
+            if let Err(error) = self.require_document(machine.as_deref()) {
+                return self.fail(error);
+            }
+
+            let panes: Vec<Value> = if let Some(panes) =
+                prior.as_ref().and_then(|s| s["panes"].as_array())
+            {
+                panes.clone()
+            } else {
+                space.tabs.iter().flat_map(|tab| {
+                tab.root.terminals().into_iter().filter_map(|node| {
+                    let address = node.terminal()?;
+                    let record = self.live.get(address);
+                    let program = self.program(address);
+                    let key = program["key"].as_str().or_else(|| record.and_then(|r| r.pointer("/report/app").and_then(Value::as_str)));
+                    let argv = resume_space_agent(key).map(|argv| json!(argv));
+                    Some(json!({
+                        "space": space.id, "tab": tab.id, "pane": node.id,
+                        "terminal": address, "cwd": self.cwds.get(address).cloned().unwrap_or_else(|| space.folder.clone()),
+                        "name": node.title, "argv": argv
+                    }))
+                })
+            }).collect()
+            };
+            let state = if let Some(prior) = prior {
+                prior
+            } else {
+                let roots: Vec<String> = panes
+                    .iter()
+                    .filter_map(|p| p["terminal"].as_str().map(str::to_owned))
+                    .collect();
+                let legacy =
+                    |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
+                let targets = kill_targets(roots, &self.model, &self.live, legacy);
+                json!({
+                    "version": 1, "state": "stopping", "machine": machine,
+                    "panes": panes,
+                    "targets": targets.iter().map(|terminal| json!({"terminal":terminal,"done":false})).collect::<Vec<_>>(),
+                    "error": null
+                })
+            };
+            let targets: Vec<String> = state["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|target| target["terminal"].as_str().map(str::to_owned))
+                .collect();
+            let mut done: Vec<bool> = state["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|target| target["done"].as_bool().unwrap_or(false))
+                .collect();
+            self.model
+                .space_mut(&id)
+                .unwrap()
+                .set_sleep_state(state.clone());
+            let expected = crate::mirror::Document::capture(&self.model, machine.as_deref());
+            let core = self.core.clone();
+            let generation = self.core_generation;
+            self.save();
+            self.publish(cx);
+            self.flush_documents(false, window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                // The normal document writer is the single CAS owner. Do not kill until
+                // it acknowledges the exact stopping snapshot.
+                let mut persisted = false;
+                for _ in 0..200 {
+                    persisted = this
+                        .update(cx, |this, _| {
+                            this.documents
+                                .get(machine.as_deref().unwrap_or(""))
+                                .is_some_and(|slot| slot.document.as_ref() == Some(&expected))
+                        })
+                        .unwrap_or(false);
+                    if persisted {
+                        break;
+                    }
+                    let ready = this
+                        .update(cx, |this, _| {
+                            this.documents
+                                .get(machine.as_deref().unwrap_or(""))
+                                .is_some_and(|slot| {
+                                    slot.error.is_some() || !slot.available || this.draining
+                                })
+                        })
+                        .unwrap_or(true);
+                    if ready {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.command_error(
+                                "space.sleep",
+                                "Could not persist sleep state; terminals were not killed.",
+                                window,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                if !persisted {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.command_error(
+                            "space.sleep",
+                            "Timed out waiting for sleep state to persist; terminals were not killed.",
+                            window,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                let mut failure = None;
+                if done.len() != targets.len() {
+                    done = vec![false; targets.len()];
+                }
+                for (index, terminal) in targets.iter().enumerate() {
+                    if done[index] {
+                        continue;
+                    }
+                    let local_terminal = crate::mirror::local(terminal, machine.as_deref());
+                    match core.call(
+                        "terminal.get",
+                        json!({"terminal":local_terminal,"on":machine}),
+                    ) {
+                        Ok(record) if record["state"] == "finished" => done[index] = true,
+                        Ok(record) if record["state"] == "live" => match core.call(
+                            "terminal.kill",
+                            json!({"terminal":local_terminal,"on":machine}),
+                        ) {
+                            Ok(_) => done[index] = true,
+                            Err(error) => {
+                                failure = Some(format!("Could not stop {terminal}: {error:#}"));
+                            }
+                        },
+                        Ok(record) => {
+                            failure = Some(format!(
+                                "Cannot verify {terminal} state: {}",
+                                record["state"]
+                            ));
+                        }
+                        Err(error) => {
+                            // Only a typed not-found response proves the process is gone.
+                            if crate::hc::error_kind(&error) == Some("not_found") {
+                                done[index] = true;
+                            } else {
+                                failure = Some(format!(
+                                    "Could not verify {terminal} before stopping: {error:#}"
+                                ));
+                            }
+                        }
+                    }
+                    let done_now = done.clone();
+                    let err_now = failure.clone();
+                    let failed = this.update_in(cx, |this, window, cx| {
+                        if generation != this.core_generation {
+                            return;
+                        }
+                        if let Some(space) = this.model.space_mut(&id) {
+                            let mut next = state.clone();
+                            for (target, complete) in next["targets"]
+                                .as_array_mut()
+                                .into_iter()
+                                .flatten()
+                                .zip(&done_now)
+                            {
+                                target["done"] = json!(complete);
+                            }
+                            next["error"] = err_now.clone().map(Value::String).unwrap_or(Value::Null);
+                            space.set_sleep_state(next);
+                        }
+                        this.save();
+                        this.publish(cx);
+                        this.flush_documents(false, window, cx);
+                        if let Some(error) = &err_now {
+                            this.command_error("space.sleep", error, window, cx);
+                        }
+                    });
+                    if failed.is_err() {
+                        return;
+                    }
+                    if failure.is_some() {
+                        break;
+                    }
+                }
+                let complete = failure.is_none() && done.iter().all(|done| *done);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation != this.core_generation {
+                        return;
+                    }
+                    if let Some(space) = this.model.space_mut(&id) {
+                        if let Some(sleep) = space.rest.get_mut("sleep").and_then(Value::as_object_mut)
+                        {
+                            for (target, complete) in sleep["targets"]
+                                .as_array_mut()
+                                .into_iter()
+                                .flatten()
+                                .zip(&done)
+                            {
+                                target["done"] = json!(complete);
+                            }
+                            sleep.insert(
+                                "error".into(),
+                                failure.clone().map(Value::String).unwrap_or(Value::Null),
+                            );
+                        }
+                        if complete {
+                            if let Some(state) =
+                                space.rest.get_mut("sleep").and_then(Value::as_object_mut)
+                            {
+                                state.insert("state".into(), json!("sleeping"));
+                                state.insert("error".into(), Value::Null);
+                            }
+                        }
+                    }
+                    this.save();
+                    this.publish(cx);
+                    this.flush_documents(false, window, cx);
+                });
+            })
+            .detach();
+        }
+
+    fn wake_space(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+            let Some(id) = id.or_else(|| self.model.active.clone()) else {
+                return self.fail("no space to wake");
+            };
+            let Some(space) = self.model.space(&id).cloned() else {
+                return self.fail(format!("no space {id:?}"));
+            };
+            // `waking` is also accepted: a crash mid-wake leaves it persisted, and
+            // the next wake continues from the panes already restored.
+            let Some(mut state) = space
+                .sleep_state()
+                .filter(|s| s["version"] == 1 && (s["state"] == "sleeping" || s["state"] == "waking"))
+                .cloned()
+            else {
+                return self.fail(format!("space {id:?} is not sleeping"));
+            };
+            let machine = space.machine.clone();
+            if let Err(error) = self.require_document(machine.as_deref()) {
+                return self.fail(error);
+            }
+            if state["state"] == "sleeping" {
+                state["state"] = json!("waking");
+                state["error"] = Value::Null;
+            }
+            let restored: Vec<String> = state
+                .get("restored")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            state["restored"] = json!(restored);
+            let folder = space.folder.clone();
+            let generation = self.core_generation;
+            self.model
+                .space_mut(&id)
+                .unwrap()
+                .set_sleep_state(state.clone());
+            let expected = crate::mirror::Document::capture(&self.model, machine.as_deref());
+            self.save();
+            self.publish(cx);
+            self.flush_documents(false, window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let mut persisted = false;
+                for _ in 0..200 {
+                    persisted = this.update(cx, |this, _| {
+                        this.documents.get(machine.as_deref().unwrap_or("")).is_some_and(|slot| slot.document.as_ref() == Some(&expected))
+                    }).unwrap_or(false);
+                    if persisted { break; }
+                    let ready = this.update(cx, |this, _| {
+                        this.documents.get(machine.as_deref().unwrap_or("")).is_some_and(|slot| slot.error.is_some() || !slot.available || this.draining)
+                    }).unwrap_or(true);
+                    if ready {
+                        let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", "Could not persist wake state; terminals were not restarted.", window, cx));
+                        return;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                }
+                if !persisted {
+                    let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", "Timed out waiting for wake state to persist; terminals were not restarted.", window, cx));
+                    return;
+                }
+                let panes: Vec<Value> = state["panes"].as_array().cloned().unwrap_or_default();
+                let mut restored_now = restored.clone();
+                let mut failure: Option<String> = None;
+                for pane in &panes {
+                    let pane_id = pane["pane"].as_str().unwrap_or_default().to_owned();
+                    if pane_id.is_empty() || restored_now.iter().any(|restored| restored == &pane_id) { continue; }
+                    let tab_id = pane["tab"].as_str().unwrap_or_default().to_owned();
+                    let cwd = pane["cwd"].as_str().map(str::to_owned).filter(|cwd| !cwd.is_empty()).unwrap_or_else(|| folder.clone());
+                    let argv: Vec<String> = pane["argv"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).map(str::to_owned).collect();
+                    let argv = if argv.is_empty() { None } else { Some(argv) };
+                    // Spawn, repoint the pane, and checkpoint in one update: a
+                    // retry can only repeat panes whose checkpoint never landed.
+                    let started = this.update_in(cx, |this, window, cx| {
+                        if generation != this.core_generation { return Err("core changed during wake".to_owned()); }
+                        let size = this.model.tab(&tab_id).map(|tab| this.initial_size(&tab.root, &pane_id, window));
+                        let (address, _) = this.spawn(argv.clone(), cwd.clone(), false, &id, &tab_id, machine.as_deref(), size.flatten(), window)?;
+                        if !this.model.replace_pane_terminal(&pane_id, &address) {
+                            return Err(format!("Could not restore pane {pane_id}"));
+                        }
+                        restored_now.push(pane_id.clone());
+                        if let Some(space) = this.model.space_mut(&id) {
+                            let mut next = state.clone();
+                            next["restored"] = json!(restored_now);
+                            next["error"] = Value::Null;
+                            space.set_sleep_state(next);
+                        }
+                        this.save(); this.publish(cx); this.flush_documents(false, window, cx);
+                        Ok(())
+                    });
+                    match started {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            failure = Some(format!("Could not restart pane {pane_id}: {error}"));
+                            let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &failure.clone().unwrap(), window, cx));
+                            break;
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let complete = failure.is_none() && panes.iter().all(|pane| {
+                    pane["pane"].as_str().is_some_and(|pane_id| restored_now.iter().any(|restored| restored == pane_id))
+                });
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation != this.core_generation { return; }
+                    if let Some(space) = this.model.space_mut(&id) {
+                        if complete { space.clear_sleep_state(); }
+                        else if let Some(sleep) = space.rest.get_mut("sleep").and_then(Value::as_object_mut) {
+                            sleep.insert("restored".into(), json!(restored_now));
+                            sleep.insert("error".into(), failure.clone().map(Value::String).unwrap_or(Value::Null));
+                            sleep.insert("state".into(), json!("sleeping"));
+                        }
+                    }
+                    this.save(); this.publish(cx); this.flush_documents(false, window, cx);
+                });
+            }).detach();
+        }
+
     fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
         self.closing_terminals.extend(addresses.iter().cloned().map(|a| (a, false)));
         // Off the UI thread: a kill waits for the program to go, and for slow machines.
@@ -3437,7 +3799,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park" | "file.open" | "file.diff" | "file.open_changed") {
+        if matches!(name, "space.new" | "space.close" | "space.sleep" | "space.wake" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park" | "file.open" | "file.diff" | "file.open_changed") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3515,6 +3877,12 @@ impl AppWindow {
                 }
                 let addrs = self.model.remove_space(&id);
                 self.close_terminals(addrs, cx);
+            }
+            "space.sleep" => {
+                self.sleep_space(Self::owned(a, "id"), window, cx);
+            }
+            "space.wake" => {
+                self.wake_space(Self::owned(a, "id"), window, cx);
             }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
@@ -6325,6 +6693,18 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
     rec.get("foreground").and_then(|f| f.get("argv")).filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).or_else(|| rec.get("argv"))
 }
 
+fn resume_space_agent(key: Option<&str>) -> Option<Vec<String>> {
+    match key? {
+        "claude" | "claude-code" => Some(vec!["claude".into(), "--continue".into()]),
+        "codex" => Some(vec!["codex".into(), "resume".into(), "--last".into()]),
+        "opencode" => Some(vec!["opencode".into(), "--continue".into()]),
+        "cursor" | "cursor-agent" => Some(vec!["cursor-agent".into(), "--continue".into()]),
+        "command-code" | "commandcode" => Some(vec!["commandcode".into(), "--continue".into()]),
+        "vibe" | "vibe-rs" | "mistral-vibe" => Some(vec!["vibe".into(), "--continue".into()]),
+        _ => None,
+    }
+}
+
 type Adoption = (String, String, Option<String>);
 
 fn adopt_layouts(model: &mut Model, mut verified: Vec<Adoption>, mut folder: impl FnMut(&str) -> String) {
@@ -6630,6 +7010,33 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn resume_space_agent_maps_known_agents_only() {
+            let cases: &[(&str, &[&str])] = &[
+                ("claude", &["claude", "--continue"]),
+                ("claude-code", &["claude", "--continue"]),
+                ("codex", &["codex", "resume", "--last"]),
+                ("opencode", &["opencode", "--continue"]),
+                ("cursor", &["cursor-agent", "--continue"]),
+                ("cursor-agent", &["cursor-agent", "--continue"]),
+                ("command-code", &["commandcode", "--continue"]),
+                ("commandcode", &["commandcode", "--continue"]),
+                ("vibe", &["vibe", "--continue"]),
+                ("vibe-rs", &["vibe", "--continue"]),
+                ("mistral-vibe", &["vibe", "--continue"]),
+            ];
+            for (key, argv) in cases {
+                let expected: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+                assert_eq!(
+                    super::resume_space_agent(Some(key)),
+                    Some(expected),
+                    "{key}"
+                );
+            }
+            assert_eq!(super::resume_space_agent(Some("zsh")), None);
+            assert_eq!(super::resume_space_agent(None), None);
+        }
     #[test]
     fn zoom_shares_expand_only_the_target_and_preserve_total_weight() {
         let weights = [1.0, 2.0, 3.0];

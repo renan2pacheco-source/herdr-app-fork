@@ -7,48 +7,12 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared } from "herdr";
 
+// The app owns sleep (`space.sleep`/`space.wake`): the space stays in place
+// while its terminals end, and waking restarts them in the same panes.
 function sleepSpace(spaceId) {
   const space = spaces().find((s) => s.id === spaceId);
   if (!space) return;
-  const allPanes = panes();
-  const colors = shared("space.colors") ?? {};
-  const folder = place(space, allPanes) || "";
-  const agentArgv = (pane) => {
-    const key = pane?.program?.key;
-    const app = pane?.app || key;
-    if (key === "claude" || app === "claude-code") return ["claude", "--continue"];
-    if (key === "codex" || app === "codex") return ["codex", "resume", "--last"];
-    if (key === "opencode" || app === "opencode") return ["opencode", "--continue"];
-      if (key === "cursor" || app === "cursor" || app === "cursor-agent") return ["cursor-agent", "--continue"];
-      if (key === "command-code" || app === "command-code" || app === "commandcode") return ["commandcode", "--continue"];
-      if (key === "vibe" || app === "vibe" || app === "vibe-rs" || app === "mistral-vibe") return ["vibe", "--continue"];
-    return null;
-  };
-  const tabs = (space.tabs ?? []).map((tab) => ({
-    name: tab.named ? tab.name : "",
-    panes: allPanes
-      .filter((p) => p.tab === tab.id)
-      .map((p) => ({
-        cwd: p.cwd || folder,
-        mod: p.mod ?? null,
-        name: p.name ?? null,
-        argv: agentArgv(p),
-      })),
-  }));
-  const prev = Array.isArray(shared("spaces.sleeping")) ? shared("spaces.sleeping") : [];
-  const snap = {
-    id: `${space.id}:${Date.now()}`,
-    name: space.name,
-    named: Boolean(space.named),
-    folder,
-    machine: space.machine ?? null,
-    branch: space.branch ?? null,
-    color: colors[space.id] ?? null,
-    sleptAt: Date.now(),
-    tabs,
-  };
-  setShared("spaces.sleeping", [snap, ...prev].slice(0, 50));
-  run("space.close", { id: space.id, confirmed: true });
+  run(space.sleeping ? "space.wake" : "space.sleep", { id: space.id });
 }
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -113,7 +77,7 @@ function items(p, git) {
         ["Abrir pasta", "custom.open_folder", { id: tg.id }],
         ["Copiar caminho", "custom.copy_path", { id: tg.id }],
         ...(git ? [["Copiar branch", "custom.copy_branch", { id: tg.id }]] : []),
-        ["Dormir workspace", "custom.sleep_space", { id: tg.id }],
+        [spaces().find((s) => s.id === tg.id)?.sleeping ? "Acordar workspace" : "Dormir workspace", "custom.sleep_space", { id: tg.id }],
         ["Fechar workspace", "space.close", { id: tg.id }],
       ];
     default:
