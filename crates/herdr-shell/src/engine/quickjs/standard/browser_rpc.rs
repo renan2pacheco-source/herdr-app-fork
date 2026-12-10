@@ -19,7 +19,8 @@ const CREDENTIAL_METHODS: &[&str] = &[
     "extensions.list",
 ];
 
-const RPC_TIMEOUT: Duration = Duration::from_millis(1500);
+const RPC_TIMEOUT_DEFAULT: Duration = Duration::from_millis(1500);
+const RPC_TIMEOUT_WAIT: Duration = Duration::from_millis(12_000);
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
@@ -60,8 +61,14 @@ fn browser_rpc<'js>(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":{method_json},\"params\":{params_raw}}}\n"
     );
 
+    let timeout = if method == "page.wait" {
+        RPC_TIMEOUT_WAIT
+    } else {
+        RPC_TIMEOUT_DEFAULT
+    };
+
     scheduler::blocking(&ctx, "__herdrBrowserRpc(method, params)", move || {
-        call_unix_rpc(&request_line)
+        call_unix_rpc(&request_line, timeout)
     })
 }
 
@@ -115,12 +122,12 @@ fn socket_path() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-fn call_unix_rpc(request_line: &str) -> std::result::Result<JsonReply, String> {
-    call_unix_rpc_at(&socket_path(), request_line)
+fn call_unix_rpc(request_line: &str, timeout: Duration) -> std::result::Result<JsonReply, String> {
+    call_unix_rpc_at(&socket_path(), request_line, timeout)
 }
 
 #[cfg(not(unix))]
-fn call_unix_rpc(_request_line: &str) -> std::result::Result<JsonReply, String> {
+fn call_unix_rpc(_request_line: &str, _timeout: Duration) -> std::result::Result<JsonReply, String> {
     Err("daemon_not_running".to_owned())
 }
 
@@ -128,6 +135,7 @@ fn call_unix_rpc(_request_line: &str) -> std::result::Result<JsonReply, String> 
 fn call_unix_rpc_at(
     path: &std::path::Path,
     request_line: &str,
+    timeout: Duration,
 ) -> std::result::Result<JsonReply, String> {
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
@@ -144,8 +152,8 @@ fn call_unix_rpc_at(
         }
         Err(err) => return Err(format!("browser rpc connect failed: {err}")),
     };
-    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     stream
         .write_all(request_line.as_bytes())
         .map_err(|err| format!("browser rpc write failed: {err}"))?;
@@ -185,10 +193,17 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn wait_rpc_timeout_is_longer_than_default() {
+        assert!(RPC_TIMEOUT_WAIT > RPC_TIMEOUT_DEFAULT);
+        assert_eq!(RPC_TIMEOUT_WAIT, Duration::from_millis(12_000));
+        assert_eq!(RPC_TIMEOUT_DEFAULT, Duration::from_millis(1500));
+    }
+
+    #[test]
     fn missing_socket_returns_daemon_not_running() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("missing.sock");
-        let err = call_unix_rpc_at(&sock, "{\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n")
+        let err = call_unix_rpc_at(&sock, "{\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n", RPC_TIMEOUT_DEFAULT)
             .err()
             .expect("missing socket should error");
         assert_eq!(err, "daemon_not_running");
@@ -219,11 +234,11 @@ mod tests {
             }
         });
 
-        let ok_reply = call_unix_rpc_at(&sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n")
+        let ok_reply = call_unix_rpc_at(&sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n", RPC_TIMEOUT_DEFAULT)
             .expect("ok reply");
         assert_eq!(ok_reply.0, r#"[{"id":"t1"}]"#);
 
-        let err_reply = call_unix_rpc_at(&sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n")
+        let err_reply = call_unix_rpc_at(&sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tab.list\",\"params\":{}}\n", RPC_TIMEOUT_DEFAULT)
             .err()
             .expect("err reply");
         assert_eq!(err_reply, "tab not found");

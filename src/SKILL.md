@@ -180,8 +180,10 @@ Terminal agents: use `herdr-browser --help` and `herdr-browser agent-help` as th
 Agents inside Herdr can use the `herdr-browser` mod (same daemon) and, when granted,
 `__herdrBrowserRpc(method, params)`; otherwise use `exec("herdr-browser", args)`.
 Refs such as `@eN` come from the latest `snapshot`; take a new snapshot after
-switching tabs or navigating.
-Pass `--tab <id>` to actions. `--expect-url` validates the URL before an action.
+switching tabs or navigating. Pass `--tab <id>` to every agent action.
+Refs are not shared across tabs or documents. `--expect-url` validates the URL
+before an action. `wait` and `goto/open --wait` use bounded deadlines and do not
+retry or replay an action after timeout.
 `query <target>` reads structured attributes/properties; targets accept CSS,
 `@eN`, `role=`, `label=` and `text=`. Actions accept `--index <n>` (0-based)
 to choose a matching occurrence. `snapshot --json` returns structured `refs`

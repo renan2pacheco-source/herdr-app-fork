@@ -1204,9 +1204,11 @@ herdr-browser text # or console / network
 complete object: `url`, `title`, `content`, `refs_count`, structured `refs`
 (each with ref/role/tag/label/value/states/href/x/y), and `lines`. Refs such as
 `@eN` come from the latest snapshot and go stale after navigation or re-render;
-take a fresh snapshot before using them. Use `--tab <id>` to select a tab for
-actions. `--expect-url` checks a URL substring *before* the action; it does not
-wait. Errors are text on stderr with an exit code, not a uniform JSON envelope,
+take a fresh snapshot before using them. Use `--tab <id>` explicitly for every
+action; refs are not shared across tabs or documents. `--expect-url` checks a
+URL substring *before* the action; it does not wait. `wait` and `goto/open --wait`
+use bounded deadlines and do not retry or replay actions after timeout. Errors are
+text on stderr with an exit code, not a uniform JSON envelope,
 so scripts must check the exit status. Use `-h`/`--help` or `agent-help` for the
 full reference; `open ... --show` opens/focuses the panel in Herdr. `open` and
 `goto` accept `--wait` (optionally with `--timeout-ms`) to return only after the

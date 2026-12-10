@@ -1155,7 +1155,7 @@ fn respond_to_line(
 fn rpc_is_read_only(method: &str, params: &serde_json::Value) -> bool {
     matches!(
         method,
-        "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+        "tab.list" | "page.poll_events" | "page.snapshot" | "page.text" | "page.query" | "settings.get" | "profile.list"
     ) && !(method == "tab.list" && params["capture_demand"].as_bool() == Some(true))
 }
 
@@ -1193,6 +1193,128 @@ fn drain_pending_readonly(
     }
 }
 
+enum PendingWaitOutcome {
+    Ready(RpcResponse),
+    TimedOut(RpcResponse),
+    Pending,
+}
+
+struct PendingWait {
+    stream: UnixStream,
+    request_id: u64,
+    tab_id: String,
+    load: Option<String>,
+    selector: Option<String>,
+    text: Option<String>,
+    url_substr: Option<String>,
+    timeout_ms: u64,
+    deadline: Instant,
+}
+
+fn poll_pending_wait(engine: &mut WebKitEngine, _store: &BrowserStore, wait: &PendingWait) -> PendingWaitOutcome {
+    let tab = match engine.list_tabs().into_iter().find(|t| t.id == wait.tab_id) {
+        Some(tab) => tab,
+        None => return PendingWaitOutcome::TimedOut(RpcResponse {
+            id: wait.request_id,
+            ok: false,
+            result: None,
+            error: Some("tab not found".to_owned()),
+        }),
+    };
+
+    let load_state = match engine.load_state(&wait.tab_id) {
+        Ok(state) => state,
+        Err(err) => return PendingWaitOutcome::TimedOut(RpcResponse {
+            id: wait.request_id,
+            ok: false,
+            result: None,
+            error: Some(format!("{err:#}")),
+        }),
+    };
+
+    if let LoadState::Failed(msg) = &load_state {
+        if wait.load.is_some() || wait.selector.is_none() && wait.text.is_none() && wait.url_substr.is_none() {
+            return PendingWaitOutcome::TimedOut(RpcResponse {
+                id: wait.request_id,
+                ok: false,
+                result: None,
+                error: Some(format!("page load failed: {msg}")),
+            });
+        }
+    }
+
+    let mut ready = true;
+    if let Some(mode) = wait.load.as_deref() {
+        let ok = match mode {
+            "domcontentloaded" => matches!(load_state, LoadState::Committed | LoadState::Finished)
+                || engine.eval_js(&wait.tab_id, "document.readyState === 'interactive' || document.readyState === 'complete'")
+                    .ok().and_then(|v| v.get("value").and_then(|b| b.as_bool())) == Some(true),
+            "load" => matches!(load_state, LoadState::Finished) && !tab.is_loading,
+            other => return PendingWaitOutcome::TimedOut(RpcResponse {
+                id: wait.request_id,
+                ok: false,
+                result: None,
+                error: Some(format!("invalid --load mode: {other}")),
+            }),
+        };
+        ready &= ok;
+    }
+    if let Some(substr) = wait.url_substr.as_deref() {
+        ready &= tab.url.contains(substr);
+    }
+    if let Some(selector) = wait.selector.as_deref() {
+        let js = match wait_selector_js(selector) {
+            Ok(js) => js,
+            Err(err) => return PendingWaitOutcome::TimedOut(RpcResponse {
+                id: wait.request_id,
+                ok: false,
+                result: None,
+                error: Some(format!("{err:#}")),
+            }),
+        };
+        ready &= engine.eval_js(&wait.tab_id, &js).ok()
+            .and_then(|v| v.get("value").and_then(|b| b.as_bool())) == Some(true);
+    }
+    if let Some(text) = wait.text.as_deref() {
+        let js = match wait_text_js(text) {
+            Ok(js) => js,
+            Err(err) => return PendingWaitOutcome::TimedOut(RpcResponse {
+                id: wait.request_id,
+                ok: false,
+                result: None,
+                error: Some(format!("{err:#}")),
+            }),
+        };
+        ready &= engine.eval_js(&wait.tab_id, &js).ok()
+            .and_then(|v| v.get("value").and_then(|b| b.as_bool())) == Some(true);
+    }
+
+    if ready {
+        PendingWaitOutcome::Ready(RpcResponse {
+            id: wait.request_id,
+            ok: true,
+            result: Some(json!({
+                "ok": true,
+                "tab_id": tab.id,
+                "url": tab.url,
+                "title": tab.title,
+                "is_loading": tab.is_loading,
+                "load_state": load_state,
+            })),
+            error: None,
+        })
+    } else if Instant::now() >= wait.deadline {
+        PendingWaitOutcome::TimedOut(RpcResponse {
+            id: wait.request_id,
+            ok: false,
+            result: None,
+            error: Some(format!("browser_wait_timeout: timed out after {}ms", wait.timeout_ms)),
+        })
+    } else {
+        PendingWaitOutcome::Pending
+    }
+}
+
 fn run_daemon() -> Result<()> {
     let base_dir = default_state_dir();
     let mut engine = WebKitEngine::new(&base_dir)?;
@@ -1201,6 +1323,7 @@ fn run_daemon() -> Result<()> {
     let listener = bind_listener()?;
     install_signal_handlers();
     let mut pending: Vec<(UnixStream, String)> = Vec::new();
+    let mut pending_waits: Vec<PendingWait> = Vec::new();
     let mut shutdown = false;
 
     let settings = store.get_settings().unwrap_or_default();
@@ -1214,6 +1337,34 @@ fn run_daemon() -> Result<()> {
         if shutdown || SHUTDOWN_SIGNAL.load(Ordering::SeqCst) != 0 {
             break;
         }
+
+        if !pending_waits.is_empty() {
+            engine.pump_events();
+            flush_history(&engine, &store);
+            let now = Instant::now();
+            let mut remaining_waits = Vec::new();
+            for mut wait in pending_waits.drain(..) {
+                let outcome = poll_pending_wait(&mut engine, &store, &mut wait);
+                match outcome {
+                    PendingWaitOutcome::Ready(resp) => write_resp(&mut wait.stream, &resp),
+                    PendingWaitOutcome::TimedOut(resp) => write_resp(&mut wait.stream, &resp),
+                    PendingWaitOutcome::Pending => {
+                        if now >= wait.deadline {
+                            write_resp(&mut wait.stream, &RpcResponse {
+                                id: wait.request_id,
+                                ok: false,
+                                result: None,
+                                error: Some(format!("browser_wait_timeout: timed out after {}ms", wait.timeout_ms)),
+                            });
+                        } else {
+                            remaining_waits.push(wait);
+                        }
+                    }
+                }
+            }
+            pending_waits = remaining_waits;
+        }
+
         if !pending.is_empty() {
             let (mut stream, line) = pending.remove(0);
             let (resp, _active, is_shutdown) =
@@ -1233,6 +1384,25 @@ fn run_daemon() -> Result<()> {
             }
             if let Some(line) = read_request_line(&stream, &mut engine, &store) {
                 handled = true;
+                if let Ok(req) = serde_json::from_str::<RpcRequest>(&line) {
+                    if req.method == "page.wait" {
+                        let tab_id = resolve_tab_id(&engine, req.params.get("tab_id").and_then(|v| v.as_str()))
+                            .unwrap_or_default();
+                        let timeout_ms = req.params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+                        pending_waits.push(PendingWait {
+                            stream,
+                            request_id: req.id,
+                            tab_id,
+                            load: req.params.get("load").and_then(|v| v.as_str()).map(str::to_owned),
+                            selector: req.params.get("selector").and_then(|v| v.as_str()).map(str::to_owned),
+                            text: req.params.get("text").and_then(|v| v.as_str()).map(str::to_owned),
+                            url_substr: req.params.get("url").and_then(|v| v.as_str()).map(str::to_owned),
+                            timeout_ms,
+                            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                        });
+                        continue;
+                    }
+                }
                 if line.len() > herdr_browser::ipc::MAX_RPC_BYTES {
                     let resp = RpcResponse {
                         id: 0,
@@ -1243,6 +1413,25 @@ fn run_daemon() -> Result<()> {
                     write_resp(&mut stream, &resp);
                     active_rpc = true;
                     continue;
+                }
+                if let Ok(req) = serde_json::from_str::<RpcRequest>(&line) {
+                    if req.method == "page.wait" {
+                        let tab_id = resolve_tab_id(&engine, req.params.get("tab_id").and_then(|v| v.as_str()))
+                            .unwrap_or_default();
+                        let timeout_ms = req.params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+                        pending_waits.push(PendingWait {
+                            stream,
+                            request_id: req.id,
+                            tab_id,
+                            load: req.params.get("load").and_then(|v| v.as_str()).map(str::to_owned),
+                            selector: req.params.get("selector").and_then(|v| v.as_str()).map(str::to_owned),
+                            text: req.params.get("text").and_then(|v| v.as_str()).map(str::to_owned),
+                            url_substr: req.params.get("url").and_then(|v| v.as_str()).map(str::to_owned),
+                            timeout_ms,
+                            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                        });
+                        continue;
+                    }
                 }
                 let (resp, active, is_shutdown) =
                     respond_to_line(&line, &mut engine, &store, &mut deltas, &listener, &mut pending);
@@ -2025,6 +2214,13 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_wait_concurrency_classification() {
+        assert!(!rpc_is_read_only("page.wait", &json!({"timeout_ms": 5000})));
+        assert!(rpc_is_read_only("tab.list", &json!({})));
+        assert!(rpc_is_read_only("page.snapshot", &json!({})));
+    }
 
     #[test]
     fn visible_browser_frame_demand_keeps_capture_rpc_active_only_when_requested() {
