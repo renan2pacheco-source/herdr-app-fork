@@ -18,6 +18,8 @@ publish.workspace = true
 [features]
 # Android simulator video (herdr-sim mod): needs system FFmpeg dev libraries on Linux.
 android-video = ["herdr-shell/android-video-ffmpeg"]
+# On by default so a plain `cargo build --release` keeps the simulator decoder working.
+default = ["android-video"]
 
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
