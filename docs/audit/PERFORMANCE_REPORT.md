@@ -187,6 +187,52 @@ de scripts e 1.854 testes Rust, sem falhas. Tratar a ocorrência anterior como
 intermitente, sem causa confirmada. A validação do agendamento, incluindo suíte
 final atualizada, está no bloco "Cadência por prazo monotônico" acima.
 
+## C2 pareado com apresentação Wayland (2026-12-11)
+
+Depois da cadência por prazo monotônico, foram feitas duas janelas de 10 s no
+mesmo daemon/runtime privado e na mesma fixture C2. O `<div id="size">` da
+página confirmou `338×642` nas duas extremidades de cada janela; o viewport
+interno do WebKit ficou 364×692 por causa da escala/área da janela. O app
+Herdr rodou como cliente Wayland no Weston headless privado com renderer GL,
+seat/socket/runtime isolados, `HERDR_APP_BENCH` ativo e a pane browser visível.
+O renderer GL foi necessário: com o renderer padrão, houve `ERROR_SURFACE_LOST`
+e nenhum feedback, portanto aquela execução não foi usada.
+
+| Janela | `frame_seq` | `requestAnimationFrame` | `wp_presentation` janela | Estágios daemon |
+|---|---:|---:|---:|---|
+| 1 (10,185 s) | 602 = **59,11 FPS** | 611 = **59,99/s** | 584 = **57,34/s**, 0 descartes; P95 rolling 20,13 ms | `snapshot_data` P95 3,421 ms; `copy` 0,178 ms; `publish` 0,518 ms |
+| 2 (10,187 s) | 606 = **59,49 FPS** | 610 = **59,88/s** | 586 = **57,52/s**, 0 descartes; P95 rolling 20,10 ms | `snapshot_data` P95 3,365 ms; `copy` 0,182 ms; `publish` 0,506 ms |
+
+O custo de captura/cópia/publicação não explica a diferença para 60 FPS. A
+captura acompanha o `requestAnimationFrame` com pequeno déficit; os commits da
+janela observados pelo compositor ficam cerca de 1,5–1,8/s abaixo da captura.
+Isso localiza a perda depois da produção de frames, mas não identifica sua
+causa exata: o feedback Wayland é da janela inteira, sem correlação causal com
+um frame específico do browser. Também não comprova scanout físico. Um teste
+anterior de intervalo 15 ms, ainda sem apresentação Wayland válida, variou
+57,74–59,86 FPS e aumentou CPU sem ganho consistente; foi revertido para 16 ms.
+
+Como teste diagnóstico, um clone descartável do mod no `HERDR_APP_HOME` privado
+reduziu apenas o polling GPUI de 16 para 8 ms (o arquivo shipped e o checkout
+não foram alterados). Com a mesma fixture e DOM 338×642, duas janelas pareadas
+de 10 s resultaram em captura 59,83/59,21 FPS, rAF 60,02/60,00/s e
+`wp_presentation` 58,84/57,84/s, sem descartes; P95 rolling ~20,3 ms.
+`snapshot_data` P95 foi 2,488/2,535 ms; cópia 0,165/0,169 ms; publicação
+0,451/0,443 ms. O resultado de apresentação variou entre janelas e não mostra
+ganho reproduzível que justifique dobrar o polling; ticks de CPU do app foram
+274/269 por janela de ~10,2 s, sem redução observável. O clone foi descartado.
+Não há alteração adicional de cadência justificada pelos dados.
+
+Evidências: `/tmp/opencode/bs5-wayland-gl-run-index.txt`,
+`/tmp/opencode/bs5-wayland-gl-run{1,2}-metrics.json` e
+`/tmp/opencode/bs5-wayland-presentation-gl.jsonl`; teste 8 ms:
+`/tmp/opencode/bs5-wayland-clone8-run-index.txt`,
+`/tmp/opencode/bs5-wayland-clone8-run{1,2}-metrics.json` e
+`/tmp/opencode/bs5-wayland-presentation-clone8.jsonl`. O alvo de 60 FPS
+capturados e apresentados permanece **não atingido**; a apresentação está
+medida via compositor, mas frames browser individuais e scanout seguem sem
+validação.
+
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 
 1. **A6-P1-01 (Média/Alta)** Wakeups fixos 400ms/500ms (`window.rs:770-775,829-923,5164-5191`). Quick win: backoff idle.
