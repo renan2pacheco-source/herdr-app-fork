@@ -80,19 +80,45 @@ pub fn count(c: &AtomicU64) {
 
 pub fn start() {
     let Some(path) = std::env::var_os("HERDR_APP_BENCH") else { return };
+    #[cfg(target_os = "linux")]
+    gpui_linux::set_presentation_feedback_enabled(true);
     std::thread::spawn(move || {
         use std::io::Write;
         let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
         let mut last = [0u64; 7];
+        let mut presentation_samples = std::collections::VecDeque::new();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed), SHM_SURFACE_READS.load(Relaxed), SHM_SURFACE_READ_US.load(Relaxed), SHM_SURFACE_CACHE_HITS.load(Relaxed)];
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n.saturating_sub(l)).collect();
             last = now;
+            #[cfg(target_os = "linux")]
+            let (presentation_available, presentation_presented, presentation_discarded, percentiles) = {
+                let mut presented = 0u64;
+                let mut discarded = 0u64;
+                for record in gpui_linux::drain_presentation_feedback() {
+                    if record.presented {
+                        presented += 1;
+                        retain_presentation_sample(&mut presentation_samples, true, record.submit_to_present_ns);
+                    } else {
+                        discarded += 1;
+                        retain_presentation_sample(&mut presentation_samples, false, record.submit_to_present_ns);
+                    }
+                }
+                (
+                    gpui_linux::presentation_feedback_available(),
+                    presented,
+                    discarded,
+                    percentile_ms(&presentation_samples),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (presentation_available, presentation_presented, presentation_discarded, percentiles) =
+                (false, 0u64, 0u64, [None; 3]);
             let _ = writeln!(
                 f,
-                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"shm_surface_reads":{},"shm_surface_read_ms":{},"shm_surface_cache_hits":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{}}}"#,
+                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"shm_surface_reads":{},"shm_surface_read_ms":{},"shm_surface_cache_hits":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{},"presentation_available":{},"presentation_presented":{},"presentation_discarded":{},"presentation_p50_ms":{},"presentation_p95_ms":{},"presentation_p99_ms":{}}}"#,
                 d[0],
                 d[1] as f64 / 1000.0,
                 d[2],
@@ -110,8 +136,84 @@ pub fn start() {
                 PUBLISH_US.swap(0, Relaxed) as f64 / 1000.0,
                 PANES_READ_US.swap(0, Relaxed) as f64 / 1000.0,
                 REFRESH.swap(0, Relaxed),
-                REFRESH_US.swap(0, Relaxed) as f64 / 1000.0
+                REFRESH_US.swap(0, Relaxed) as f64 / 1000.0,
+                presentation_available,
+                presentation_presented,
+                presentation_discarded,
+                json_number(percentiles[0]),
+                json_number(percentiles[1]),
+                json_number(percentiles[2])
             );
         }
     });
+}
+
+fn percentile_ms(samples: &std::collections::VecDeque<u64>) -> [Option<f64>; 3] {
+    if samples.is_empty() {
+        return [None; 3];
+    }
+    let mut sorted: Vec<u64> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    [50, 95, 99].map(|p| {
+        let rank = (p * sorted.len()).div_ceil(100);
+        Some(sorted[rank - 1] as f64 / 1_000_000.0)
+    })
+}
+
+fn retain_presentation_sample(
+    samples: &mut std::collections::VecDeque<u64>,
+    presented: bool,
+    latency_ns: Option<u64>,
+) {
+    if presented {
+        if let Some(ns) = latency_ns {
+            samples.push_back(ns);
+            if samples.len() > 4096 {
+                samples.pop_front();
+            }
+        }
+    }
+}
+
+fn json_number(value: Option<f64>) -> String {
+    value.map_or_else(|| "null".to_owned(), |n| n.to_string())
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn empty_percentiles_are_null() {
+        assert_eq!(percentile_ms(&Default::default()), [None; 3]);
+        assert_eq!(json_number(None), "null");
+    }
+
+    #[test]
+    fn uses_nearest_rank_percentiles() {
+        let samples = (1..=100).collect();
+        assert_eq!(percentile_ms(&samples), [Some(0.00005), Some(0.000095), Some(0.000099)]);
+    }
+
+    #[test]
+    fn discarded_and_missing_latency_are_not_samples() {
+        let mut samples = std::collections::VecDeque::new();
+        retain_presentation_sample(&mut samples, false, Some(5));
+        retain_presentation_sample(&mut samples, true, None);
+        retain_presentation_sample(&mut samples, true, Some(7));
+        assert_eq!(percentile_ms(&samples), [Some(0.000007); 3]);
+    }
+
+    #[test]
+    fn rolling_distribution_is_capped_at_4096() {
+        let mut samples = std::collections::VecDeque::new();
+        for sample in 0..4097 {
+            samples.push_back(sample);
+            if samples.len() > 4096 {
+                samples.pop_front();
+            }
+        }
+        assert_eq!(samples.len(), 4096);
+        assert_eq!(samples.front(), Some(&1));
+    }
 }
