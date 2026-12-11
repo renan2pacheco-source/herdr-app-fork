@@ -1144,6 +1144,14 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_pre_present_hook(scene, || {})
+    }
+
+    pub fn draw_with_pre_present_hook(
+        &mut self,
+        scene: &Scene,
+        before_present: impl FnOnce(),
+    ) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1222,6 +1230,7 @@ impl WgpuRenderer {
         }
 
         self.scene_valid = true;
+        before_present();
         core.resources.queue.present(frame);
         true
     }
