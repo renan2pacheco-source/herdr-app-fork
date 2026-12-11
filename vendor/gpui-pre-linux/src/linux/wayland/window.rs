@@ -2062,6 +2062,8 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        let client = state.client.clone();
+        let surface = state.surface.clone();
         let Some(renderer) = &mut state.renderer else {
             return;
         };
@@ -2094,7 +2096,9 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        if renderer.draw_with_pre_present_hook(scene, || {
+            client.request_presentation_feedback(&surface);
+        }) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {

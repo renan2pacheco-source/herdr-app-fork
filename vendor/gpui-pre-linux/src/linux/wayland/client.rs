@@ -1,5 +1,6 @@
 use std::{
     cell::{RefCell, RefMut},
+    collections::VecDeque,
     hash::Hash,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
@@ -7,6 +8,10 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -47,6 +52,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
@@ -265,6 +271,8 @@ pub struct Globals {
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     pub executor: ForegroundExecutor,
     pub frame_ping: Ping,
+    pub presentation: Option<wp_presentation::WpPresentation>,
+    pub presentation_global_name: Option<u32>,
 }
 
 impl Globals {
@@ -276,6 +284,12 @@ impl Globals {
         frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
+        let presentation = globals.bind(&qh, 1..=1, ()).ok();
+        let presentation_global_name = globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == "wp_presentation")
+                .map(|global| global.name)
+        });
         Ok(Globals {
             activation: globals.bind(&qh, 1..=1, ()).ok(),
             compositor: globals
@@ -317,6 +331,8 @@ impl Globals {
             executor,
             qh,
             frame_ping,
+            presentation,
+            presentation_global_name,
         })
     }
 }
@@ -419,6 +435,95 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+    presentation_clock_id: Option<u32>,
+}
+
+#[derive(Clone)]
+struct PresentationFeedbackContext {
+    surface_id: u64,
+    submit_ns: Option<u128>,
+}
+
+/// Presentation feedback for a committed app-window surface frame.
+/// This does not establish physical scanout or browser-frame causality.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationFeedbackRecord {
+    pub surface_id: u64,
+    pub presented: bool,
+    pub timestamp_ns: Option<u128>,
+    pub refresh_ns: Option<u32>,
+    pub flags: u32,
+    pub submit_to_present_ns: Option<u64>,
+}
+
+const PRESENTATION_FEEDBACK_CAPACITY: usize = 4096;
+
+struct PresentationFeedbackQueue(Mutex<VecDeque<PresentationFeedbackRecord>>);
+
+impl PresentationFeedbackQueue {
+    fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    fn push(&self, record: PresentationFeedbackRecord) {
+        if let Ok(mut records) = self.0.lock() {
+            if records.len() == PRESENTATION_FEEDBACK_CAPACITY {
+                records.pop_front();
+            }
+            records.push_back(record);
+        }
+    }
+
+    fn drain(&self) -> Vec<PresentationFeedbackRecord> {
+        self.0
+            .lock()
+            .map(|mut records| records.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+static PRESENTATION_FEEDBACK_ENABLED: AtomicBool = AtomicBool::new(false);
+static PRESENTATION_FEEDBACK_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static PRESENTATION_FEEDBACK_QUEUE: OnceLock<PresentationFeedbackQueue> = OnceLock::new();
+
+fn presentation_feedback_queue() -> &'static PresentationFeedbackQueue {
+    PRESENTATION_FEEDBACK_QUEUE.get_or_init(PresentationFeedbackQueue::new)
+}
+
+pub fn set_presentation_feedback_enabled(enabled: bool) {
+    PRESENTATION_FEEDBACK_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn presentation_feedback_available() -> bool {
+    PRESENTATION_FEEDBACK_AVAILABLE.load(Ordering::Acquire)
+}
+
+pub fn drain_presentation_feedback() -> Vec<PresentationFeedbackRecord> {
+    presentation_feedback_queue().drain()
+}
+
+fn presentation_timestamp_ns(seconds: u128, nanoseconds: u32) -> Option<u128> {
+    if nanoseconds >= 1_000_000_000 {
+        return None;
+    }
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(u128::from(nanoseconds))
+}
+
+fn clock_ns(clock_id: u32) -> Option<u128> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` points to a valid writable timespec and clock_id comes from wp_presentation.
+    if unsafe { libc::clock_gettime(clock_id as libc::clockid_t, &mut time) } != 0
+        || time.tv_sec < 0
+        || !(0..1_000_000_000).contains(&time.tv_nsec)
+    {
+        return None;
+    }
+    presentation_timestamp_ns(time.tv_sec as u128, time.tv_nsec as u32)
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -577,6 +682,26 @@ impl WaylandClientState {
 pub struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
 impl WaylandClientStatePtr {
+    pub(crate) fn request_presentation_feedback(&self, surface: &wl_surface::WlSurface) {
+        if !PRESENTATION_FEEDBACK_ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        let client = self.get_client();
+        let state = client.borrow();
+        let Some(presentation) = state.globals.presentation.as_ref() else {
+            return;
+        };
+        let surface_id = surface.id().protocol_id() as u64;
+        presentation.feedback(
+            surface,
+            &state.globals.qh,
+            PresentationFeedbackContext {
+                surface_id,
+                submit_ns: state.presentation_clock_id.and_then(clock_ns),
+            },
+        );
+    }
+
     pub fn get_client(&self) -> Rc<RefCell<WaylandClientState>> {
         self.0
             .upgrade()
@@ -885,6 +1010,7 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
+        PRESENTATION_FEEDBACK_AVAILABLE.store(false, Ordering::Release);
         let (loop_handle, registrations) = {
             let mut state = self.0.borrow_mut();
             (
@@ -1142,10 +1268,15 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            presentation_clock_id: None,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
         let client = Self(state);
+        PRESENTATION_FEEDBACK_AVAILABLE.store(
+            client.0.borrow().globals.presentation.is_some(),
+            Ordering::Release,
+        );
         let pointer = WaylandClientStatePtr(Rc::downgrade(&client.0));
 
         client.register_source(
@@ -1629,9 +1760,29 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     state.output_globals.insert(name, output.id());
                     state.wl_outputs.insert(output.id(), output);
                 }
+                "wp_presentation" if state.globals.presentation.is_none() => {
+                    let presentation = registry.bind::<wp_presentation::WpPresentation, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    );
+                    state.globals.presentation_global_name = Some(name);
+                    state.globals.presentation = Some(presentation);
+                    PRESENTATION_FEEDBACK_AVAILABLE.store(true, Ordering::Release);
+                }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.globals.presentation_global_name == Some(name) {
+                    state.globals.presentation_global_name = None;
+                    if let Some(presentation) = state.globals.presentation.take() {
+                        presentation.destroy();
+                    }
+                    state.presentation_clock_id = None;
+                    PRESENTATION_FEEDBACK_AVAILABLE.store(false, Ordering::Release);
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };
@@ -1649,6 +1800,92 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<wp_presentation::WpPresentation, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            this.get_client().borrow_mut().presentation_clock_id = Some(clk_id);
+        }
+    }
+}
+
+fn presented_feedback_record(
+    context: &PresentationFeedbackContext,
+    timestamp_ns: Option<u128>,
+    refresh_ns: u32,
+    flags: u32,
+) -> PresentationFeedbackRecord {
+    let submit_to_present_ns = context
+        .submit_ns
+        .zip(timestamp_ns)
+        .and_then(|(submit, present)| present.checked_sub(submit))
+        .and_then(|duration| u64::try_from(duration).ok());
+    PresentationFeedbackRecord {
+        surface_id: context.surface_id,
+        presented: true,
+        timestamp_ns,
+        refresh_ns: Some(refresh_ns),
+        flags,
+        submit_to_present_ns,
+    }
+}
+
+fn discarded_feedback_record(context: &PresentationFeedbackContext) -> PresentationFeedbackRecord {
+    PresentationFeedbackRecord {
+        surface_id: context.surface_id,
+        presented: false,
+        timestamp_ns: None,
+        refresh_ns: None,
+        flags: 0,
+        submit_to_present_ns: None,
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationFeedbackContext>
+    for WaylandClientStatePtr
+{
+    fn event(
+        _: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        context: &PresentationFeedbackContext,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !PRESENTATION_FEEDBACK_ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        let record = match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                flags,
+                ..
+            } => {
+                let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let timestamp_ns = presentation_timestamp_ns(u128::from(seconds), tv_nsec);
+                let flags = match flags {
+                    WEnum::Value(kind) => u32::from(kind),
+                    WEnum::Unknown(bits) => bits,
+                };
+                presented_feedback_record(context, timestamp_ns, refresh, flags)
+            }
+            wp_presentation_feedback::Event::Discarded => discarded_feedback_record(context),
+            wp_presentation_feedback::Event::SyncOutput { .. } => return,
+            _ => return,
+        };
+        presentation_feedback_queue().push(record);
     }
 }
 
@@ -3187,9 +3424,102 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, sync::Arc, thread};
 
     use super::*;
+
+    #[test]
+    fn presentation_timestamp_conversion_checks_nanoseconds_and_overflow() {
+        assert_eq!(presentation_timestamp_ns(2, 3), Some(2_000_000_003));
+        assert_eq!(
+            presentation_timestamp_ns(u128::MAX, 0),
+            None,
+            "seconds-to-nanoseconds overflow must not wrap"
+        );
+        assert_eq!(presentation_timestamp_ns(1, 1_000_000_000), None);
+    }
+
+    #[test]
+    fn presentation_feedback_is_unavailable_without_wayland_global() {
+        assert!(!presentation_feedback_available());
+    }
+
+    #[test]
+    fn presentation_feedback_queue_is_bounded_fifo_and_drains_once() {
+        let queue = PresentationFeedbackQueue::new();
+        for surface_id in 0..=PRESENTATION_FEEDBACK_CAPACITY as u64 {
+            queue.push(PresentationFeedbackRecord {
+                surface_id,
+                presented: true,
+                timestamp_ns: Some(u128::from(surface_id)),
+                refresh_ns: Some(16_666_667),
+                flags: 1,
+                submit_to_present_ns: Some(surface_id),
+            });
+        }
+        let records = queue.drain();
+        assert_eq!(records.len(), PRESENTATION_FEEDBACK_CAPACITY);
+        assert_eq!(records.first().unwrap().surface_id, 1);
+        assert_eq!(records.last().unwrap().surface_id, 4096);
+        assert!(queue.drain().is_empty());
+    }
+
+    #[test]
+    fn presentation_feedback_queue_is_safe_for_cross_thread_push_and_drain() {
+        let queue = Arc::new(PresentationFeedbackQueue::new());
+        let producer_queue = queue.clone();
+        let producer = thread::spawn(move || {
+            for surface_id in 0..1000 {
+                producer_queue.push(PresentationFeedbackRecord {
+                    surface_id,
+                    presented: true,
+                    timestamp_ns: None,
+                    refresh_ns: None,
+                    flags: 0,
+                    submit_to_present_ns: None,
+                });
+            }
+        });
+        producer.join().unwrap();
+        let records = queue.drain();
+        assert_eq!(records.len(), 1000);
+        assert_eq!(records.first().unwrap().surface_id, 0);
+        assert_eq!(records.last().unwrap().surface_id, 999);
+    }
+
+    #[test]
+    fn public_feedback_api_can_be_called_from_another_thread() {
+        thread::spawn(|| {
+            set_presentation_feedback_enabled(true);
+            let _ = presentation_feedback_available();
+            let _ = drain_presentation_feedback();
+            set_presentation_feedback_enabled(false);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn presented_feedback_has_timestamp_and_latency_but_discarded_does_not() {
+        let context = PresentationFeedbackContext {
+            surface_id: 42,
+            submit_ns: Some(100),
+        };
+        let presented = presented_feedback_record(&context, Some(150), 16_000_000, 5);
+        assert_eq!(presented.surface_id, 42);
+        assert!(presented.presented);
+        assert_eq!(presented.timestamp_ns, Some(150));
+        assert_eq!(presented.refresh_ns, Some(16_000_000));
+        assert_eq!(presented.flags, 5);
+        assert_eq!(presented.submit_to_present_ns, Some(50));
+
+        let discarded = discarded_feedback_record(&context);
+        assert_eq!(discarded.surface_id, 42);
+        assert!(!discarded.presented);
+        assert_eq!(discarded.timestamp_ns, None);
+        assert_eq!(discarded.refresh_ns, None);
+        assert_eq!(discarded.submit_to_present_ns, None);
+    }
 
     #[test]
     fn rejects_required_globals_below_supported_versions() {

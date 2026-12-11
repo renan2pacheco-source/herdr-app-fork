@@ -10,6 +10,10 @@ mod window;
 pub mod layer_shell;
 
 pub(crate) use client::*;
+pub use client::{
+    PresentationFeedbackRecord, drain_presentation_feedback, presentation_feedback_available,
+    set_presentation_feedback_enabled,
+};
 
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
