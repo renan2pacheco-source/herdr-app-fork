@@ -214,21 +214,35 @@ anterior de intervalo 15 ms, ainda sem apresentação Wayland válida, variou
 
 Como teste diagnóstico, um clone descartável do mod no `HERDR_APP_HOME` privado
 reduziu apenas o polling GPUI de 16 para 8 ms (o arquivo shipped e o checkout
-não foram alterados). Com a mesma fixture e DOM 338×642, duas janelas pareadas
-de 10 s resultaram em captura 59,83/59,21 FPS, rAF 60,02/60,00/s e
-`wp_presentation` 58,84/57,84/s, sem descartes; P95 rolling ~20,3 ms.
-`snapshot_data` P95 foi 2,488/2,535 ms; cópia 0,165/0,169 ms; publicação
-0,451/0,443 ms. O resultado de apresentação variou entre janelas e não mostra
-ganho reproduzível que justifique dobrar o polling; ticks de CPU do app foram
-274/269 por janela de ~10,2 s, sem redução observável. O clone foi descartado.
-Não há alteração adicional de cadência justificada pelos dados.
+não foram alterados). Um primeiro par de janelas no clone mostrou captura
+59,83/59,21 FPS e apresentações 58,84/57,84/s, sem efeito consistente.
+
+Para controlar a ordem e manter runtime, daemon, app, compositor, fixture e DOM
+fixos em `338×642`, foi repetido como A–B–A (16 ms, 8 ms, 16 ms):
+
+| Janela | Poll | Captura | rAF | `wp_presentation` | Materialização | CPU ticks daemon/app |
+|---|---:|---:|---:|---:|---:|---:|
+| A1 (10,203 s) | 16 ms | 58,91/s | 59,98/s | 57,14/s | 57,34/s | 116/277 |
+| B (10,199 s) | 8 ms | 59,03/s | 60,01/s | 57,26/s | 55,10/s | 112/270 |
+| A2 (10,194 s) | 16 ms | 59,55/s | 60,04/s | 57,88/s | 57,98/s | 114/278 |
+
+Não há aumento de apresentação em B: 57,26/s fica entre A1 (57,14) e A2
+(57,88), e a materialização em B cai para ~55,1/s. A diferença A1→A2 também
+mostra variação temporal sem trocar o poll. Os estágios daemon permaneceram
+baixos (P95 `snapshot_data` 2,669/2,553/3,348 ms; cópia
+0,170/0,159/0,168 ms; publicação 0,480/0,466/0,452 ms). O teste não prova que
+Weston seja o gargalo, mas descarta ganho reproduzível por dobrar a frequência
+de polling; não há mudança de cadência justificada. O clone e layout temporários
+foram removidos.
 
 Evidências: `/tmp/opencode/bs5-wayland-gl-run-index.txt`,
 `/tmp/opencode/bs5-wayland-gl-run{1,2}-metrics.json` e
 `/tmp/opencode/bs5-wayland-presentation-gl.jsonl`; teste 8 ms:
 `/tmp/opencode/bs5-wayland-clone8-run-index.txt`,
 `/tmp/opencode/bs5-wayland-clone8-run{1,2}-metrics.json` e
-`/tmp/opencode/bs5-wayland-presentation-clone8.jsonl`. O alvo de 60 FPS
+`/tmp/opencode/bs5-wayland-presentation-clone8.jsonl`; A–B–A:
+`/tmp/opencode/bs5-aba-index.txt`, `/tmp/opencode/bs5-aba-{A1,B,A2}-metrics.json`
+e `/tmp/opencode/bs5-wayland-presentation-aba.jsonl`. O alvo de 60 FPS
 capturados e apresentados permanece **não atingido**; a apresentação está
 medida via compositor, mas frames browser individuais e scanout seguem sem
 validação.
