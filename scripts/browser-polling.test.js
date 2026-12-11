@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { shouldPollTabList, shouldRequestFrameCapture } from "../defaults/mods/herdr-browser/frame-polling.js";
+import {
+  shouldPollTabList,
+  shouldRequestFrameCapture,
+  shouldSyncActiveTab,
+  queueLatestViewportSync,
+} from "../defaults/mods/herdr-browser/frame-polling.js";
 
 describe("browser frame polling", () => {
   test("stays quiet for hidden windows", () => {
@@ -36,5 +41,36 @@ describe("browser frame polling", () => {
     expect(shouldPollTabList({ ...options, active: false, pollTick: 63 })).toBe(true);
     expect(shouldPollTabList({ ...options, active: true, pollTick: 25 })).toBe(true);
     expect(shouldPollTabList({ ...options, active: true, pollTick: 26 })).toBe(false);
+  });
+
+  test("syncs a newly active desktop tab to the visible pane", () => {
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: false,
+      tab: { id: "desktop", mobile: false },
+    })).toBe(true);
+  });
+
+  test("does not replace an explicitly selected custom or mobile viewport", () => {
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: true,
+      tab: { id: "custom", mobile: false },
+    })).toBe(false);
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: false,
+      tab: { id: "mobile", mobile: true },
+    })).toBe(false);
+  });
+
+  test("coalesces resize requests while one viewport RPC is in flight", () => {
+    const first = { key: "tab:508x867@1", tabId: "tab", width: 508, height: 867 };
+    const latest = { key: "tab:900x700@1", tabId: "tab", width: 900, height: 700 };
+    const queued = queueLatestViewportSync({ inFlight: first, queued: null }, latest);
+    expect(queued.inFlight).toBe(first);
+    expect(queued.queued).toBe(latest);
+    const newest = { ...latest, width: 1024, height: 768 };
+    expect(queueLatestViewportSync(queued, newest).queued).toBe(newest);
   });
 });

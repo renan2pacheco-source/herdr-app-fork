@@ -18,3 +18,13 @@ export function shouldRequestFrameCapture({
     && (paneZoomed || !hasZoomedSibling)
   );
 }
+
+export function shouldSyncActiveTab({ tabChanged, customViewport, tab }) {
+  return Boolean(tabChanged && tab && !customViewport && !tab.mobile);
+}
+
+export function queueLatestViewportSync(state, request) {
+  return state.inFlight
+    ? { ...state, queued: request }
+    : { ...state, inFlight: request };
+}

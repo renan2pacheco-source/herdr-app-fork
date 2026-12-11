@@ -1,7 +1,12 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
 import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
-import { shouldPollTabList, shouldRequestFrameCapture } from "./frame-polling.js";
+import {
+  shouldPollTabList,
+  shouldRequestFrameCapture,
+  shouldSyncActiveTab,
+  queueLatestViewportSync,
+} from "./frame-polling.js";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -148,6 +153,9 @@ export default class HerdrBrowser extends View {
     this.moveInFlight = false;
     this.pendingMove = null;
     this.viewportRetry = new Map();
+    this.viewportSyncSeq = 0;
+    this.viewportInFlight = null;
+    this.viewportQueued = null;
     this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
@@ -452,6 +460,13 @@ export default class HerdrBrowser extends View {
                   if (this.pendingDialog && this.pendingDialog.tab_id !== serverActive) {
                     this.pendingDialog = null;
                   }
+                  if (shouldSyncActiveTab({
+                    tabChanged,
+                    customViewport: this.customViewport,
+                    tab: list.find((t) => t.id === serverActive),
+                  })) {
+                    this.syncViewportToPane(this.viewSize);
+                  }
                 } else if (this.activeTabId && !list.some((t) => t.id === this.activeTabId)) {
                   this.activeTabId = serverActive || list[list.length - 1]?.id || null;
                 }
@@ -729,22 +744,67 @@ export default class HerdrBrowser extends View {
     if (attempts >= 2) return;
     this.viewportRetry.set(key, attempts + 1);
     this.lastViewportSync = key;
+    const request = {
+      key,
+      tabId: tab.id,
+      width: w,
+      height: h,
+      scale,
+      syncSeq: ++this.viewportSyncSeq,
+    };
+    const queued = queueLatestViewportSync(
+      { inFlight: this.viewportInFlight, queued: this.viewportQueued },
+      request,
+    );
+    this.viewportInFlight = queued.inFlight;
+    this.viewportQueued = queued.queued;
+    if (this.viewportInFlight !== request) return;
+    this.sendViewportSync(request);
+  }
+
+  sendViewportSync(request) {
+    const { key, tabId, width, height, scale, syncSeq } = request;
     this.fastRpc(
       "tab.viewport",
-      { tab_id: tab.id, width: w, height: h, mobile: false, scale },
-      ["viewport", String(w), String(h), "--scale", String(scale), "--tab", tab.id],
+      { tab_id: tabId, width, height, mobile: false, scale },
+      ["viewport", String(width), String(height), "--scale", String(scale), "--tab", tabId],
     ).then((updated) => {
       this.viewportRetry.delete(key);
-      if (updated && updated.id === tab.id) {
-        tab.width = updated.width || w;
-        tab.height = updated.height || h;
-        if (updated.phys_width) tab.phys_width = updated.phys_width;
-        if (updated.phys_height) tab.phys_height = updated.phys_height;
-        tab.scale = updated.scale || scale;
-      }
+      this.finishViewportSync(request, updated);
     }).catch(() => {
-      if (this.lastViewportSync === key) this.lastViewportSync = "";
+      this.finishViewportSync(request, null);
     });
+  }
+
+  finishViewportSync(request, updated) {
+    if (this.viewportInFlight !== request) return;
+    this.viewportInFlight = null;
+    if (
+      updated
+      && request.syncSeq === this.viewportSyncSeq
+      && this.activeTabId === request.tabId
+      && updated.id === request.tabId
+    ) {
+      const currentTab = this.tabs.find((item) => item.id === request.tabId);
+      if (currentTab) {
+        currentTab.width = updated.width || request.width;
+        currentTab.height = updated.height || request.height;
+        if (updated.phys_width) currentTab.phys_width = updated.phys_width;
+        if (updated.phys_height) currentTab.phys_height = updated.phys_height;
+        currentTab.scale = updated.scale || request.scale;
+      }
+    }
+    const next = this.viewportQueued;
+    this.viewportQueued = null;
+    if (
+      next
+      && !this.closed
+      && !this.customViewport
+      && next.tabId === this.activeTabId
+    ) {
+      this.viewportInFlight = next;
+      this.sendViewportSync(next);
+    }
   }
 
   selectOption(opt, cx) {
