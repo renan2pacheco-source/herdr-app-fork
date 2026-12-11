@@ -280,6 +280,16 @@
           ]
         },
         {
+          "id": "sidebar-bots",
+          "type": "block",
+          "size": {
+            "px": 46
+          },
+          "content": {
+            "mod": "herdr-bot"
+          }
+        },
+        {
           "id": "sidebar-footer",
           "type": "block",
           "size": {
