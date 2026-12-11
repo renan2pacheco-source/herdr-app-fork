@@ -19,6 +19,10 @@ export function shouldRequestFrameCapture({
   );
 }
 
+export function frameCaptureParams({ frameCaptureVisible, active }) {
+  return { capture_demand: Boolean(frameCaptureVisible && active) };
+}
+
 export function shouldSyncActiveTab({ tabChanged, customViewport, tab }) {
   return Boolean(tabChanged && tab && !customViewport && !tab.mobile);
 }

@@ -126,6 +126,67 @@ headless confirma o caminho de protocolo e a serialização; não simula scanout
 físico. As amostras são curtas e exploratórias, não caracterizam metas de FPS,
 latência input→pixel ou desempenho de compositor real.
 
+## Demanda de captura do pane visível (2026-12-11)
+
+O mod enviava `capture_demand=true` sempre que o pane browser estava visível e
+focado, mesmo sem carregamento, interação ou mudança de frame. Cada RPC
+renovava a janela ativa do daemon (captura a cada 16 ms, em vez de 50 ms após
+2,5 s ocioso). O mod agora inclui demanda rápida somente quando o pane está
+visível **e** a página está ativa (carregamento, interação recente, captura de
+seletor/diálogo ou frame recém-alterado). A captura ociosa de 50 ms continua
+observando páginas sem mudança recente e percebendo mudanças futuras. Uma
+animação contínua renova a atividade a cada frame e mantém deliberadamente a
+captura rápida para priorizar FPS, com o custo de CPU correspondente.
+
+Medição de 6,07 s em HTML estático, daemon WebKit privado, sem outro cliente:
+
+| RPC `tab.list` | Amostras `snapshot_data` | Taxa | Publicações |
+|---|---:|---:|---:|
+| sem `capture_demand` | 108 | 17,8/s | 0 |
+| com `capture_demand=true` | 298 | 49,1/s | 0 |
+
+No pane sandbox, uma amostra estática da versão anterior teve 328 amostras/6 s
+(54,7/s); na build final, 112/6 s (18,7/s). A taxa caiu ~66%, mas os viewports
+dos panes diferiram, então esta comparação é apenas corroborativa. Na build
+final, com viewport 481×642, a animação CSS avançou `frame_seq` 290 em 7,87 s
+(36,9 FPS capturados); `snapshot_data` teve n=297, P50 4,54 ms, P95 9,90 ms e
+P99 11,62 ms. O P95 excede o critério de captura de 8 ms. São frames capturados,
+não FPS apresentado; `HERDR_APP_BENCH` reportou `presentation_available=false`
+no Weston deste sandbox. Como evidência complementar, duas capturas do pane via
+`scripts/sandbox shot`, separadas por 350 ms, diferiram em 8.280 pixels no crop
+do pane; o bloco animado mudou de posição. Isso confirma quadros distintos na
+captura da janela, mas não substitui `wp_presentation` nem prova scanout. A meta
+de 60 FPS continua não validada.
+
+## Cadência por prazo monotônico (2026-12-11)
+
+O daemon passou a agendar capturas por prazo monotônico entre inícios, pular
+slots perdidos após overrun e limitar o polling RPC ao menor entre 4 ms e o
+próximo prazo (com espera mínima de 1 ms). Em sandbox privado, sem suíte de
+testes concorrente, a fixture C2 animada capturou 423 avanços de `frame_seq` em
+7,92 s: **53,39 FPS capturados**. `snapshot_data` (n=444): P50 2,282 ms, P95
+3,449 ms, P99 3,676 ms. O viewport ficou em 338×642, diferente da medição
+anterior de 481×642; portanto, a comparação de taxa não é pareada. A meta de
+60 FPS capturados continua não atingida/não validada, e FPS apresentado ou
+scanout físico seguem sem comprovação neste sandbox (`wp_presentation` não
+atribuído a frames do browser). `cargo test --manifest-path
+crates/herdr-browser/Cargo.toml --bin herdr-browser capture_ -- --nocapture`
+passou (5 testes); `cargo test --manifest-path
+crates/herdr-browser/Cargo.toml` passou (58 testes); `bun test
+scripts/browser-polling.test.js` passou (10 testes). A suíte `just test` passou:
+254 testes de scripts e 1.854 testes Rust.
+
+Verificações da etapa anterior: `bun test scripts/browser-polling.test.js` (10 pass) e
+`cargo test --manifest-path crates/herdr-browser/Cargo.toml` (55 pass).
+`herdr-app check defaults/mods/herdr-browser` passou. Uma execução anterior de
+`just test` falhou em `window::tests::hidden_tabs_follow_the_window`; o teste
+focado também falhou uma vez com a asserção de layout `"main"`/`"test"`. A falha
+não foi reproduzida no baseline, no A/B isolado com o layout atual, nem nas
+reexecuções focada e completa. A execução final de `just test` passou: 254 testes
+de scripts e 1.854 testes Rust, sem falhas. Tratar a ocorrência anterior como
+intermitente, sem causa confirmada. A validação do agendamento, incluindo suíte
+final atualizada, está no bloco "Cadência por prazo monotônico" acima.
+
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 
 1. **A6-P1-01 (Média/Alta)** Wakeups fixos 400ms/500ms (`window.rs:770-775,829-923,5164-5191`). Quick win: backoff idle.

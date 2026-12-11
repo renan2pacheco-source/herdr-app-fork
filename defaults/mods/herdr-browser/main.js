@@ -3,6 +3,7 @@ import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
 import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
 import {
   shouldPollTabList,
+  frameCaptureParams,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
   ViewportSyncQueue,
@@ -456,7 +457,7 @@ export default class HerdrBrowser extends View {
           if (checkTabs) {
             const list = await this.fastRpc(
               "tab.list",
-              { capture_demand: frameCaptureVisible },
+              frameCaptureParams({ frameCaptureVisible, active }),
               ["tabs"],
             );
             if (Array.isArray(list)) {

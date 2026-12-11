@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   shouldPollTabList,
+  frameCaptureParams,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
   ViewportSyncQueue,
@@ -38,6 +39,12 @@ describe("browser frame polling", () => {
     expect(shouldRequestFrameCapture({ ...visible, focusedTab: "terminal-tab" })).toBe(false);
     expect(shouldRequestFrameCapture({ ...visible, hasZoomedSibling: true })).toBe(false);
     expect(shouldRequestFrameCapture({ ...visible, paneZoomed: true, hasZoomedSibling: true })).toBe(true);
+  });
+
+  test("serializes fast-capture demand only while a visible page is active", () => {
+    expect(frameCaptureParams({ frameCaptureVisible: true, active: false })).toEqual({ capture_demand: false });
+    expect(frameCaptureParams({ frameCaptureVisible: true, active: true })).toEqual({ capture_demand: true });
+    expect(frameCaptureParams({ frameCaptureVisible: false, active: true })).toEqual({ capture_demand: false });
   });
 
   test("keeps the process fallback rate bounded", () => {
