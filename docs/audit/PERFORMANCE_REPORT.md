@@ -247,6 +247,39 @@ capturados e apresentados permanece **não atingido**; a apresentação está
 medida via compositor, mas frames browser individuais e scanout seguem sem
 validação.
 
+## Comparação com cliente Wayland independente (2026-12-11)
+
+Para verificar se o Weston headless GL tinha um teto global abaixo de 60/s,
+um cliente Wayland temporário pediu feedback `wp_presentation` para cada commit
+a ~60 Hz. No mesmo Weston `1400×900`, renderer GL e conexão isolada, cliente
+`96×64`: 720 commits em 11,984 s, 720 apresentados, 0 descartados (**60,08/s**).
+Em seguida, ainda no mesmo Weston, C2 do Herdr no DOM `338×642`: captura
+57,78/s, rAF 59,99/s e `wp_presentation` da janela 55,98/s, 0 descartes;
+`snapshot_data` P95 3,641 ms. Isso mostra que o compositor pode confirmar
+aproximadamente 60 apresentações/s para outro surface nessa configuração.
+
+O teste foi repetido com o surface independente em `1400×900`, usando três
+buffers SHM reutilizados: 360 commits em 5,984 s; 358 apresentados e 2
+descartados (**59,83 apresentados/s**), refresh reportado médio 16,667 ms.
+Depois, sem reiniciar Weston, C2 do Herdr obteve captura 59,42/s, rAF 60,00/s
+e 57,94 apresentações/s, 0 descartes; `snapshot_data` P95 3,444 ms. O probe
+full-size também foi medido sozinho noutro Weston de mesma configuração:
+360/360 em 5,984 s (**60,16/s**), sem descartes. Os flags `vsync` e
+`fixed_rate` vieram zerados nas três medições independentes; portanto, isto
+testa pacing/feedback do compositor headless, não scanout ou sincronismo físico.
+
+A comparação refuta um teto fixo de 57,5/s do Weston neste setup e desloca a
+investigação para o caminho de renderização/submissão do Herdr ou sua interação
+com a carga da janela; não identifica ainda a etapa exata. A métrica segue sendo
+da janela inteira. O cliente foi apenas um spike temporário compilado em
+`/tmp/opencode`; nenhum código ou dependência do produto foi alterado.
+
+Evidências: `/tmp/opencode/bs5-wayland-probe-reference2.txt`,
+`/tmp/opencode/bs5-wayland-probe-full-herdr.txt`,
+`/tmp/opencode/bs5-wayland-presentation-full-herdr.jsonl`,
+`/tmp/opencode/bs5-wayland-probe-full.txt` e
+`/tmp/opencode/bs5-wayland-presentation-reference2.jsonl`.
+
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 
 1. **A6-P1-01 (Média/Alta)** Wakeups fixos 400ms/500ms (`window.rs:770-775,829-923,5164-5191`). Quick win: backoff idle.
