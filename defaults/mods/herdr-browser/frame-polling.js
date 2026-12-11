@@ -28,3 +28,44 @@ export function queueLatestViewportSync(state, request) {
     ? { ...state, queued: request }
     : { ...state, inFlight: request };
 }
+
+export class ViewportSyncQueue {
+  constructor(send, settled, shouldSend = () => true) {
+    this.send = send;
+    this.settled = settled;
+    this.shouldSend = shouldSend;
+    this.inFlight = null;
+    this.queued = null;
+  }
+
+  enqueue(request) {
+    const next = queueLatestViewportSync(
+      { inFlight: this.inFlight, queued: this.queued },
+      request,
+    );
+    this.inFlight = next.inFlight;
+    this.queued = next.queued;
+    if (this.inFlight === request) this.dispatch(request);
+  }
+
+  dispatch(request) {
+    Promise.resolve()
+      .then(() => this.send(request))
+      .then(
+        (result) => this.finish(request, result, null),
+        (error) => this.finish(request, null, error),
+      );
+  }
+
+  finish(request, result, error) {
+    if (this.inFlight !== request) return;
+    this.inFlight = null;
+    this.settled(request, result, error);
+    const next = this.queued;
+    this.queued = null;
+    if (next && this.shouldSend(next)) {
+      this.inFlight = next;
+      this.dispatch(next);
+    }
+  }
+}

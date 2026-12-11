@@ -5,7 +5,7 @@ import {
   shouldPollTabList,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
-  queueLatestViewportSync,
+  ViewportSyncQueue,
 } from "./frame-polling.js";
 
 function uiIcon(name, color, size = 14) {
@@ -154,8 +154,37 @@ export default class HerdrBrowser extends View {
     this.pendingMove = null;
     this.viewportRetry = new Map();
     this.viewportSyncSeq = 0;
-    this.viewportInFlight = null;
-    this.viewportQueued = null;
+    this.viewportQueue = new ViewportSyncQueue(
+      (request) => this.fastRpc(
+        "tab.viewport",
+        {
+          tab_id: request.tabId,
+          width: request.width,
+          height: request.height,
+          mobile: request.mobile,
+          scale: request.scale,
+        },
+        [
+          "viewport",
+          String(request.width),
+          String(request.height),
+          "--scale",
+          String(request.scale),
+          ...(request.mobile ? ["--mobile"] : []),
+          "--tab",
+          request.tabId,
+        ],
+      ),
+      (request, updated, error) => this.finishViewportSync(request, updated, error),
+      (request) => !this.closed && (
+        !request.automatic
+        || (
+          !this.customViewport
+          && request.tabId === this.activeTabId
+          && !this.activeTab()?.mobile
+        )
+      ),
+    );
     this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
@@ -673,17 +702,18 @@ export default class HerdrBrowser extends View {
         } else if (cmd === "viewport") {
           const scaleIdx = extraArgs.indexOf("--scale");
           const scale = scaleIdx >= 0 ? (Number(extraArgs[scaleIdx + 1]) || (this.hidpi ? 2.0 : 1.0)) : (this.hidpi ? 2.0 : 1.0);
-          await this.fastRpc(
-            "tab.viewport",
-            {
-              tab_id: tab.id,
-              width: Number(extraArgs[0]) || 1280,
-              height: Number(extraArgs[1]) || 800,
-              mobile: extraArgs.includes("--mobile"),
-              scale,
-            },
-            cliArgs,
-          );
+          this.lastViewportSync = "";
+          this.viewportRetry.clear();
+          this.viewportQueue.enqueue({
+            key: `manual:${tab.id}:${Date.now()}:${Math.random()}`,
+            tabId: tab.id,
+            width: Number(extraArgs[0]) || 1280,
+            height: Number(extraArgs[1]) || 800,
+            mobile: extraArgs.includes("--mobile"),
+            scale,
+            automatic: false,
+            syncSeq: ++this.viewportSyncSeq,
+          });
         } else {
           await this.rpc(cliArgs);
         }
@@ -729,7 +759,7 @@ export default class HerdrBrowser extends View {
   syncViewportToPane(size) {
     if (this.customViewport || this.closed) return;
     const tab = this.activeTab();
-    if (!tab) return;
+    if (!tab || tab.mobile) return;
     const w = Math.max(320, Math.round(size.width));
     const h = Math.max(240, Math.round(size.height));
     const scale = this.hidpi ? 2.0 : 1.0;
@@ -752,33 +782,18 @@ export default class HerdrBrowser extends View {
       scale,
       syncSeq: ++this.viewportSyncSeq,
     };
-    const queued = queueLatestViewportSync(
-      { inFlight: this.viewportInFlight, queued: this.viewportQueued },
-      request,
-    );
-    this.viewportInFlight = queued.inFlight;
-    this.viewportQueued = queued.queued;
-    if (this.viewportInFlight !== request) return;
-    this.sendViewportSync(request);
+    request.automatic = true;
+    request.mobile = false;
+    this.viewportQueue.enqueue(request);
   }
 
-  sendViewportSync(request) {
-    const { key, tabId, width, height, scale, syncSeq } = request;
-    this.fastRpc(
-      "tab.viewport",
-      { tab_id: tabId, width, height, mobile: false, scale },
-      ["viewport", String(width), String(height), "--scale", String(scale), "--tab", tabId],
-    ).then((updated) => {
-      this.viewportRetry.delete(key);
-      this.finishViewportSync(request, updated);
-    }).catch(() => {
-      this.finishViewportSync(request, null);
-    });
-  }
-
-  finishViewportSync(request, updated) {
-    if (this.viewportInFlight !== request) return;
-    this.viewportInFlight = null;
+  finishViewportSync(request, updated, error) {
+    if (error) {
+      if (this.lastViewportSync === request.key) this.lastViewportSync = "";
+      this.error = String(error);
+    } else {
+      this.viewportRetry.delete(request.key);
+    }
     if (
       updated
       && request.syncSeq === this.viewportSyncSeq
@@ -793,17 +808,6 @@ export default class HerdrBrowser extends View {
         if (updated.phys_height) currentTab.phys_height = updated.phys_height;
         currentTab.scale = updated.scale || request.scale;
       }
-    }
-    const next = this.viewportQueued;
-    this.viewportQueued = null;
-    if (
-      next
-      && !this.closed
-      && !this.customViewport
-      && next.tabId === this.activeTabId
-    ) {
-      this.viewportInFlight = next;
-      this.sendViewportSync(next);
     }
   }
 

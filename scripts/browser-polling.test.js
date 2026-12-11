@@ -3,8 +3,12 @@ import {
   shouldPollTabList,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
-  queueLatestViewportSync,
+  ViewportSyncQueue,
 } from "../defaults/mods/herdr-browser/frame-polling.js";
+
+async function flushPromises() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
 
 describe("browser frame polling", () => {
   test("stays quiet for hidden windows", () => {
@@ -64,13 +68,47 @@ describe("browser frame polling", () => {
     })).toBe(false);
   });
 
-  test("coalesces resize requests while one viewport RPC is in flight", () => {
-    const first = { key: "tab:508x867@1", tabId: "tab", width: 508, height: 867 };
-    const latest = { key: "tab:900x700@1", tabId: "tab", width: 900, height: 700 };
-    const queued = queueLatestViewportSync({ inFlight: first, queued: null }, latest);
-    expect(queued.inFlight).toBe(first);
-    expect(queued.queued).toBe(latest);
-    const newest = { ...latest, width: 1024, height: 768 };
-    expect(queueLatestViewportSync(queued, newest).queued).toBe(newest);
+  test("serializes automatic and manual viewport RPCs and keeps the manual one latest", async () => {
+    const calls = [];
+    const settled = [];
+    let releaseFirst;
+    const send = (request) => {
+      calls.push(request);
+      if (calls.length === 1) return new Promise((resolve) => { releaseFirst = resolve; });
+      return Promise.resolve(request);
+    };
+    const queue = new ViewportSyncQueue(send, (...args) => settled.push(args));
+    const automatic = { tabId: "tab", width: 508, height: 867, automatic: true };
+    const mobile = { tabId: "tab", width: 390, height: 844, mobile: true, automatic: false };
+    queue.enqueue(automatic);
+    await flushPromises();
+    queue.enqueue({ ...automatic, width: 900, height: 700 });
+    queue.enqueue(mobile);
+    expect(calls).toEqual([automatic]);
+    releaseFirst({ width: 508, height: 867 });
+    await flushPromises();
+    expect(calls).toEqual([automatic, mobile]);
+    expect(settled[0][0]).toBe(automatic);
+    expect(settled[1][0]).toBe(mobile);
+  });
+
+  test("reports an RPC failure and permits a bounded retry for the same dimensions", async () => {
+    const calls = [];
+    const settled = [];
+    const send = (request) => {
+      calls.push(request);
+      return calls.length === 1
+        ? Promise.reject(new Error("temporary failure"))
+        : Promise.resolve(request);
+    };
+    const queue = new ViewportSyncQueue(send, (...args) => settled.push(args));
+    const request = { key: "tab:508x867@1", tabId: "tab", width: 508, height: 867, automatic: true };
+    queue.enqueue(request);
+    await flushPromises();
+    expect(settled[0][2].message).toBe("temporary failure");
+    queue.enqueue(request);
+    await flushPromises();
+    expect(calls).toEqual([request, request]);
+    expect(settled[1][1]).toBe(request);
   });
 });
