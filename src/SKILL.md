@@ -196,6 +196,14 @@ For opt-in daemon capture timings, set `HERDR_BROWSER_CAPTURE_METRICS=1`
 before starting the daemon, then use `herdr-browser metrics` or
 `herdr-browser metrics --reset`. These are WebKit capture-stage timings, not
 GPU/compositor presentation timings.
+For app-window compositor feedback, set `HERDR_APP_BENCH=<file>` before
+starting Herdr. JSONL reports `presentation_available`, per-second presented
+and discarded counts, plus rolling P50/P95/P99 `submit_to_present` milliseconds
+over at most 4096 valid samples (`null` when empty). This uses Wayland
+`wp_presentation`, not `wl_surface.frame`; it measures the Herdr window surface,
+does not identify browser frames, and does not prove physical scanout. If the
+compositor does not advertise the protocol, availability is false and no
+presentation fallback is substituted.
 See `defaults/AGENTS.md` → "Browser for agents" for the complete workflow.
 
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;

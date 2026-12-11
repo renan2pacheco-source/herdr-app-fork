@@ -94,6 +94,38 @@ input→apresentação. C1/C3/C4 continuam sem amostra longa, sem FPS efetivo
 validado e sem tempo compositor/GPU; metas de input→frame visual permanecem
 **NÃO MEDIDAS**.
 
+## Feedback de apresentação Wayland (2026-12-11)
+
+O opt-in `HERDR_APP_BENCH=<arquivo>` também habilita pedidos de
+`wp_presentation` para commits bem-sucedidos do surface da janela Herdr. O
+JSONL inclui `presentation_available`, contagens apresentadas/descartadas por
+segundo e P50/P95/P99 de `submit_to_present` em ms, calculados sobre até 4096
+amostras apresentadas válidas mais recentes; distribuições vazias são `null`.
+`submit_to_present` é o intervalo entre a submissão no backend GPUI e o
+timestamp que o compositor reporta como apresentado.
+
+Esse protocolo não prova scanout físico nem visibilidade pelo monitor, e os
+registros são da janela Herdr inteira: não atribuem cada apresentação a um
+frame específico do browser. `wl_surface.frame` continua sendo apenas um sinal
+de pacing, não um substituto. Compositor sem `wp_presentation` é reportado como
+indisponível (`presentation_available=false`), sem fallback. Validação
+exploratória em Weston 15.0.1 headless privado com seat falso, socket e
+diretórios exclusivos: o app atualizado foi iniciado com `HERDR_APP_BENCH` e
+registrou `presentation_available=true`, presented > 0 e discarded = 0. O
+primeiro lançamento usou um binário antigo (sem os campos novos); após
+`cargo build --locked --bin herdr-app` (exit 0), o runtime confirmou o schema.
+
+| Carga | Evidência JSONL | Limite |
+|---|---|---|
+| C1 estática local, 7 registros de 1 s após estabilizar | `presentation_available=true`; 0 presented e 0 discarded | Sem redraw, não havia commits novos. Percentis são rolling do processo, não somente desta carga. |
+| C3, 10 scrolls via `herdr-browser` ao longo de 5 s | 11 presented, 0 discarded em 7 registros; availability true | Input via CLI/RPC, não input físico. |
+| C4, 10 abas locais / 30 trocas via CLI | 73 presented, 0 discarded em 8 registros; availability true | Mede commits da janela durante trocas RPC, não fluidez visual nem causalidade por frame do browser. |
+
+Saída bruta e logs em `/tmp/opencode/herdr-presentation-weston/`. O backend
+headless confirma o caminho de protocolo e a serialização; não simula scanout
+físico. As amostras são curtas e exploratórias, não caracterizam metas de FPS,
+latência input→pixel ou desempenho de compositor real.
+
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 
 1. **A6-P1-01 (Média/Alta)** Wakeups fixos 400ms/500ms (`window.rs:770-775,829-923,5164-5191`). Quick win: backoff idle.

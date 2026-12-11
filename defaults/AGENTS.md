@@ -1225,6 +1225,16 @@ and recent-sample P50/P95/P99, while `herdr-browser metrics --reset` starts a
 fresh measurement window without disabling collection. This measures WebKit
 capture stages, not GPU/compositor presentation.
 
+For opt-in Herdr-window presentation feedback, set `HERDR_APP_BENCH=<file>`
+before starting the app. Its JSONL adds `presentation_available`,
+per-second `presentation_presented` / `presentation_discarded`, and rolling
+`presentation_p50_ms` / `presentation_p95_ms` / `presentation_p99_ms` over at
+most 4096 valid presented samples (`null` until one exists). These timings use
+Wayland `wp_presentation` feedback for the app window surface; they are not
+browser-frame attribution or proof of physical scanout. `wl_surface.frame` is
+only a pacing callback and is not used as presentation evidence. Without the
+protocol, `presentation_available` is false and there is no fallback metric.
+
 RPC errors keep the existing `ok`/`error` envelope and add `failure_code` when
 recognized: `condition_unmet`, `document_changed`, or `stale_ref`.
 
