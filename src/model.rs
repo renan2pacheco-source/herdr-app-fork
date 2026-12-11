@@ -344,11 +344,10 @@ impl Model {
         changed
     }
 
-    /// Builds the persisted `sleeping` snapshot for a space whose terminals the
-    /// core lost after a restart/reboot. Panes, tabs and order stay; wake respawns
-    /// each one in its saved cwd with the saved agent resume argv. Returns None when
-    /// the space has no terminal pane to restore.
-    pub fn recovery_sleep_state(&self, space_id: &str) -> Option<Value> {
+    /// Builds the persisted `sleeping` snapshot for panes the core lost after a
+    /// restart/reboot. Live peers stay untouched; wake respawns only lost panes in
+    /// their saved cwd with saved agent resume argv. Returns None when none qualify.
+    pub fn recovery_sleep_state(&self, space_id: &str, lost_panes: &[String]) -> Option<Value> {
         let space = self.space(space_id)?;
         let relaunch = space
             .rest
@@ -360,6 +359,9 @@ impl Model {
             for node in tab.root.terminals() {
                 let Some(address) = node.terminal() else { continue };
                 let pane_id = node.id.clone();
+                if !lost_panes.iter().any(|lost| lost == &pane_id) {
+                    continue;
+                }
                 let info = relaunch.and_then(|p| p.get(&pane_id));
                 let cwd = info
                     .and_then(|i| i["cwd"].as_str())
@@ -951,7 +953,9 @@ mod tests {
         assert!(!m.update_relaunch("p", "/work/sub", Some(&argv)));
 
         // Recovery builds a sleeping snapshot the wake command accepts.
-        let state = m.recovery_sleep_state("s").expect("recovery state");
+        let state = m
+            .recovery_sleep_state("s", &["p".to_owned()])
+            .expect("recovery state");
         assert_eq!(state["version"], json!(1));
         assert_eq!(state["state"], json!("sleeping"));
         assert_eq!(state["recovered"], json!(true));
@@ -972,11 +976,29 @@ mod tests {
     fn recovery_without_saved_relaunch_falls_back_to_space_folder_and_shell() {
         let mut m = Model::default();
         m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
-        let state = m.recovery_sleep_state("s").expect("recovery state");
+        let state = m
+            .recovery_sleep_state("s", &["p".to_owned()])
+            .expect("recovery state");
         let pane = &state["panes"][0];
         assert_eq!(pane["cwd"], json!("/work"));
         assert_eq!(pane["argv"], json!([]));
         assert_eq!(state["state"], json!("sleeping"));
+    }
+
+    #[test]
+    fn recovery_snapshot_contains_only_panes_missing_after_restart() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t1", "first", "p", "t1"));
+        m.add_tab("s", Tab::new("t2", "second", "q", "t2"));
+
+        let state = m
+            .recovery_sleep_state("s", &["p".to_owned()])
+            .expect("recovery state");
+
+        let panes = state["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0]["pane"], json!("p"));
+        assert_eq!(panes[0]["terminal"], json!("t1"));
     }
 
     #[test]

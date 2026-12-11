@@ -3160,6 +3160,35 @@ impl AppWindow {
         self.checking_closed = false;
         if generation != self.core_generation { return; }
         let mut changed = false;
+        let sleep_managed_before: HashSet<String> = checked
+            .iter()
+            .filter(|(pane, _, _)| self.model.pane_sleep_managed(pane))
+            .map(|(pane, _, _)| pane.clone())
+            .collect();
+        let mut lost_by_space = HashMap::<String, Vec<String>>::new();
+        for (pane, addr, result) in &checked {
+            if self.chrome.find(pane).and_then(Node::terminal) == Some(addr.as_str())
+                || self.model.address_of(pane).as_deref() != Some(addr.as_str())
+                || sleep_managed_before.contains(pane)
+                || self.seen_live.contains(addr)
+            {
+                continue;
+            }
+            if matches!(result, Err(error) if crate::hc::error_kind(error) == Some("not_found"))
+                && let Some(space) = self.model.space_of(pane)
+            {
+                lost_by_space
+                    .entry(space.id.clone())
+                    .or_default()
+                    .push(pane.clone());
+            }
+        }
+        let mut recovered_panes = HashSet::new();
+        for (space_id, panes) in lost_by_space {
+            if self.recover_lost_after_restart(&space_id, &panes, window, cx) {
+                recovered_panes.extend(panes);
+            }
+        }
         for (pane, addr, result) in checked {
             if self.chrome.find(&pane).and_then(Node::terminal) == Some(addr.as_str()) {
                 // A failed lookup is not evidence the program exited.
@@ -3168,24 +3197,17 @@ impl AppWindow {
                     changed = true;
                 }
             } else if self.model.address_of(&pane).as_deref() == Some(&addr) {
-                let (closed, not_found) = match &result {
-                    Ok(v) => (matches!(v["reason"].as_str(), Some("exited" | "killed")), false),
-                    Err(e) => {
-                        let nf = crate::hc::error_kind(e) == Some("not_found");
-                        (nf, nf)
-                    }
+                let closed = match &result {
+                    Ok(v) => matches!(v["reason"].as_str(), Some("exited" | "killed")),
+                    Err(e) => crate::hc::error_kind(e) == Some("not_found"),
                 };
                 if closed {
-                    if self.model.pane_sleep_managed(&pane) {
+                    if sleep_managed_before.contains(&pane) {
                         // Sleep/wake killed this on purpose; the skeleton stays for wake.
-                    } else if not_found
-                        && !self.seen_live.contains(&addr)
-                        && self.recover_lost_after_restart(&pane, window, cx)
-                    {
+                    } else if recovered_panes.contains(&pane) {
                         // The current core never ran this saved terminal: the server
                         // restarted without it (a reboot). Keep the workspace skeleton
-                        // and mark it sleeping with its resume info; the person wakes
-                        // it on click and the known agents continue via their CLI flags.
+                        // and recover only missing panes; live peers stay untouched.
                         changed = true;
                     } else {
                         self.notify_launch_failure(&addr, window, cx);
@@ -3198,19 +3220,16 @@ impl AppWindow {
         if changed { self.sync(window, cx); }
     }
 
-    /// Orca-style reboot recovery: a terminal from the saved document is unknown to
-    /// the current core (`not_found`) and was never seen live this session, so the
-    /// server restarted without it. Keep the workspace and persist it as `sleeping`
-    /// with the saved cwd/agent resume argv; the existing `space.wake` respawns it on
-    /// click. Returns false when there is nothing to recover (caller prunes normally).
-    fn recover_lost_after_restart(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(space_id) = self.model.space_of(pane).map(|s| s.id.clone()) else { return false; };
+    /// Recover panes unknown to the current core (`not_found`) and never seen live
+    /// this session. Persist only those panes as `sleeping`, so `space.wake` leaves
+    /// live peers untouched. Returns false when there is nothing to recover.
+    fn recover_lost_after_restart(&mut self, space_id: &str, lost_panes: &[String], window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.model.space(&space_id).and_then(|s| s.sleep_state()).is_some() {
             return false;
         }
-        let Some(state) = self.model.recovery_sleep_state(&space_id) else { return false; };
+        let Some(state) = self.model.recovery_sleep_state(space_id, lost_panes) else { return false; };
         {
-            let Some(space) = self.model.space_mut(&space_id) else { return false; };
+            let Some(space) = self.model.space_mut(space_id) else { return false; };
             space.set_sleep_state(state);
         }
         self.save();
@@ -3415,10 +3434,11 @@ impl AppWindow {
                 .flatten()
                 .map(|target| target["done"].as_bool().unwrap_or(false))
                 .collect();
-            self.model
-                .space_mut(&id)
-                .unwrap()
-                .set_sleep_state(state.clone());
+            let Some(space) = self.model.space_mut(&id) else {
+                self.command_error("space.sleep", "workspace not found", window, cx);
+                return;
+            };
+            space.set_sleep_state(state.clone());
             let expected = crate::mirror::Document::capture(&self.model, machine.as_deref());
             let core = self.core.clone();
             let generation = self.core_generation;
@@ -3621,10 +3641,11 @@ impl AppWindow {
             state["restored"] = json!(restored);
             let folder = space.folder.clone();
             let generation = self.core_generation;
-            self.model
-                .space_mut(&id)
-                .unwrap()
-                .set_sleep_state(state.clone());
+            let Some(space_mut) = self.model.space_mut(&id) else {
+                self.command_error("space.wake", "workspace not found", window, cx);
+                return;
+            };
+            space_mut.set_sleep_state(state.clone());
             let expected = crate::mirror::Document::capture(&self.model, machine.as_deref());
             self.save();
             self.publish(cx);
@@ -3682,8 +3703,9 @@ impl AppWindow {
                     match started {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
-                            failure = Some(format!("Could not restart pane {pane_id}: {error}"));
-                            let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &failure.clone().unwrap(), window, cx));
+                            let message = format!("Could not restart pane {pane_id}: {error}");
+                            failure = Some(message.clone());
+                            let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &message, window, cx));
                             break;
                         }
                         Err(_) => return,
