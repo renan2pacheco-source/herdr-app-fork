@@ -83,6 +83,15 @@ export function readBotCatalog(raw, legacyRaw = null) {
   }
 }
 
+export function botCatalogNeedsMigration(raw, legacyRaw) {
+  if (!readBotProfile(legacyRaw)) return false;
+  try {
+    return raw == null || !Array.isArray(JSON.parse(raw));
+  } catch {
+    return true;
+  }
+}
+
 export function upsertBotProfile(bots, value) {
   const profile = readBotProfile(JSON.stringify(value));
   if (!profile || typeof value.id !== "string" || !value.id.trim()) {

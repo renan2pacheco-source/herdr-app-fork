@@ -3,6 +3,7 @@ import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import { checking, knownAgents, openOverlay, props, run, theme } from "herdr";
 import {
   availableBotAgents,
+  botCatalogNeedsMigration,
   botFirstTurn,
   readBotCatalog,
   readBotProfile,
@@ -18,8 +19,10 @@ export default class HerdrBot extends View {
     this.error = "";
     this.busy = false;
     this.agents = [];
-    this.bots = readBotCatalog(localStorage.getItem(CATALOG_KEY), localStorage.getItem(PROFILE_KEY));
-    if (this.bots.length && !localStorage.getItem(CATALOG_KEY) && !checking()) {
+    const catalogRaw = localStorage.getItem(CATALOG_KEY);
+    const legacyRaw = localStorage.getItem(PROFILE_KEY);
+    this.bots = readBotCatalog(catalogRaw, legacyRaw);
+    if (botCatalogNeedsMigration(catalogRaw, legacyRaw) && !checking()) {
       localStorage.setItem(CATALOG_KEY, JSON.stringify(this.bots));
     }
     this.botId = this.bots[0]?.id ?? null;

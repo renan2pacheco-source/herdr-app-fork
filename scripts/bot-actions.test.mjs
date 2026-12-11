@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   availableBotAgents,
   botFirstTurn,
+  botCatalogNeedsMigration,
   readBotCatalog,
   readBotProfile,
   upsertBotProfile,
@@ -76,6 +77,14 @@ describe("Herdr bot actions", () => {
       { id: "ram", name: "Ram", purpose: "Ajudante", agent: "claude" },
       { id: "scout", name: "Scout", purpose: "Pesquisa", agent: "codex" },
     ]))).toHaveLength(2);
+    expect(botCatalogNeedsMigration("{corrupt", JSON.stringify({
+      name: "Ram", purpose: "Ajudante", agent: "claude",
+    }))).toBe(true);
+    expect(botCatalogNeedsMigration(JSON.stringify([
+      { id: "ram", name: "Ram", purpose: "Ajudante", agent: "claude" },
+    ]), JSON.stringify({
+      name: "Ram", purpose: "Ajudante", agent: "claude",
+    }))).toBe(false);
   });
 
   it("updates one bot by id without dropping the others", () => {
