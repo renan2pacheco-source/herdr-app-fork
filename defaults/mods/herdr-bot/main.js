@@ -116,8 +116,8 @@ export default class HerdrBot extends View {
     }
     return div().px(10).py(8).h(46).items_center().text_color(t.foreground)
       .hover((s) => s.bg(t.hover))
-      .child(h_flex().gap(6).items_center()
-        .child(svg("mods/herdr-bot/assets/ram.svg").w(24).h(24))
+      .child(h_flex().gap(8).items_center()
+        .child(svg("mods/herdr-bot/assets/ram.svg").w(30).h(30))
         .child("Ram"))
       .on_click(() => openOverlay({ mod: "herdr-bot", props: { form: true }, kind: "dialog" }));
   }

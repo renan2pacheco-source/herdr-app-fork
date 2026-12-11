@@ -33,7 +33,9 @@ describe("Herdr bot actions", () => {
   it("ships the Open Bot Avatar ram as a static SVG backed by its generated definition", () => {
     expect(avatar).toMatchObject({ version: 1, id: "ram", name: "Ram" });
     expect(avatarSvg).toContain(`<path d="${avatar.body.path}"`);
-    expect(avatarSvg).toContain("<ellipse");
+    expect(avatarSvg).toContain('stroke="#80502f"');
+    expect(avatarSvg).toContain('fill="#b8794d"');
+    expect(avatarSvg.match(/<ellipse/g)).toHaveLength(2);
   });
 
   it("offers installed agents in Orca's bot-agent priority order", () => {
