@@ -4,7 +4,7 @@ Fonte: `MASTER_PLAN.md`, `BUG_REPORT.md`, `BROWSER_AUDIT.md`, `PERFORMANCE_REPOR
 
 ## Fase 0 — Baseline/validação (antes de otimizar)
 - [x] Baseline build/testes registrado (`BASELINE.md`).
-- [ ] Medir FPS/CPU/RSS/input->frame (C1-C4) e idle wakeups.
+- [ ] Fechar medição end-to-end de FPS/CPU/RSS/input->frame e idle wakeups. Parcial standalone 2026-12-11: C1/C3/C4 exploratórios, sem GPUI e sem métricas por estágio; ver `PERFORMANCE_REPORT.md`.
 - [x] Validar P0 sleep/recovery no `scripts/sandbox` (isolado); reboot real não simulado.
 
 ## Fase P0 — Estabilidade (corrigir/validar)
@@ -13,7 +13,7 @@ Fonte: `MASTER_PLAN.md`, `BUG_REPORT.md`, `BROWSER_AUDIT.md`, `PERFORMANCE_REPOR
 3. **Wake unwrap** — CORRIGIDO nesta sessão (`window.rs:3625-3630,3687-3691`); teste alvo passou.
 
 ## Fase P1 — Browser 60fps (medir -> corrigir)
-1. Expor `capture_stage_metrics` dump (já existe) + medir C1-C4.
+1. Expor `capture_stage_metrics` no daemon (hoje só o harness coleta) + medir C1-C4 end-to-end. Métricas exploratórias standalone já registradas.
 2. A2-P0-01 (R1 ajustado): remover bloqueio síncrono de `eval_js`/espera JS no thread único (não é falta de pump). 
 3. A2-P0-02: leitura RPC incremental por conexão (evitar stall 2s).
 4. A2-P1-03/04/05/06: capturar só dirty/sinal, reduzir cópia/hash/publish, snapshot não bloqueante, política para abas ocultas.

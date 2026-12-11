@@ -35,10 +35,35 @@ baseline comparável (`/tmp/opencode/herdr-browser-bench-snapshot.json`).
 |---|---|
 | CPU idle app/browser | `pidstat -u -p <pid> 1` por 5 min, sessão ociosa |
 | RSS 30 min | amostrar `ps -o rss=` 1/min com churn de terminais/abas |
-| C1 estática; C3 scroll; C4 10 abas | `frame_seq` delta/s no daemon completo; ainda sem cenário |
-| Frame capture P50/P95/P99 end-to-end | dump `capture_stage_metrics` do daemon por janela 5s |
-| Input->frame end-to-end | t0 evento RPC input, t1 mudança `frame_seq`/mtime SHM |
+| Frame capture P50/P95/P99 end-to-end | instrumentar e expor `capture_stage_metrics` no daemon; hoje existe apenas no harness |
+| Input->frame end-to-end Herdr | incluir t0 RPC e t1 apresentação GPUI; o daemon sozinho não mede o frame visível na janela |
 | Startup wall-clock | `hyperfine --warmup 3 './target/release/herdr-app --help >/dev/null'` (CLI) + sandbox start isolado |
+
+## C1/C3/C4 — daemon standalone (2026-12-11)
+
+Executado com `target/debug/herdr-browser` e daemon próprio, `DISPLAY=:1`
+(Weston privado de `scripts/sandbox`), `XDG_RUNTIME_DIR`, `XDG_STATE_HOME` e
+`HOME` exclusivos em `/tmp/opencode/herdr-browser-perf`. Sem navegação externa:
+C1 e C3 usam arquivos HTML locais; C4 abre 10 cópias da página estática. O
+script de coleta está em `/tmp/opencode/herdr_browser_perf_run.py`; os dados
+brutos em `/tmp/opencode/herdr-browser-perf-results.json`. `frame_seq` foi lido
+via `herdr-browser tabs`; latência é desde o início do comando `scroll` até a
+primeira leitura RPC que observou avanço, portanto inclui polling/CLI e não é
+latência visual na janela.
+
+| Carga | Resultado | Interpretação |
+|---|---|---|
+| C1 estática, 5.08 s | 0 frames novos (seq 3→3); RSS 181232→181168 KiB; CPU 183 ticks/5.08 s (~36% de um core assumindo 100 Hz) | Após load, a página não mudou e não houve captura nova; não equivale a taxa de apresentação. |
+| C3 scroll longo, 10.02 s | 20 frames (seq 5→25), ~2.00 frames/s para 2 scrolls/s; input→frame observado P50 166.5 ms, P95 203.0 ms, máximo 207.6 ms; RSS 181268–185276 KiB | Capturas correspondem a mudanças provocadas, não a playback 60 FPS. P95 inclui polling e subprocessos da CLI. |
+| C4, 10 abas, 71 trocas em 15.13 s | RPC `switch` P50 99.6 ms, P95 141.6 ms, máximo 180.4 ms; RSS 372236–373428 KiB; `frame_seq` não avançou nas páginas estáticas | Mede RPC/ativação e RSS do daemon, não fluidez da troca desenhada pelo GPUI. |
+
+`capture_stage_metrics` está ligado ao `herdr-browser-bench` por
+`start_capture_stage_metrics()` / `take_capture_stage_metrics()` em
+`crates/herdr-browser/src/bin/herdr-browser-bench.rs`; não há referência a
+`HERDR_BROWSER_CAPTURE_METRICS` no código do daemon. Logo P50/P95/P99 de cada
+etapa, CPU idle por 5 min, RSS por 30 min e input→frame visual continuam
+**NÃO MEDIDOS**. Os resultados acima são exploratórios e não satisfazem o
+critério de aceite C1–C4 end-to-end.
 
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 
