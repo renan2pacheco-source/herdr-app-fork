@@ -83,6 +83,11 @@ enum Cmd {
     },
     /// List open tabs
     Tabs,
+    /// Read capture-stage metrics; --reset starts a fresh measurement window
+    Metrics {
+        #[arg(long)]
+        reset: bool,
+    },
     /// Switch active tab
     Switch { tab_id: String },
     /// Close a tab
@@ -537,6 +542,11 @@ fn main() -> Result<()> {
         }
         Cmd::Tabs => {
             let res = send_rpc("tab.list", json!({}))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Metrics { reset } => {
+            let res = send_rpc("metrics.capture", json!({ "reset": reset }))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -1183,6 +1193,9 @@ fn respond_to_line(
 }
 
 fn rpc_is_read_only(method: &str, params: &serde_json::Value) -> bool {
+    if method == "metrics.capture" {
+        return params["reset"].as_bool() != Some(true);
+    }
     matches!(
         method,
         "tab.list" | "page.poll_events" | "page.snapshot" | "page.text" | "page.query" | "settings.get" | "profile.list"
@@ -1192,6 +1205,9 @@ fn rpc_is_read_only(method: &str, params: &serde_json::Value) -> bool {
 fn rpc_is_active(method: &str, params: &serde_json::Value) -> bool {
     if method == "tab.list" && params["capture_demand"].as_bool() == Some(true) {
         return true;
+    }
+    if method == "metrics.capture" {
+        return false;
     }
     !matches!(
         method,
@@ -1348,6 +1364,9 @@ fn poll_pending_wait(engine: &mut WebKitEngine, _store: &BrowserStore, wait: &Pe
 fn run_daemon() -> Result<()> {
     let base_dir = default_state_dir();
     let mut engine = WebKitEngine::new(&base_dir)?;
+    if std::env::var("HERDR_BROWSER_CAPTURE_METRICS").as_deref() == Ok("1") {
+        engine.start_capture_stage_metrics();
+    }
     let store = BrowserStore::open(&base_dir)?;
     let mut deltas = DeltaTracker::new();
     let listener = bind_listener()?;
@@ -1564,6 +1583,10 @@ fn dispatch_rpc(
             Ok(val)
         }
         "tab.list" => Ok(serde_json::to_value(engine.list_tabs())?),
+        "metrics.capture" => {
+            let reset = p.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(engine.capture_stage_report(reset))?)
+        }
         "tab.activate" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             let tab = engine.activate_tab(tab_id)?;
@@ -2234,7 +2257,7 @@ fn agent_help_text() -> &'static str {
         "herdr-browser (Rust + WebKitGTK, zero Chromium)\n\
          Commands:\n\
          \x20 open <url> [--profile <id>] [--show] [--wait]\n\
-         \x20 tabs | switch <tab_id> | close <tab_id> | goto <url> [--wait] | back | forward | reload [--hard] | stop\n\
+         \x20 tabs | metrics [--reset] | switch <tab_id> | close <tab_id> | goto <url> [--wait] | back | forward | reload [--hard] | stop\n\
          \x20 wait [--tab <id>] [--load domcontentloaded|load] [--selector <css>] [--text <substr>] [--url <substr>] [--timeout-ms <ms>]\n\
          \x20 snapshot [--interactive] [--delta] [--full] [--selector <target>] [--depth <n>] [--urls] [--expect-url <substr>] [--json]\n\
          \x20 snapshot --json returns structured refs/lines plus tab_id and document_generation\n\
@@ -2315,10 +2338,27 @@ mod tests {
     }
 
     #[test]
+    fn metrics_capture_rpc_is_read_only_unless_resetting() {
+        assert!(rpc_is_read_only("metrics.capture", &json!({"reset": false})));
+        assert!(!rpc_is_read_only("metrics.capture", &json!({"reset": true})));
+        assert!(!rpc_is_active("metrics.capture", &json!({"reset": false})));
+        assert!(!rpc_is_active("metrics.capture", &json!({"reset": true})));
+    }
+
+    #[test]
+    fn metrics_cli_accepts_optional_reset_flag() {
+        let cli = Cli::try_parse_from(["herdr-browser", "metrics", "--reset"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Metrics { reset: true }));
+        let cli = Cli::try_parse_from(["herdr-browser", "metrics"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Metrics { reset: false }));
+    }
+
+    #[test]
     fn agent_help_text_contains_current_contract() {
         let help = agent_help_text();
         for expected in [
             "query",
+            "metrics [--reset]",
             "--index",
             "role=NAME",
             "snapshot --json",

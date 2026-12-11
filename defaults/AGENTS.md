@@ -1219,6 +1219,12 @@ page finishes loading; a timeout leaves the tab open. Preserve existing
 CLI/RPC names and formats when changing the contract: installed scripts depend
 on them.
 
+For opt-in daemon capture timings, start the daemon with
+`HERDR_BROWSER_CAPTURE_METRICS=1`; `herdr-browser metrics` prints stage totals
+and recent-sample P50/P95/P99, while `herdr-browser metrics --reset` starts a
+fresh measurement window without disabling collection. This measures WebKit
+capture stages, not GPU/compositor presentation.
+
 RPC errors keep the existing `ok`/`error` envelope and add `failure_code` when
 recognized: `condition_unmet`, `document_changed`, or `stale_ref`.
 

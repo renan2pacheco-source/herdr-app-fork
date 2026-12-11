@@ -57,13 +57,42 @@ latência visual na janela.
 | C3 scroll longo, 10.02 s | 20 frames (seq 5→25), ~2.00 frames/s para 2 scrolls/s; input→frame observado P50 166.5 ms, P95 203.0 ms, máximo 207.6 ms; RSS 181268–185276 KiB | Capturas correspondem a mudanças provocadas, não a playback 60 FPS. P95 inclui polling e subprocessos da CLI. |
 | C4, 10 abas, 71 trocas em 15.13 s | RPC `switch` P50 99.6 ms, P95 141.6 ms, máximo 180.4 ms; RSS 372236–373428 KiB; `frame_seq` não avançou nas páginas estáticas | Mede RPC/ativação e RSS do daemon, não fluidez da troca desenhada pelo GPUI. |
 
-`capture_stage_metrics` está ligado ao `herdr-browser-bench` por
+Na medição anterior, `capture_stage_metrics` estava ligado somente ao
+`herdr-browser-bench` por
 `start_capture_stage_metrics()` / `take_capture_stage_metrics()` em
-`crates/herdr-browser/src/bin/herdr-browser-bench.rs`; não há referência a
-`HERDR_BROWSER_CAPTURE_METRICS` no código do daemon. Logo P50/P95/P99 de cada
-etapa, CPU idle por 5 min, RSS por 30 min e input→frame visual continuam
-**NÃO MEDIDOS**. Os resultados acima são exploratórios e não satisfazem o
-critério de aceite C1–C4 end-to-end.
+`crates/herdr-browser/src/bin/herdr-browser-bench.rs`; por isso os resultados
+acima não incluíam distribuição de estágios do daemon. CPU idle por 5 min, RSS
+por 30 min e input→frame visual continuam **NÃO MEDIDOS**. Os resultados acima
+são exploratórios e não satisfazem o critério de aceite C1–C4 end-to-end.
+
+## Instrumentação daemon + GPUI (2026-12-11)
+
+Adicionado opt-in `HERDR_BROWSER_CAPTURE_METRICS=1`, RPC `metrics.capture`
+e CLI `herdr-browser metrics [--reset]`. O daemon mantém totais e uma janela
+recente limitada a 4096 amostras por estágio; `--reset` zera a janela, mas
+mantém a coleta habilitada. Percentis usam nearest-rank. `HERDR_APP_BENCH`
+registra contadores/tempos CPU de render e leitura de SHM no GPUI, não a
+apresentação confirmada pelo compositor/GPU.
+
+Repetição exploratória em `scripts/sandbox` com Weston privado, estado/home
+isolados e pane browser visível. C1 e C3 duraram 5 s; C3 aplicou 10 scrolls
+espaçados em 500 ms. C4 abriu 10 abas e executou 30 RPCs de troca. O valor
+`frame_ms` do app é agregado por janela de amostragem, não uma distribuição
+de latência por frame.
+
+| Carga | Estágios daemon | GPUI observado | Limite |
+|---|---|---|---|
+| C1 estática (5 s) | `snapshot_data`: n=235, P50 3.53 ms/P95 4.77/P99 4.89; `hash`: n=235, P50 0.61/P95 1.25/P99 1.61. Sem cópia/publicação após a captura estável. | Pane ficou estável; sem sequência sustentada de leituras SHM/render após estabilizar. | Tempo de snapshot inclui polling sem mudança visual; não é FPS. |
+| C3 scroll (10 entradas/5 s) | `snapshot_data`: n=235, P50 5.86 ms/P95 7.47/P99 8.41; `copy`: n=10, P50 0.65/P95 0.85; `publish`: n=10, P50 1.31/P95 2.11. | Leituras SHM/materializações durante scroll; amostras por segundo chegaram a 4 leituras e 54.88 ms de `frame_ms` agregado. | Entrada foi via CLI/RPC, não input físico; não medimos input→frame nem conclusão do compositor. |
+| C4 (10 abas/30 trocas) | `snapshot_data`: n=95, P50 3.60 ms/P95 6.72/P99 9.37; `hash`: n=95, P50 0.64/P95 1.22/P99 1.55. Troca CLI/RPC: P50 63.97 ms/P95 70.91/máx 71.61. | Houve leituras SHM/materializações e redraws durante trocas; `HERDR_APP_BENCH` é agregado por segundo. | Latência RPC inclui CLI e não é latência visual; amostra curta. |
+
+Dados por janela em `/tmp/opencode/browser-c1-visible-metrics.json`,
+`browser-c3-metrics-visible.json`, `browser-c4-visible-metrics.json`,
+`browser-c4-visible-switch-ms.txt` e `/tmp/opencode/herdr-gpui-browser-bench.jsonl`.
+São evidência exploratória correlacionada por cenário, não distribuição
+input→apresentação. C1/C3/C4 continuam sem amostra longa, sem FPS efetivo
+validado e sem tempo compositor/GPU; metas de input→frame visual permanecem
+**NÃO MEDIDAS**.
 
 ## Top 10 custos/riscos (fora browser engine; A6 + A1)
 

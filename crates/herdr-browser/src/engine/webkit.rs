@@ -10,7 +10,7 @@ use gdk::glib::translate::ToGlibPtr;
 use gdk::prelude::SeatExt as _;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,6 +98,77 @@ struct WebKitTab {
     snapshot_result: Rc<RefCell<Option<std::result::Result<gtk::cairo::Surface, gdk::glib::Error>>>>,
 }
 
+const CAPTURE_METRIC_SAMPLE_LIMIT: usize = 4096;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CaptureSampleWindow {
+    values_ns: VecDeque<u64>,
+    samples_seen: u64,
+}
+
+impl CaptureSampleWindow {
+    fn record(&mut self, elapsed: Duration) {
+        self.samples_seen = self.samples_seen.saturating_add(1);
+        if self.values_ns.len() == CAPTURE_METRIC_SAMPLE_LIMIT {
+            self.values_ns.pop_front();
+        }
+        self.values_ns.push_back(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+    }
+
+    fn summary(&self, total_ns: u128, total_samples: u64) -> CaptureStageDistribution {
+        let mut values = self.values_ns.iter().copied().collect::<Vec<_>>();
+        values.sort_unstable();
+        let percentile = |percent: usize| {
+            if values.is_empty() {
+                return None;
+            }
+            let rank = (values.len() * percent).div_ceil(100).max(1);
+            values.get(rank - 1).copied()
+        };
+        CaptureStageDistribution {
+            samples_seen: self.samples_seen,
+            samples_retained: values.len(),
+            min_ns: values.first().copied(),
+            p50_ns: percentile(50),
+            p95_ns: percentile(95),
+            p99_ns: percentile(99),
+            max_ns: values.last().copied(),
+            mean_ns: (total_samples > 0)
+                .then(|| total_ns as f64 / total_samples as f64),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct CaptureStageDistribution {
+    pub samples_seen: u64,
+    pub samples_retained: usize,
+    pub min_ns: Option<u64>,
+    pub p50_ns: Option<u64>,
+    pub p95_ns: Option<u64>,
+    pub p99_ns: Option<u64>,
+    pub max_ns: Option<u64>,
+    pub mean_ns: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct CaptureStageDistributions {
+    pub cairo_data: CaptureStageDistribution,
+    pub snapshot_data: CaptureStageDistribution,
+    pub pixbuf_data: CaptureStageDistribution,
+    pub hash: CaptureStageDistribution,
+    pub copy: CaptureStageDistribution,
+    pub publish: CaptureStageDistribution,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct CaptureStageReport {
+    pub enabled: bool,
+    pub sample_limit_per_stage: usize,
+    pub totals: CaptureStageMetrics,
+    pub distributions: CaptureStageDistributions,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CaptureStageMetrics {
     pub cairo_data_ns: u128,
@@ -150,6 +221,81 @@ impl CaptureStageMetrics {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CaptureStageSamples {
+    cairo_data_window: CaptureSampleWindow,
+    snapshot_data_window: CaptureSampleWindow,
+    pixbuf_data_window: CaptureSampleWindow,
+    hash_window: CaptureSampleWindow,
+    copy_window: CaptureSampleWindow,
+    publish_window: CaptureSampleWindow,
+}
+
+impl CaptureStageSamples {
+    fn record_cairo_data(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_cairo_data(elapsed);
+        self.cairo_data_window.record(elapsed);
+    }
+
+    fn record_pixbuf_data(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_pixbuf_data(elapsed);
+        self.pixbuf_data_window.record(elapsed);
+    }
+
+    fn record_snapshot_data(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_snapshot_data(elapsed);
+        self.snapshot_data_window.record(elapsed);
+    }
+
+    fn record_hash(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_hash(elapsed);
+        self.hash_window.record(elapsed);
+    }
+
+    fn record_copy(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_copy(elapsed);
+        self.copy_window.record(elapsed);
+    }
+
+    fn record_publish(&mut self, metrics: &mut CaptureStageMetrics, elapsed: Duration) {
+        metrics.record_publish(elapsed);
+        self.publish_window.record(elapsed);
+    }
+
+    fn distributions(&self, metrics: &CaptureStageMetrics) -> CaptureStageDistributions {
+        CaptureStageDistributions {
+            cairo_data: self.cairo_data_window.summary(metrics.cairo_data_ns, metrics.cairo_data_samples),
+            snapshot_data: self.snapshot_data_window.summary(
+                metrics.snapshot_data_ns,
+                metrics.snapshot_data_samples,
+            ),
+            pixbuf_data: self.pixbuf_data_window.summary(metrics.pixbuf_data_ns, metrics.pixbuf_data_samples),
+            hash: self.hash_window.summary(metrics.hash_ns, metrics.hash_samples),
+            copy: self.copy_window.summary(metrics.copy_ns, metrics.copy_samples),
+            publish: self.publish_window.summary(metrics.publish_ns, metrics.publish_samples),
+        }
+    }
+}
+
+fn capture_stage_report(
+    metrics: &mut CaptureStageMetrics,
+    samples: &mut CaptureStageSamples,
+    enabled: bool,
+    reset: bool,
+) -> CaptureStageReport {
+    let report = CaptureStageReport {
+        enabled,
+        sample_limit_per_stage: CAPTURE_METRIC_SAMPLE_LIMIT,
+        totals: *metrics,
+        distributions: samples.distributions(metrics),
+    };
+    if reset {
+        *metrics = CaptureStageMetrics::default();
+        *samples = CaptureStageSamples::default();
+    }
+    report
+}
+
 fn physical_size(logical_width: u32, logical_height: u32, scale: f64, gtk_scale: i32) -> (i32, i32) {
     let gs = gtk_scale.max(1) as f64;
     let pw = ((logical_width as f64) * scale / gs).round().clamp(120.0, 3840.0) as i32;
@@ -179,6 +325,7 @@ pub struct WebKitEngine {
     capture_tick: u64,
     capture_timing_enabled: bool,
     capture_stage_metrics: CaptureStageMetrics,
+    capture_stage_samples: CaptureStageSamples,
     next_id: Rc<Cell<u64>>,
     appearance: Rc<RefCell<String>>,
     pending_passwords: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -314,6 +461,7 @@ impl WebKitEngine {
             capture_tick: 0,
             capture_timing_enabled: false,
             capture_stage_metrics: CaptureStageMetrics::default(),
+            capture_stage_samples: CaptureStageSamples::default(),
             next_id: Rc::new(Cell::new(1)),
             appearance: Rc::new(RefCell::new("system".to_owned())),
             pending_passwords: Rc::new(RefCell::new(Vec::new())),
@@ -578,6 +726,7 @@ impl WebKitEngine {
         let tick = self.capture_tick;
         let active_id = self.active_tab_id.clone();
         let capture_stage_metrics = &mut self.capture_stage_metrics;
+        let capture_stage_samples = &mut self.capture_stage_samples;
         let capture_timing_enabled = self.capture_timing_enabled;
         for tab in self.tabs.values_mut() {
             let is_active = active_id.as_deref() == Some(tab.id.as_str());
@@ -597,7 +746,8 @@ impl WebKitEngine {
                         let stride = img.stride() as usize;
                         if let Ok(data) = img.data() {
                             if let Some(started) = cairo_started {
-                                capture_stage_metrics.record_cairo_data(started.elapsed());
+                                capture_stage_samples
+                                    .record_cairo_data(capture_stage_metrics, started.elapsed());
                             }
                             let src: &[u8] = &data;
                             let hash_started = capture_timing_enabled.then(Instant::now);
@@ -609,7 +759,8 @@ impl WebKitEngine {
                                 &tab.bgra_buf,
                             );
                             if let Some(started) = hash_started {
-                                capture_stage_metrics.record_hash(started.elapsed());
+                                capture_stage_samples
+                                    .record_hash(capture_stage_metrics, started.elapsed());
                             }
                             if unchanged && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                                 tab.dirty.set(false);
@@ -623,7 +774,8 @@ impl WebKitEngine {
                             }
                             copy_cairo_rows(src, w as usize, h as usize, stride, &mut tab.bgra_buf);
                             if let Some(started) = copy_started {
-                                capture_stage_metrics.record_copy(started.elapsed());
+                                capture_stage_samples
+                                    .record_copy(capture_stage_metrics, started.elapsed());
                             }
                             let publish_started = capture_timing_enabled.then(Instant::now);
                             match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
@@ -637,7 +789,8 @@ impl WebKitEngine {
                                 Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                             }
                             if let Some(started) = publish_started {
-                                capture_stage_metrics.record_publish(started.elapsed());
+                                capture_stage_samples
+                                    .record_publish(capture_stage_metrics, started.elapsed());
                             }
                             captured = true;
                         }
@@ -645,7 +798,12 @@ impl WebKitEngine {
                 }
             }
             if !captured {
-                if capture_snapshot_frame(tab, capture_stage_metrics, capture_timing_enabled) {
+                if capture_snapshot_frame(
+                    tab,
+                    capture_stage_metrics,
+                    capture_stage_samples,
+                    capture_timing_enabled,
+                ) {
                     continue;
                 }
                 let pixbuf_started = capture_timing_enabled.then(Instant::now);
@@ -656,12 +814,14 @@ impl WebKitEngine {
                     let rowstride = pixbuf.rowstride() as usize;
                     let src = unsafe { pixbuf.pixels() };
                     if let Some(started) = pixbuf_started {
-                        capture_stage_metrics.record_pixbuf_data(started.elapsed());
+                        capture_stage_samples
+                            .record_pixbuf_data(capture_stage_metrics, started.elapsed());
                     }
                     let hash_started = capture_timing_enabled.then(Instant::now);
                     let sig = frame_signature(src, w, h);
                     if let Some(started) = hash_started {
-                        capture_stage_metrics.record_hash(started.elapsed());
+                        capture_stage_samples
+                            .record_hash(capture_stage_metrics, started.elapsed());
                     }
                     if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                         tab.dirty.set(false);
@@ -692,7 +852,8 @@ impl WebKitEngine {
                         }
                     }
                     if let Some(started) = copy_started {
-                        capture_stage_metrics.record_copy(started.elapsed());
+                        capture_stage_samples
+                            .record_copy(capture_stage_metrics, started.elapsed());
                     }
                     let publish_started = capture_timing_enabled.then(Instant::now);
                     match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
@@ -706,7 +867,8 @@ impl WebKitEngine {
                         Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
                     }
                     if let Some(started) = publish_started {
-                        capture_stage_metrics.record_publish(started.elapsed());
+                        capture_stage_samples
+                            .record_publish(capture_stage_metrics, started.elapsed());
                     }
                 }
             }
@@ -715,11 +877,22 @@ impl WebKitEngine {
 
     pub fn take_capture_stage_metrics(&mut self) -> CaptureStageMetrics {
         self.capture_timing_enabled = false;
+        self.capture_stage_samples = CaptureStageSamples::default();
         self.capture_stage_metrics.drain()
+    }
+
+    pub fn capture_stage_report(&mut self, reset: bool) -> CaptureStageReport {
+        capture_stage_report(
+            &mut self.capture_stage_metrics,
+            &mut self.capture_stage_samples,
+            self.capture_timing_enabled,
+            reset,
+        )
     }
 
     pub fn start_capture_stage_metrics(&mut self) {
         self.capture_stage_metrics = CaptureStageMetrics::default();
+        self.capture_stage_samples = CaptureStageSamples::default();
         self.capture_timing_enabled = true;
     }
 
@@ -2082,6 +2255,7 @@ fn should_capture_tab(dirty: bool, frame_seq: u64, is_active: bool) -> bool {
 fn capture_snapshot_frame(
     tab: &mut WebKitTab,
     metrics: &mut CaptureStageMetrics,
+    samples: &mut CaptureStageSamples,
     timing: bool,
 ) -> bool {
     use webkit2gtk::{SnapshotOptions, SnapshotRegion};
@@ -2133,7 +2307,7 @@ fn capture_snapshot_frame(
         return false;
     }
     if let Some(started) = started {
-        metrics.record_snapshot_data(started.elapsed());
+        samples.record_snapshot_data(metrics, started.elapsed());
     }
     let hash_started = timing.then(Instant::now);
     let src: &[u8] = &data;
@@ -2145,7 +2319,7 @@ fn capture_snapshot_frame(
         &tab.bgra_buf,
     );
     if let Some(started) = hash_started {
-        metrics.record_hash(started.elapsed());
+        samples.record_hash(metrics, started.elapsed());
     }
     if unchanged
         && width == tab.phys_width
@@ -2160,12 +2334,12 @@ fn capture_snapshot_frame(
     let copy_started = timing.then(Instant::now);
     copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
     if let Some(started) = copy_started {
-        metrics.record_copy(started.elapsed());
+        samples.record_copy(metrics, started.elapsed());
     }
     let publish_started = timing.then(Instant::now);
     let published = write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf);
     if let Some(started) = publish_started {
-        metrics.record_publish(started.elapsed());
+        samples.record_publish(metrics, started.elapsed());
     }
     if published.is_err() {
         return false;
@@ -2326,10 +2500,65 @@ mod tests {
         assert_eq!(metrics.publish_samples, 1);
         assert_eq!(metrics.publish_ns, 4_000_000);
 
-        let expected = metrics;
+        let expected = metrics.clone();
         let drained = metrics.drain();
         assert_eq!(drained, expected);
         assert_eq!(metrics, CaptureStageMetrics::default());
+    }
+
+    #[test]
+    fn capture_sample_window_reports_nearest_rank_percentiles_and_bounds_memory() {
+        let mut window = CaptureSampleWindow::default();
+        for ns in [10, 20, 30, 40, 50, 60] {
+            window.record(Duration::from_nanos(ns));
+        }
+        let summary = window.summary(210, 6);
+        assert_eq!(summary.samples_seen, 6);
+        assert_eq!(summary.samples_retained, 6);
+        assert_eq!(summary.min_ns, Some(10));
+        assert_eq!(summary.p50_ns, Some(30));
+        assert_eq!(summary.p95_ns, Some(60));
+        assert_eq!(summary.p99_ns, Some(60));
+        assert_eq!(summary.max_ns, Some(60));
+        assert_eq!(summary.mean_ns, Some(35.0));
+
+        for ns in 0..(CAPTURE_METRIC_SAMPLE_LIMIT as u64 + 904) {
+            window.record(Duration::from_nanos(ns));
+        }
+        let summary = window.summary(0, 0);
+        assert_eq!(summary.samples_seen, CAPTURE_METRIC_SAMPLE_LIMIT as u64 + 910);
+        assert_eq!(summary.samples_retained, CAPTURE_METRIC_SAMPLE_LIMIT);
+        assert_eq!(summary.min_ns, Some(904));
+        assert_eq!(summary.max_ns, Some(4999));
+    }
+
+    #[test]
+    fn empty_capture_sample_window_has_null_percentiles() {
+        let summary = CaptureSampleWindow::default().summary(0, 0);
+        assert_eq!(summary.samples_seen, 0);
+        assert_eq!(summary.samples_retained, 0);
+        assert_eq!(summary.p50_ns, None);
+        assert_eq!(summary.p95_ns, None);
+        assert_eq!(summary.p99_ns, None);
+        assert_eq!(summary.mean_ns, None);
+    }
+
+    #[test]
+    fn capture_report_reset_drains_values_without_disabling_timing() {
+        let mut metrics = CaptureStageMetrics::default();
+        let mut samples = CaptureStageSamples::default();
+        samples.record_hash(&mut metrics, Duration::from_nanos(120));
+
+        let first = capture_stage_report(&mut metrics, &mut samples, true, true);
+        assert!(first.enabled);
+        assert_eq!(first.totals.hash_samples, 1);
+        assert_eq!(first.distributions.hash.p50_ns, Some(120));
+        assert_eq!(metrics, CaptureStageMetrics::default());
+
+        let next = capture_stage_report(&mut metrics, &mut samples, true, false);
+        assert!(next.enabled);
+        assert_eq!(next.totals.hash_samples, 0);
+        assert_eq!(next.distributions.hash.p50_ns, None);
     }
 
     #[test]

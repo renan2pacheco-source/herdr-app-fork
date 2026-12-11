@@ -192,6 +192,10 @@ and `lines`, plus `tab_id` and `document_generation`; pass that
 `browser_document_changed`. RPC errors may include `failure_code` values
 `condition_unmet`, `document_changed`, or `stale_ref`; the existing `ok` and
 `error` fields remain unchanged.
+For opt-in daemon capture timings, set `HERDR_BROWSER_CAPTURE_METRICS=1`
+before starting the daemon, then use `herdr-browser metrics` or
+`herdr-browser metrics --reset`. These are WebKit capture-stage timings, not
+GPU/compositor presentation timings.
 See `defaults/AGENTS.md` → "Browser for agents" for the complete workflow.
 
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
