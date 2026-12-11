@@ -1164,6 +1164,9 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
   mod showing it, including images that were missing or invalid on first load.
+- The shipped `herdr-bot` mod stores multiple bot profiles locally, supports
+  creating and editing them, and starts tasks in native Herdr tabs with the
+  selected installed agent. Existing Ram profiles migrate on first open.
 - Read the default layout's `sheet-side`, `sheet-tabs` and `sheet-pane`
   as examples of sidebar, tab and pane header mods.
   The shipped `spaces`, `agents`, `tabs`, `pane`, `workspace-chrome`,

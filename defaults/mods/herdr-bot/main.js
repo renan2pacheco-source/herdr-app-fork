@@ -1,8 +1,15 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import { checking, knownAgents, openOverlay, props, run, theme } from "herdr";
-import { availableBotAgents, botFirstTurn, readBotProfile } from "./actions.mjs";
+import {
+  availableBotAgents,
+  botFirstTurn,
+  readBotCatalog,
+  readBotProfile,
+  upsertBotProfile,
+} from "./actions.mjs";
 
+const CATALOG_KEY = "herdr-bot.catalog";
 const PROFILE_KEY = "herdr-bot.profile";
 const errorText = (error) => String(error?.message ?? error);
 
@@ -11,18 +18,20 @@ export default class HerdrBot extends View {
     this.error = "";
     this.busy = false;
     this.agents = [];
-    this.profile = readBotProfile(localStorage.getItem(PROFILE_KEY));
-    this.name = InputState.new({ value: this.profile?.name ?? "Ram" });
+    this.bots = readBotCatalog(localStorage.getItem(CATALOG_KEY), localStorage.getItem(PROFILE_KEY));
+    if (this.bots.length && !localStorage.getItem(CATALOG_KEY) && !checking()) {
+      localStorage.setItem(CATALOG_KEY, JSON.stringify(this.bots));
+    }
+    this.botId = this.bots[0]?.id ?? null;
+    this.profile = this.selectedBot();
+    this.name = InputState.new({ value: this.selectedBot()?.name ?? "" });
     this.purpose = InputState.new({
-      value: this.profile?.purpose ?? "Ajude com tarefas de desenvolvimento.",
+      value: this.selectedBot()?.purpose ?? "",
     });
     this.task = InputState.new({ placeholder: "O que este bot deve fazer?" });
     if (props()?.form && !checking()) cx.spawn(async (cx) => {
       try {
         this.agents = availableBotAgents(await knownAgents());
-        if (!this.profile?.agent || !this.agents.some((agent) => agent.key === this.profile.agent)) {
-          this.profile = null;
-        }
       } catch (error) {
         this.error = errorText(error);
       }
@@ -30,19 +39,42 @@ export default class HerdrBot extends View {
     });
   }
 
+  selectedBot() {
+    return this.bots.find((bot) => bot.id === this.botId) ?? null;
+  }
+
+  selectBot(bot, cx) {
+    this.botId = bot?.id ?? null;
+    this.name.set_value(bot?.name ?? "");
+    this.purpose.set_value(bot?.purpose ?? "");
+    this.profile = bot;
+    cx.notify();
+  }
+
+  newBot(cx) {
+    this.selectBot({ id: `bot-${Date.now()}`, name: "", purpose: "", agent: "" }, cx);
+  }
+
   saveProfile() {
     const profile = {
+      id: this.botId,
       name: this.name.value().trim(),
       purpose: this.purpose.value().trim(),
-      agent: this.profile?.agent ?? this.agents[0]?.key,
+      agent: this.profile?.agent || this.agents[0]?.key,
     };
     const valid = readBotProfile(JSON.stringify(profile));
     if (!valid || !this.agents.some((agent) => agent.key === valid.agent)) {
       this.error = "Preencha nome, propósito e selecione um agente instalado.";
       return false;
     }
-    this.profile = valid;
-    localStorage.setItem(PROFILE_KEY, JSON.stringify(valid));
+    try {
+      this.bots = upsertBotProfile(this.bots, profile);
+      this.profile = this.bots.find((bot) => bot.id === profile.id);
+      localStorage.setItem(CATALOG_KEY, JSON.stringify(this.bots));
+    } catch (error) {
+      this.error = errorText(error);
+      return false;
+    }
     this.error = "";
     return true;
   }
@@ -84,11 +116,19 @@ export default class HerdrBot extends View {
     const t = theme();
     const p = props() ?? {};
     if (p.form) {
+      const selected = this.selectedBot();
       return v_flex().w(420).gap(12).p(18).bg(t.surface).text_color(t.foreground)
         .child(h_flex().gap(10).items_center()
           .child(svg("mods/herdr-bot/assets/ram.svg").w(40).h(40))
-          .child(div().text_size(16).font_semibold().child("Configurar Ram")))
-        .child(div().text_size(12).text_color(t.muted).child("Perfil salvo neste mod; cada tarefa abre uma nova aba nativa do Herdr."))
+          .child(div().text_size(16).font_semibold().child(selected ? `Configurar ${selected.name || "bot"}` : "Bots")))
+        .child(div().text_size(12).text_color(t.muted).child("Perfis salvos localmente; cada tarefa abre uma nova aba nativa do Herdr."))
+        .child(h_flex().gap(6).children(this.bots.map((bot) =>
+          div().id(`bot-select-${bot.id}`).px(9).py(6).rounded(6)
+            .bg(bot.id === this.botId ? t.selected : t.raised)
+            .child(bot.name)
+            .on_click((_event, cx) => this.selectBot(bot, cx)),
+        )).child(div().px(9).py(6).rounded(6).bg(t.raised)
+          .child("+ Novo bot").on_click((_event, cx) => this.newBot(cx))))
         .child(div().text_size(12).child("Nome"))
         .child(Input.new(this.name).h(34).px(8).rounded(6).border_1().border_color(t.input))
         .child(div().text_size(12).child("Propósito"))
@@ -106,19 +146,19 @@ export default class HerdrBot extends View {
         .child(Input.new(this.task).h(38).px(8).rounded(6).border_1().border_color(t.input))
         .child(this.error ? div().text_color(t.blocked).child(this.error) : div())
         .child(h_flex().justify_between()
-          .child(div().px(10).py(7).rounded(6).bg(t.raised).child("Salvar perfil").on_click((_event, cx) => {
+          .child(div().px(10).py(7).rounded(6).bg(t.raised).child("Salvar bot").on_click((_event, cx) => {
             this.saveProfile();
             cx.notify();
           }))
           .child(div().px(10).py(7).rounded(6).bg(t.accent).text_color(t.accent_foreground)
-            .child(this.busy ? "Iniciando…" : "Iniciar bot")
+            .child(this.busy ? "Iniciando…" : "Salvar e iniciar")
             .on_click((_event, cx) => this.start(cx))));
     }
     return div().px(10).py(8).h(46).items_center().text_color(t.foreground)
       .hover((s) => s.bg(t.hover))
       .child(h_flex().gap(8).items_center()
         .child(svg("mods/herdr-bot/assets/ram.svg").w(30).h(30))
-        .child("Ram"))
+        .child("Bots"))
       .on_click(() => openOverlay({ mod: "herdr-bot", props: { form: true }, kind: "dialog" }));
   }
 }

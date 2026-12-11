@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import {
   availableBotAgents,
   botFirstTurn,
+  readBotCatalog,
   readBotProfile,
+  upsertBotProfile,
 } from "../defaults/mods/herdr-bot/actions.mjs";
 
 const layout = await Bun.file(new URL("../defaults/layouts/main.json", import.meta.url)).json();
@@ -64,5 +66,32 @@ describe("Herdr bot actions", () => {
         JSON.stringify({ name: "Scout", purpose: "Investigar", agent: "unknown" }),
       ),
     ).toBeNull();
+  });
+
+  it("migrates the legacy Ram profile and reads multiple saved bots", () => {
+    expect(readBotCatalog(null, JSON.stringify({
+      name: "Ram", purpose: "Ajudante", agent: "claude",
+    }))).toEqual([{ id: "ram", name: "Ram", purpose: "Ajudante", agent: "claude" }]);
+    expect(readBotCatalog(JSON.stringify([
+      { id: "ram", name: "Ram", purpose: "Ajudante", agent: "claude" },
+      { id: "scout", name: "Scout", purpose: "Pesquisa", agent: "codex" },
+    ]))).toHaveLength(2);
+  });
+
+  it("updates one bot by id without dropping the others", () => {
+    const bots = [
+      { id: "ram", name: "Ram", purpose: "Ajudante", agent: "claude" },
+    ];
+    expect(upsertBotProfile(bots, {
+      id: "scout", name: "Scout", purpose: "Pesquisa", agent: "codex",
+    })).toEqual([...bots, {
+      id: "scout", name: "Scout", purpose: "Pesquisa", agent: "codex",
+    }]);
+    expect(upsertBotProfile([...bots, {
+      id: "scout", name: "Old", purpose: "Old", agent: "claude",
+    }], { id: "scout", name: "Scout", purpose: "Pesquisa", agent: "codex" })).toHaveLength(2);
+    expect(() => upsertBotProfile(bots, {
+      id: "", name: "Scout", purpose: "Pesquisa", agent: "codex",
+    })).toThrow("Perfil de bot inválido.");
   });
 });

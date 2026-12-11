@@ -65,6 +65,34 @@ export function readBotProfile(raw) {
   }
 }
 
+export function readBotCatalog(raw, legacyRaw = null) {
+  try {
+    if (raw == null) throw new Error("No bot catalog");
+    const value = JSON.parse(raw);
+    if (!Array.isArray(value)) throw new Error("Invalid bot catalog");
+    const ids = new Set();
+    return value.flatMap((item) => {
+      const profile = readBotProfile(JSON.stringify(item));
+      if (!profile || typeof item.id !== "string" || !item.id.trim() || ids.has(item.id)) return [];
+      ids.add(item.id);
+      return [{ id: item.id, ...profile }];
+    });
+  } catch {
+    const legacy = readBotProfile(legacyRaw);
+    return legacy ? [{ id: "ram", ...legacy }] : [];
+  }
+}
+
+export function upsertBotProfile(bots, value) {
+  const profile = readBotProfile(JSON.stringify(value));
+  if (!profile || typeof value.id !== "string" || !value.id.trim()) {
+    throw new Error("Perfil de bot inválido.");
+  }
+  const bot = { id: value.id, ...profile };
+  const index = bots.findIndex((item) => item.id === bot.id);
+  return index < 0 ? [...bots, bot] : bots.map((item, i) => i === index ? bot : item);
+}
+
 export function botFirstTurn(bot, task) {
   const request = String(task ?? "").trim();
   if (!request || request.length > 4000) {
