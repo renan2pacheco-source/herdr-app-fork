@@ -189,7 +189,9 @@ retry or replay an action after timeout.
 to choose a matching occurrence. `snapshot --json` returns structured `refs`
 and `lines`, plus `tab_id` and `document_generation`; pass that
 `document_generation` to `click`/`fill` so a stale ref fails with
-`browser_document_changed`.
+`browser_document_changed`. RPC errors may include `failure_code` values
+`condition_unmet`, `document_changed`, or `stale_ref`; the existing `ok` and
+`error` fields remain unchanged.
 See `defaults/AGENTS.md` → "Browser for agents" for the complete workflow.
 
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;

@@ -265,10 +265,9 @@ impl WebKitEngine {
         let data = image.data().map_err(|e| anyhow::anyhow!("snapshot pixels unreadable: {e}"))?;
         anyhow::ensure!(stride >= width as usize * 4 && data.len() >= stride * height as usize, "snapshot pixel buffer is too short");
         let src: &[u8] = &data;
-        let sig = frame_signature(src, width, height);
         {
             let tab = self.tabs.get_mut(tab_id).context("benchmark tab missing")?;
-            if sig == tab.last_frame_sig
+            if frame_matches(src, width as usize, height as usize, stride, &tab.bgra_buf)
                 && width == tab.phys_width
                 && height == tab.phys_height
                 && tab.frame_seq > 0
@@ -284,7 +283,7 @@ impl WebKitEngine {
         write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf)?;
         tab.phys_width = width;
         tab.phys_height = height;
-        tab.last_frame_sig = sig;
+        tab.last_frame_sig = 0;
         tab.frame_seq = tab.frame_seq.wrapping_add(1);
         tab.dirty.set(false);
         Ok(started.elapsed())
@@ -602,11 +601,17 @@ impl WebKitEngine {
                             }
                             let src: &[u8] = &data;
                             let hash_started = capture_timing_enabled.then(Instant::now);
-                            let sig = frame_signature(src, w, h);
+                            let unchanged = frame_matches(
+                                src,
+                                w as usize,
+                                h as usize,
+                                stride,
+                                &tab.bgra_buf,
+                            );
                             if let Some(started) = hash_started {
                                 capture_stage_metrics.record_hash(started.elapsed());
                             }
-                            if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
+                            if unchanged && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
                                 tab.dirty.set(false);
                                 continue;
                             }
@@ -625,7 +630,7 @@ impl WebKitEngine {
                                 Ok(()) => {
                                     tab.phys_width = w;
                                     tab.phys_height = h;
-                                    tab.last_frame_sig = sig;
+                                    tab.last_frame_sig = 0;
                                     tab.frame_seq = tab.frame_seq.wrapping_add(1);
                                     tab.dirty.set(false);
                                 }
@@ -2132,11 +2137,17 @@ fn capture_snapshot_frame(
     }
     let hash_started = timing.then(Instant::now);
     let src: &[u8] = &data;
-    let sig = frame_signature(src, width, height);
+    let unchanged = frame_matches(
+        src,
+        width as usize,
+        height as usize,
+        stride,
+        &tab.bgra_buf,
+    );
     if let Some(started) = hash_started {
         metrics.record_hash(started.elapsed());
     }
-    if sig == tab.last_frame_sig
+    if unchanged
         && width == tab.phys_width
         && height == tab.phys_height
         && tab.frame_seq > 0
@@ -2159,27 +2170,32 @@ fn capture_snapshot_frame(
     if published.is_err() {
         return false;
     }
-    tab.last_frame_sig = sig;
+    tab.last_frame_sig = 0;
     tab.frame_seq = tab.frame_seq.wrapping_add(1);
     tab.dirty.set(false);
     true
 }
 
-const FRAME_SIGNATURE_LANES: usize = 256;
+fn frame_matches(src: &[u8], width: usize, height: usize, stride: usize, previous: &[u8]) -> bool {
+    let row_bytes = width * 4;
+    if stride < row_bytes || src.len() < stride * height || previous.len() != row_bytes * height {
+        return false;
+    }
+    (0..height).all(|row| {
+        let source = &src[row * stride..row * stride + row_bytes];
+        let cached = &previous[row * row_bytes..(row + 1) * row_bytes];
+        source == cached
+    })
+}
 
 fn frame_signature(src: &[u8], width: u32, height: u32) -> u64 {
-    let mut fold = [0u8; FRAME_SIGNATURE_LANES];
-    for chunk in src.chunks(FRAME_SIGNATURE_LANES) {
-        for (lane, &b) in fold.iter_mut().zip(chunk) {
-            *lane ^= b;
-        }
-    }
-    let mut sig: u64 = ((width as u64) << 32) ^ (height as u64) ^ 0xcbf29ce484222325;
-    for (i, &b) in fold.iter().enumerate() {
-        sig ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
-        sig = sig.wrapping_mul(0x100000001b3);
-    }
-    sig
+    use std::hash::Hasher;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u32(width);
+    hasher.write_u32(height);
+    hasher.write(src);
+    hasher.finish()
 }
 
 fn copy_cairo_rows(src: &[u8], width: usize, height: usize, stride: usize, dst: &mut [u8]) {
@@ -2248,6 +2264,28 @@ mod tests {
         assert_eq!(frame_signature(&frame, 1920, 1080), base);
         assert_ne!(frame_signature(&frame, 1280, 1080), base);
         assert_ne!(frame_signature(&frame, 1920, 720), base);
+    }
+
+    #[test]
+    fn frame_hash_detects_two_changes_in_the_same_lane() {
+        let frame = vec![0u8; 1920 * 1080 * 4];
+        let mut changed = frame.clone();
+        changed[5] = 1;
+        changed[261] = 1;
+        assert_ne!(
+            frame_signature(&changed, 1920, 1080),
+            frame_signature(&frame, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn frame_matches_compares_every_pixel_row() {
+        let original = vec![0u8; 512];
+        let mut changed = original.clone();
+        changed[5] = 1;
+        changed[261] = 1;
+        assert!(!frame_matches(&changed, 32, 4, 128, &original));
+        assert!(frame_matches(&original, 32, 4, 128, &original));
     }
 
     #[test]

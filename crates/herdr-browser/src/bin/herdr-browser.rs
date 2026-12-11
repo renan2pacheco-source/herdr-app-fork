@@ -1129,11 +1129,26 @@ fn read_request_line(
 }
 
 fn write_resp(stream: &mut UnixStream, resp: &RpcResponse) {
-    if let Ok(out) = serde_json::to_string(resp) {
-        let _ = stream.write_all(out.as_bytes());
-        let _ = stream.write_all(b"\n");
-        let _ = stream.flush();
+    if let Ok(mut value) = serde_json::to_value(resp) {
+        if let Some(code) = resp.error.as_deref().and_then(failure_code) {
+            value["failure_code"] = json!(code);
+        }
+        if let Ok(out) = serde_json::to_string(&value) {
+            let _ = stream.write_all(out.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+        }
     }
+}
+
+fn failure_code(error: &str) -> Option<&'static str> {
+    [
+        ("browser_wait_timeout", "condition_unmet"),
+        ("browser_document_changed", "document_changed"),
+        ("browser_stale_ref", "stale_ref"),
+    ]
+    .into_iter()
+    .find_map(|(marker, code)| error.contains(marker).then_some(code))
 }
 
 fn respond_to_line(
@@ -2245,6 +2260,38 @@ mod tests {
         assert!(check_document_generation(Some(3), 4).is_err());
         assert!(check_document_generation(Some(3), 3).is_ok());
         assert!(check_document_generation(None, 4).is_ok());
+    }
+
+    #[test]
+    fn named_failure_codes() {
+        assert_eq!(failure_code("browser_wait_timeout: timed out"), Some("condition_unmet"));
+        assert_eq!(
+            failure_code("browser_document_changed: generation changed"),
+            Some("document_changed")
+        );
+        assert_eq!(failure_code("browser_stale_ref: element disconnected"), Some("stale_ref"));
+        assert_eq!(failure_code("unclassified error"), None);
+    }
+
+    #[test]
+    fn rpc_error_envelope_adds_failure_code_without_removing_legacy_fields() {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_resp(
+            &mut writer,
+            &RpcResponse {
+                id: 7,
+                ok: false,
+                result: None,
+                error: Some("browser_stale_ref: element disconnected".into()),
+            },
+        );
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(reader), &mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "browser_stale_ref: element disconnected");
+        assert_eq!(value["failure_code"], "stale_ref");
     }
 
     #[test]

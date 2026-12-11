@@ -1219,6 +1219,9 @@ page finishes loading; a timeout leaves the tab open. Preserve existing
 CLI/RPC names and formats when changing the contract: installed scripts depend
 on them.
 
+RPC errors keep the existing `ok`/`error` envelope and add `failure_code` when
+recognized: `condition_unmet`, `document_changed`, or `stale_ref`.
+
 `query <target> [--attr NAME]... [--prop NAME]... [--all] [--text] [--index N] [--tab ID] [--expect-url SUBSTR]`
 returns JSON with `matches` containing `tag`, `role`, `attrs`, `props`, `text`,
 and `count`. `target` accepts CSS, `@eN` from the latest snapshot, or
