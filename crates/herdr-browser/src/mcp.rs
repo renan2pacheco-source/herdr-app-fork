@@ -71,6 +71,9 @@ impl<T: RpcTransport> BrowserMcp<T> {
                 Err(error) => Err(format!("invalid arguments: {error}")),
             },
             "browser_snapshot" => parse_args::<TabArgs>(args).and_then(|a| self.snapshot(a)),
+            "browser_screenshot" => {
+                parse_args::<ScreenshotArgs>(args).and_then(|a| self.screenshot(a))
+            }
             "browser_click" => {
                 parse_args::<ActionArgs>(args).and_then(|a| self.action("page.click", a, None))
             }
@@ -95,6 +98,21 @@ impl<T: RpcTransport> BrowserMcp<T> {
             }),
             _ => Err(format!("unknown tool: {name}")),
         };
+        if name == "browser_screenshot" {
+            return match result {
+                Ok(result) => json!({
+                    "content":[{"type":"image","mimeType":"image/png","data":result["png_base64"]}],
+                    "structuredContent":{"ok":true,"result":{
+                        "tab_id":result["tab_id"],"url":result["url"],
+                        "document_generation":result["document_generation"],
+                        "mime_type":result["mime_type"],"width":result["width"],
+                        "height":result["height"],"byte_len":result["byte_len"]
+                    },"error":null},"isError":false
+                }),
+                Err(error) => json!({"content":[{"type":"text","text":error}],
+                    "structuredContent":{"ok":false,"result":null,"error":error},"isError":true}),
+            };
+        }
         let is_error = result.is_err();
         let body = match result {
             Ok(result) => json!({"ok":true,"result":result,"error":null}),
@@ -176,6 +194,67 @@ impl<T: RpcTransport> BrowserMcp<T> {
             return Err("snapshot document generation changed during authorization".into());
         }
         Ok(snapshot)
+    }
+
+    fn screenshot(&mut self, args: ScreenshotArgs) -> Result<Value, String> {
+        let tab = self.authorize_tab(&args.tab_id, &args.url)?;
+        let generation = tab
+            .get("document_generation")
+            .and_then(Value::as_u64)
+            .ok_or("tab has no document generation")?;
+        if generation != args.document_generation {
+            return Err("browser_document_changed: generation changed".into());
+        }
+        let result = self.transport.call(
+            "page.capture_png",
+            json!({
+                "tab_id":args.tab_id,"url":args.url,"document_generation":args.document_generation
+            }),
+        )?;
+        if result.get("tab_id").and_then(Value::as_str) != Some(args.tab_id.as_str())
+            || result.get("url").and_then(Value::as_str) != Some(args.url.as_str())
+            || result.get("document_generation").and_then(Value::as_u64) != Some(generation)
+        {
+            return Err(
+                "screenshot identity did not match the authorized tab, URL, and generation".into(),
+            );
+        }
+        if result.get("mime_type").and_then(Value::as_str) != Some("image/png") {
+            return Err("screenshot response MIME type is invalid".into());
+        }
+        let width = result
+            .get("width")
+            .and_then(Value::as_u64)
+            .ok_or("screenshot width is invalid")?;
+        let height = result
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or("screenshot height is invalid")?;
+        let byte_len = result
+            .get("byte_len")
+            .and_then(Value::as_u64)
+            .ok_or("screenshot byte length is invalid")?;
+        if width == 0
+            || width > 1920
+            || height == 0
+            || height > 1080
+            || byte_len == 0
+            || byte_len > 2_097_152
+        {
+            return Err("screenshot exceeds the allowed dimensions or byte limit".into());
+        }
+        let encoded = result
+            .get("png_base64")
+            .and_then(Value::as_str)
+            .ok_or("screenshot bytes are missing")?;
+        if encoded.len() > 2_796_204 {
+            return Err("screenshot base64 exceeds the allowed byte limit".into());
+        }
+        let decoded = decode_base64(encoded).ok_or("screenshot bytes are not valid base64")?;
+        if decoded.len() as u64 != byte_len || !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("screenshot PNG length or signature is invalid".into());
+        }
+        Ok(result)
     }
 
     fn action(
@@ -276,6 +355,67 @@ fn valid_ref(target: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = encoded.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 || bytes[..bytes.len().saturating_sub(padding)].contains(&b'=') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3 - padding);
+    for chunk in bytes.chunks_exact(4) {
+        let mut values = [0u8; 4];
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte == b'=' {
+                if index < 2 || chunk[index..].iter().any(|b| *b != b'=') {
+                    return None;
+                }
+                values[index] = 0;
+            } else {
+                values[index] = ALPHABET.iter().position(|candidate| candidate == byte)? as u8;
+            }
+        }
+        let word = ((values[0] as u32) << 18)
+            | ((values[1] as u32) << 12)
+            | ((values[2] as u32) << 6)
+            | values[3] as u32;
+        out.push((word >> 16) as u8);
+        if chunk[2] != b'=' {
+            out.push((word >> 8) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push(word as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
@@ -285,6 +425,14 @@ struct EmptyArgs {}
 struct TabArgs {
     tab_id: String,
     url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenshotArgs {
+    tab_id: String,
+    url: String,
+    document_generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -311,7 +459,8 @@ fn tool_definitions() -> Value {
         {"name":"browser_tabs","description":"List tabs at the authorized local QA fixture URL.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"browser_snapshot","description":"Read accessibility snapshot from the exact authorized fixture tab.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string"},"url":{"type":"string"}},"required":["tab_id","url"],"additionalProperties":false}},
         {"name":"browser_click","description":"Click a snapshot accessibility ref in the exact authorized fixture tab.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string"},"url":{"type":"string"},"document_generation":{"type":"integer","minimum":0},"target":{"type":"string","pattern":"^@e[0-9]+$"}},"required":["tab_id","url","document_generation","target"],"additionalProperties":false}},
-        {"name":"browser_fill","description":"Fill a snapshot accessibility ref in the exact authorized fixture tab.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string"},"url":{"type":"string"},"document_generation":{"type":"integer","minimum":0},"target":{"type":"string","pattern":"^@e[0-9]+$"},"value":{"type":"string","maxLength":4096}},"required":["tab_id","url","document_generation","target","value"],"additionalProperties":false}}
+        {"name":"browser_fill","description":"Fill a snapshot accessibility ref in the exact authorized fixture tab.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string"},"url":{"type":"string"},"document_generation":{"type":"integer","minimum":0},"target":{"type":"string","pattern":"^@e[0-9]+$"},"value":{"type":"string","maxLength":4096}},"required":["tab_id","url","document_generation","target","value"],"additionalProperties":false}},
+        {"name":"browser_screenshot","description":"Return a bounded inline PNG from the exact authorized local fixture tab.","inputSchema":{"type":"object","properties":{"tab_id":{"type":"string"},"url":{"type":"string"},"document_generation":{"type":"integer","minimum":0}},"required":["tab_id","url","document_generation"],"additionalProperties":false}}
     ])
 }
 
@@ -326,6 +475,7 @@ mod tests {
         tabs: Value,
         clicked: bool,
         filled: Option<String>,
+        capture_response: Option<Value>,
     }
 
     impl RpcTransport for FakeIpc {
@@ -337,6 +487,12 @@ mod tests {
                     "tab_id": "tab-qa", "document_generation": 8,
                     "url": FIXTURE_URL, "content": "fixture", "refs": []
                 })),
+                "page.capture_png" => Ok(self.capture_response.clone().unwrap_or_else(|| json!({
+                    "tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8,
+                    "mime_type":"image/png", "width":1, "height":1,
+                    "byte_len":68,
+                    "png_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p4sAAAAASUVORK5CYII="
+                }))),
                 "page.query" => {
                     let target = if params["target"] == "@e3" {
                         json!({"index":0,"tag":"a","attrs":{"type":null,"formaction":null,"href":"https://example.invalid/"},"props":{}})
@@ -390,8 +546,23 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_is_closed_to_four_typed_fixture_operations() {
-        let mut mcp = server(FakeIpc::default());
+    fn base64_roundtrip_png_signature() {
+        let sample = b"\x89PNG\r\n\x1a\n";
+        assert_eq!(encode_base64(sample), "iVBORw0KGgo=");
+        assert_eq!(decode_base64("iVBORw0KGgo="), Some(sample.to_vec()));
+        assert!(
+            decode_base64("iVBORw0KGgo=")
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+    }
+
+    #[test]
+    fn tool_list_is_closed_to_five_typed_fixture_operations() {
+        let mut mcp = server(FakeIpc {
+            tabs: tabs(),
+            ..Default::default()
+        });
         let response = mcp
             .handle_request(json!({
                 "jsonrpc":"2.0", "id":1, "method":"tools/list"
@@ -409,14 +580,18 @@ mod tests {
                 "browser_tabs",
                 "browser_snapshot",
                 "browser_click",
-                "browser_fill"
+                "browser_fill",
+                "browser_screenshot"
             ]
         );
     }
 
     #[test]
-    fn screenshot_stays_unavailable_until_ipc_returns_bounded_inline_bytes() {
-        let mut mcp = server(FakeIpc::default());
+    fn screenshot_returns_inline_png_for_the_exact_fixture_identity() {
+        let mut mcp = server(FakeIpc {
+            tabs: tabs(),
+            ..Default::default()
+        });
         let listed = mcp
             .handle_request(json!({
                 "jsonrpc":"2.0", "id":1, "method":"tools/list"
@@ -427,19 +602,101 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|tool| tool["name"] != "browser_screenshot")
+                .any(|tool| tool["name"] == "browser_screenshot")
         );
+        let response = mcp
+            .handle_request(tool_call(
+                "browser_screenshot",
+                json!({
+                    "tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8
+                }),
+            ))
+            .unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(response["result"]["content"][0]["type"], "image");
+        assert_eq!(response["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(
+            response["result"]["content"][0]["data"],
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p4sAAAAASUVORK5CYII="
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["result"]["byte_len"],
+            68
+        );
+        assert!(
+            mcp.transport().calls.iter().any(
+                |(method, params)| method == "page.capture_png" && params.get("path").is_none()
+            )
+        );
+    }
 
-        for arguments in [
-            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8}),
-            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8, "path":"/tmp/arbitrary.png"}),
+    #[test]
+    fn screenshot_rejects_path_stale_identity_and_oversized_contract() {
+        let mut mcp = server(FakeIpc {
+            tabs: tabs(),
+            ..Default::default()
+        });
+        for args in [
+            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8, "path":"/tmp/no.png"}),
+            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":7}),
+            json!({"tab_id":"tab-qa", "url":"file:///tmp/other.html", "document_generation":8}),
         ] {
             let response = mcp
-                .handle_request(tool_call("browser_screenshot", arguments))
+                .handle_request(tool_call("browser_screenshot", args))
                 .unwrap();
             assert_eq!(response["result"]["isError"], true);
         }
-        assert!(mcp.transport().calls.is_empty());
+        assert!(
+            !mcp.transport()
+                .calls
+                .iter()
+                .any(|(method, _)| method == "page.capture_png")
+        );
+        let bad = |width, height, byte_len| {
+            json!({
+                "tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8,
+                "mime_type":"image/png", "width":width, "height":height,
+                "byte_len":byte_len, "png_base64":"AA=="
+            })
+        };
+        for response_value in [bad(1921, 1, 1), bad(1, 1081, 1), bad(1, 1, 2_097_153)] {
+            let fake = FakeIpc {
+                tabs: tabs(),
+                capture_response: Some(response_value),
+                ..Default::default()
+            };
+            let mut mcp = server(fake);
+            let response = mcp
+                .handle_request(tool_call(
+                    "browser_screenshot",
+                    json!({"tab_id":"tab-qa","url":FIXTURE_URL,"document_generation":8}),
+                ))
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true);
+        }
+    }
+
+    #[test]
+    fn screenshot_rejects_mismatched_ipc_identity_and_malformed_png() {
+        for response_value in [
+            json!({"tab_id":"tab-other","url":FIXTURE_URL,"document_generation":8,"mime_type":"image/png","width":1,"height":1,"byte_len":68,"png_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p4sAAAAASUVORK5CYII="}),
+            json!({"tab_id":"tab-qa","url":FIXTURE_URL,"document_generation":7,"mime_type":"image/png","width":1,"height":1,"byte_len":68,"png_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p4sAAAAASUVORK5CYII="}),
+            json!({"tab_id":"tab-qa","url":FIXTURE_URL,"document_generation":8,"mime_type":"image/png","width":1,"height":1,"byte_len":1,"png_base64":"AA=="}),
+        ] {
+            let fake = FakeIpc {
+                tabs: tabs(),
+                capture_response: Some(response_value),
+                ..Default::default()
+            };
+            let mut mcp = server(fake);
+            let response = mcp
+                .handle_request(tool_call(
+                    "browser_screenshot",
+                    json!({"tab_id":"tab-qa","url":FIXTURE_URL,"document_generation":8}),
+                ))
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true);
+        }
     }
 
     #[test]

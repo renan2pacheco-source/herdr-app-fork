@@ -2244,6 +2244,45 @@ fn dispatch_rpc(
             pb.savev(path, "png", &[])?;
             Ok(json!({ "path": path, "width": w, "height": h }))
         }
+        "page.capture_png" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CapturePngArgs { tab_id: String, url: String, document_generation: u64 }
+            let args: CapturePngArgs = serde_json::from_value(p.clone()).context("invalid page.capture_png request")?;
+            anyhow::ensure!(args.url.starts_with("file:///") && !args.url.contains('?') && !args.url.contains('#'), "only local fixture URLs are allowed");
+            let tab = engine.list_tabs().into_iter().find(|tab| tab.id == args.tab_id).context("tab not found")?;
+            anyhow::ensure!(tab.url == args.url, "browser_expected_url_mismatch: fixture URL changed");
+            check_document_generation(Some(args.document_generation), tab.document_generation)?;
+            let tab = if tab.frame_seq == 0 || !std::path::Path::new(&tab.shm_path).exists() {
+                engine.ensure_frame_captured(&args.tab_id)?
+            } else { tab };
+            let mut frame = std::fs::File::open(&tab.shm_path).context("no frame captured yet")?;
+            let mut header = [0u8; 8];
+            frame.read_exact(&mut header).context("invalid frame buffer")?;
+            let w = u32::from_le_bytes(header[0..4].try_into()?);
+            let h = u32::from_le_bytes(header[4..8].try_into()?);
+            anyhow::ensure!(w > 0 && w <= 1920 && h > 0 && h <= 1080, "screenshot dimensions exceed 1920x1080");
+            let raw_len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).context("frame size overflow")?;
+            anyhow::ensure!(raw_len <= 8_294_400, "frame exceeds byte limit");
+            let mut bgra = vec![0u8; raw_len];
+            frame.read_exact(&mut bgra).context("truncated frame buffer")?;
+            let mut extra = [0u8; 1];
+            anyhow::ensure!(frame.read(&mut extra)? == 0, "invalid frame buffer length");
+            let mut rgba = Vec::with_capacity(raw_len);
+            for px in bgra.chunks_exact(4) { rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]); }
+            let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+                &gdk_pixbuf::glib::Bytes::from_owned(rgba), gdk_pixbuf::Colorspace::Rgb,
+                true, 8, w as i32, h as i32, (w * 4) as i32,
+            );
+            let png = pixbuf.save_to_bufferv("png", &[]).context("PNG encoding failed")?;
+            anyhow::ensure!(!png.is_empty() && png.len() <= 2_097_152, "encoded PNG exceeds 2097152 byte limit");
+            anyhow::ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG encoder returned invalid data");
+            Ok(json!({
+                "tab_id":args.tab_id,"url":args.url,"document_generation":args.document_generation,
+                "mime_type":"image/png","width":w,"height":h,"byte_len":png.len(),
+                "png_base64":herdr_browser::mcp::encode_base64(&png)
+            }))
+        }
         "profile.list" => Ok(serde_json::to_value(store.list_profiles()?)?),
         "profile.create" => {
             let id = p.get("id").and_then(|v| v.as_str()).context("id required")?;
