@@ -415,6 +415,34 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_stays_unavailable_until_ipc_returns_bounded_inline_bytes() {
+        let mut mcp = server(FakeIpc::default());
+        let listed = mcp
+            .handle_request(json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/list"
+            }))
+            .unwrap();
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] != "browser_screenshot")
+        );
+
+        for arguments in [
+            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8}),
+            json!({"tab_id":"tab-qa", "url":FIXTURE_URL, "document_generation":8, "path":"/tmp/arbitrary.png"}),
+        ] {
+            let response = mcp
+                .handle_request(tool_call("browser_screenshot", arguments))
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true);
+        }
+        assert!(mcp.transport().calls.is_empty());
+    }
+
+    #[test]
     fn tabs_only_returns_the_exact_authorized_local_fixture_tab() {
         let mut mcp = server(FakeIpc {
             tabs: tabs(),
