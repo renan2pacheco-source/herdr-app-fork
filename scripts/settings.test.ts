@@ -88,6 +88,8 @@ let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 let passiveAgentResult: { code: number; stdout: string; stderr: string } = { code: 0, stdout: "{}", stderr: "" };
+let agentSkillsPreviewResult: { code: number; stdout: string; stderr: string } = { code: 0, stdout: "{}", stderr: "" };
+let agentSkillsApplyResult: { code: number; stdout: string; stderr: string } = { code: 0, stdout: "{}", stderr: "" };
 const execCalls: [string, string[]][] = [];
 const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
@@ -105,7 +107,10 @@ const values: Record<string, any> = {
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   exec: async (command: string, args: string[] = []) => {
     execCalls.push([command, args]);
-    if (command === "herdr-agent") return passiveAgentResult;
+    if (command === "herdr-agent") {
+      if (args[0] === "skills") return args.includes("--apply") ? agentSkillsApplyResult : agentSkillsPreviewResult;
+      return passiveAgentResult;
+    }
     if (wslList instanceof Error) throw wslList;
     return wslList;
   },
@@ -209,6 +214,50 @@ test("Settings loads passive agent inventory and renders the local tools and ski
   } finally {
     record = false;
     passiveAgentResult = { code: 0, stdout: "{}", stderr: "" };
+  }
+});
+
+test("Settings previews explicit skill destinations before an explicit install action", async () => {
+  const catalog = {
+    agents: [{ id: "codex", installed: true, path: "/fixture/bin/codex", configured: true, compatibility: "catalogued" }],
+    catalog: [],
+  };
+  const target = "/fixture/home/.agents/skills/herdr-cli/SKILL.md";
+  passiveAgentResult = { code: 0, stdout: JSON.stringify(catalog), stderr: "" };
+  agentSkillsPreviewResult = { code: 0, stdout: JSON.stringify({
+    status: "dry_run", agent: "codex", entries: [{ name: "herdr-cli", target, action: "create" }],
+  }), stderr: "" };
+  agentSkillsApplyResult = { code: 0, stdout: JSON.stringify({
+    status: "applied", agent: "codex", created: 1, entries: [{ name: "herdr-cli", target, action: "create" }],
+  }), stderr: "" };
+  execCalls.length = 0;
+  const view = new Settings();
+  try {
+    await view.loadAgentCatalog();
+    record = true;
+    let rows = view.agentCatalogRows({});
+    expect(control(rows[0], "st-agent-codex-preview")).toBeDefined();
+    expect(control(rows[0], "st-agent-codex-install")).toBeUndefined();
+    expect(execCalls).toEqual([["herdr-agent", ["installed", "--passive", "--json"]]]);
+
+    await settled((cx) => control(rows[0], "st-agent-codex-preview")!.click!(null, cx));
+    rows = view.agentCatalogRows({});
+    const previewText = [...renderedItems(rows[0])].filter((item): item is string => typeof item === "string").join(" ");
+    expect(previewText).toContain(target);
+    expect(control(rows[0], "st-agent-codex-install")).toBeDefined();
+    expect(execCalls.at(-1)).toEqual(["herdr-agent", ["skills", "install", "--agent", "codex", "--json"]]);
+
+    await settled((cx) => control(rows[0], "st-agent-codex-install")!.click!(null, cx));
+    rows = view.agentCatalogRows({});
+    const installedText = [...renderedItems(rows[0])].filter((item): item is string => typeof item === "string").join(" ");
+    expect(installedText).toContain(target);
+    expect(installedText).toContain("Skills instaladas.");
+    expect(execCalls.at(-1)).toEqual(["herdr-agent", ["skills", "install", "--agent", "codex", "--apply", "--json"]]);
+  } finally {
+    record = false;
+    passiveAgentResult = { code: 0, stdout: "{}", stderr: "" };
+    agentSkillsPreviewResult = { code: 0, stdout: "{}", stderr: "" };
+    agentSkillsApplyResult = { code: 0, stdout: "{}", stderr: "" };
   }
 });
 

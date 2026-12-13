@@ -161,6 +161,9 @@ export default class Settings extends View {
     this.agentCatalog = null;
     this.agentCatalogLoading = false;
     this.agentCatalogError = null;
+    this.agentSkillPreviews = Object.create(null);
+    this.agentSkillBusy = Object.create(null);
+    this.agentSkillNotice = Object.create(null);
     for (const p of FORM_PROVIDERS) {
       this.intInputs[p.id] = {};
       for (const f of p.fields) {
@@ -1324,6 +1327,58 @@ export default class Settings extends View {
     }
   }
 
+  async previewAgentSkills(agentId) {
+    this.agentSkillPreviews ??= Object.create(null);
+    this.agentSkillBusy ??= Object.create(null);
+    this.agentSkillNotice ??= Object.create(null);
+    if (!["claude", "codex", "opencode"].includes(agentId) || this.agentSkillBusy[agentId]) return;
+    this.agentSkillBusy[agentId] = true;
+    this.agentSkillNotice[agentId] = null;
+    try {
+      const result = await exec("herdr-agent", ["skills", "install", "--agent", agentId, "--json"]);
+      if (result.code !== 0) throw new Error("herdr-agent exited unsuccessfully");
+      const data = JSON.parse(result.stdout || "{}");
+      if (data.status !== "dry_run" || data.agent !== agentId || !Array.isArray(data.entries)) {
+        throw new Error("herdr-agent returned an unsupported install preview");
+      }
+      this.agentSkillPreviews[agentId] = data;
+      this.agentSkillNotice[agentId] = null;
+    } catch {
+      this.agentSkillPreviews[agentId] = null;
+      this.agentSkillNotice[agentId] = "Não foi possível pré-visualizar a instalação local.";
+    } finally {
+      this.agentSkillBusy[agentId] = false;
+    }
+  }
+
+  async installAgentSkills(agentId) {
+    this.agentSkillPreviews ??= Object.create(null);
+    this.agentSkillBusy ??= Object.create(null);
+    this.agentSkillNotice ??= Object.create(null);
+    if (!["claude", "codex", "opencode"].includes(agentId) || !this.agentSkillPreviews[agentId] || this.agentSkillBusy[agentId]) return;
+    this.agentSkillBusy[agentId] = true;
+    this.agentSkillNotice[agentId] = null;
+    try {
+      const result = await exec("herdr-agent", ["skills", "install", "--agent", agentId, "--apply", "--json"]);
+      if (result.code !== 0) throw new Error("herdr-agent exited unsuccessfully");
+      const data = JSON.parse(result.stdout || "{}");
+      if (!["applied", "unchanged"].includes(data.status) || data.agent !== agentId || !Array.isArray(data.entries)) {
+        throw new Error("herdr-agent returned an unsupported install result");
+      }
+      this.agentSkillPreviews[agentId] = data;
+      const conflicts = data.entries.some((entry) => entry.action === "conflict");
+      this.agentSkillNotice[agentId] = conflicts
+        ? (data.created > 0
+          ? "Skills sem conflito instaladas; arquivos existentes foram preservados."
+          : "Nada instalado; arquivos existentes foram preservados.")
+        : data.status === "unchanged" ? "Skills já estavam instaladas." : "Skills instaladas.";
+    } catch {
+      this.agentSkillNotice[agentId] = "Não foi possível instalar as skills locais.";
+    } finally {
+      this.agentSkillBusy[agentId] = false;
+    }
+  }
+
   async loadGitHub() {
     if (this.ghLoading) return;
     this.ghLoading = true;
@@ -1846,6 +1901,9 @@ export default class Settings extends View {
   }
 
   agentCatalogRows(t) {
+    this.agentSkillPreviews ??= Object.create(null);
+    this.agentSkillBusy ??= Object.create(null);
+    this.agentSkillNotice ??= Object.create(null);
     if (this.agentCatalogLoading) {
       return [this.row(t, "Agentes", "Consultando executáveis e catálogo local…", div())];
     }
@@ -1865,7 +1923,29 @@ export default class Settings extends View {
       const details = [status, agent.path, agent.configured ? "Configurado" : "Não configurado", compatibility]
         .filter(Boolean)
         .join(" · ");
-      rows.push(this.row(t, agent.id, details, div()));
+      const supported = agent.installed && ["claude", "codex", "opencode"].includes(agent.id);
+      const preview = this.agentSkillPreviews[agent.id];
+      const busy = Boolean(this.agentSkillBusy[agent.id]);
+      const actions = v_flex().gap(8).items_end();
+      if (supported) {
+        actions.child(this.button(t, `st-agent-${agent.id}-preview`, busy ? "Consultando…" : "Pré-visualizar skills", (_e, cx) => {
+          cx.spawn(async (cx) => { await this.previewAgentSkills(agent.id); cx.notify(); });
+        }));
+        if (preview) {
+          actions.child(this.button(t, `st-agent-${agent.id}-install`, busy ? "Instalando…" : "Instalar skills", (_e, cx) => {
+            cx.spawn(async (cx) => { await this.installAgentSkills(agent.id); cx.notify(); });
+          }));
+        }
+      }
+      const content = v_flex().gap(6).items_end()
+        .child(actions)
+        .when(Boolean(preview), (el) => el.children(preview.entries.map((entry) =>
+          div().max_w_full().text_size(11).text_color(t.muted).child(`${entry.name}: ${entry.target} · ${preview.status === "applied" && entry.action === "create" ? "instalada" : entry.action}`),
+        )))
+        .when(Boolean(this.agentSkillNotice[agent.id]), (el) => el.child(
+          div().max_w_full().text_size(11).text_color(t.accent).child(this.agentSkillNotice[agent.id]),
+        ));
+      rows.push(this.row(t, agent.id, details, content));
     }
     for (const category of this.agentCatalog.catalog ?? []) {
       const skills = (category.skills ?? []).map((skill) => skill.name).join(", ") || "nenhuma";
