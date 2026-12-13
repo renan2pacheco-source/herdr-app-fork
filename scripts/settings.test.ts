@@ -87,6 +87,8 @@ function activeLayout(tree: Rendered, name: string) {
 let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
+let passiveAgentResult: { code: number; stdout: string; stderr: string } = { code: 0, stdout: "{}", stderr: "" };
+const execCalls: [string, string[]][] = [];
 const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
@@ -101,7 +103,9 @@ const values: Record<string, any> = {
   window: () => ({ platform }),
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
-  exec: async () => {
+  exec: async (command: string, args: string[] = []) => {
+    execCalls.push([command, args]);
+    if (command === "herdr-agent") return passiveAgentResult;
     if (wslList instanceof Error) throw wslList;
     return wslList;
   },
@@ -170,6 +174,41 @@ test("unavailable positions keep their row, explain why, and cannot be clicked",
   } finally {
     record = false;
     unavailable = {};
+  }
+});
+
+test("Settings loads passive agent inventory and renders the local tools and skills fixture", async () => {
+  const fixture = {
+    agents: [
+      { id: "codex", installed: true, path: "/fixture/bin/codex", configured: true, compatibility: "catalogued" },
+      { id: "pi", installed: true, path: "/fixture/bin/pi", configured: false, compatibility: "unverified" },
+    ],
+    catalog: [{
+      category: "computer-use",
+      skills: [{ name: "herdr-computer-use", available: true }],
+      tools: [{ name: "agent-desktop", available: false, path: null }],
+    }],
+  };
+  passiveAgentResult = { code: 0, stdout: JSON.stringify(fixture), stderr: "" };
+  execCalls.length = 0;
+  const view = new Settings();
+  try {
+    await view.loadAgentCatalog();
+    record = true;
+    const rows = view.agentCatalogRows({});
+    const strings = rows.flatMap((row: Rendered) => [...renderedItems(row)])
+      .filter((item: Rendered | string): item is string => typeof item === "string");
+    expect(execCalls).toEqual([["herdr-agent", ["installed", "--passive", "--json"]]]);
+    expect(strings).toContain("codex");
+    expect(strings.join(" ")).toContain("/fixture/bin/codex");
+    expect(strings.join(" ")).toContain("pi");
+    expect(strings.join(" ")).toContain("Compatibilidade não verificada");
+    expect(strings.join(" ")).toContain("herdr-computer-use");
+    expect(strings.join(" ")).toContain("agent-desktop");
+    expect(strings.join(" ")).toContain("Não encontrado no PATH");
+  } finally {
+    record = false;
+    passiveAgentResult = { code: 0, stdout: "{}", stderr: "" };
   }
 });
 

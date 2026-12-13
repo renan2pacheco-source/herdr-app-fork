@@ -158,6 +158,9 @@ export default class Settings extends View {
     this.intTesting = {};
     this.intTestResult = {};
     this.intNotice = {};
+    this.agentCatalog = null;
+    this.agentCatalogLoading = false;
+    this.agentCatalogError = null;
     for (const p of FORM_PROVIDERS) {
       this.intInputs[p.id] = {};
       for (const f of p.fields) {
@@ -174,7 +177,9 @@ export default class Settings extends View {
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
-      if (this.section === "integrations") await this.loadIntegrations();
+      if (this.section === "integrations") {
+        await Promise.all([this.loadIntegrations(), this.loadAgentCatalog()]);
+      }
       cx.notify();
     });
     // After "Check now": follow the look (the answer comes from the app), then
@@ -1299,6 +1304,26 @@ export default class Settings extends View {
     await Promise.all([this.loadGitHub(), this.loadGitLab(), this.loadFormProviders()]);
   }
 
+  async loadAgentCatalog() {
+    if (this.agentCatalogLoading) return;
+    this.agentCatalogLoading = true;
+    this.agentCatalogError = null;
+    try {
+      const result = await exec("herdr-agent", ["installed", "--passive", "--json"]);
+      if (result.code !== 0) throw new Error("herdr-agent exited unsuccessfully");
+      const data = JSON.parse(result.stdout || "{}");
+      if (!Array.isArray(data.agents) || !Array.isArray(data.catalog)) {
+        throw new Error("herdr-agent returned an unsupported catalog");
+      }
+      this.agentCatalog = data;
+    } catch {
+      this.agentCatalog = null;
+      this.agentCatalogError = "Não foi possível consultar o catálogo local de agentes.";
+    } finally {
+      this.agentCatalogLoading = false;
+    }
+  }
+
   async loadGitHub() {
     if (this.ghLoading) return;
     this.ghLoading = true;
@@ -1796,6 +1821,12 @@ export default class Settings extends View {
 
     return v_flex()
       .gap(26)
+      .child(this.group(
+        t,
+        "Agentes e ferramentas",
+        this.agentCatalogRows(t),
+        "Detecção passiva por PATH. Skills vêm do catálogo local; compatibilidade não verificada aparece separadamente.",
+      ))
       .child(
         this.group(
           t,
@@ -1812,6 +1843,38 @@ export default class Settings extends View {
           "Conecte Linear e Jira para consultar issues, atualizar status e vincular PRs pelas skills e agentes.",
         ),
       );
+  }
+
+  agentCatalogRows(t) {
+    if (this.agentCatalogLoading) {
+      return [this.row(t, "Agentes", "Consultando executáveis e catálogo local…", div())];
+    }
+    if (this.agentCatalogError) {
+      return [this.row(t, "Agentes", this.agentCatalogError, div())];
+    }
+    if (!this.agentCatalog) {
+      return [this.row(t, "Agentes", "Catálogo ainda não consultado.", div())];
+    }
+
+    const rows = [];
+    for (const agent of this.agentCatalog.agents ?? []) {
+      const status = agent.installed ? "Disponível no PATH" : "Não encontrado no PATH";
+      const compatibility = agent.compatibility === "unverified"
+        ? "Compatibilidade não verificada"
+        : "Compatibilidade catalogada";
+      const details = [status, agent.path, agent.configured ? "Configurado" : "Não configurado", compatibility]
+        .filter(Boolean)
+        .join(" · ");
+      rows.push(this.row(t, agent.id, details, div()));
+    }
+    for (const category of this.agentCatalog.catalog ?? []) {
+      const skills = (category.skills ?? []).map((skill) => skill.name).join(", ") || "nenhuma";
+      const tools = (category.tools ?? []).map((tool) =>
+        `${tool.name}: ${tool.available ? "Disponível" : "Não encontrado no PATH"}`,
+      ).join(" · ") || "nenhuma";
+      rows.push(this.row(t, category.category, `Skills: ${skills} · Ferramentas: ${tools}`, div()));
+    }
+    return rows.length ? rows : [this.row(t, "Catálogo local", "Nenhum agente ou recurso encontrado.", div())];
   }
 
   // Alerts ---------------------------------------------------------------
@@ -1994,7 +2057,10 @@ export default class Settings extends View {
     this.machineEdit = null;
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
-    if (id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    if (id === "integrations") cx.spawn(async (cx) => {
+      await Promise.all([this.loadIntegrations(), this.loadAgentCatalog()]);
+      cx.notify();
+    });
     cx.notify();
   }
 
