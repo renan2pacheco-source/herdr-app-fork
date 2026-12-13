@@ -179,6 +179,19 @@ those files or the generated guide. The app rewrites them on start.
 Terminal agents: use `herdr-browser --help` and `herdr-browser agent-help` as the full reference.
 Agents inside Herdr can use the `herdr-browser` mod (same daemon) and, when granted,
 `__herdrBrowserRpc(method, params)`; otherwise use `exec("herdr-browser", args)`.
+
+For an explicitly authorized local QA fixture, run `herdr-browser mcp-stdio` with
+`HERDR_BROWSER_MCP_FIXTURE_URL=file:///absolute/path/to/fixture/index.html` in
+that MCP server's process environment. Register this command only in the
+agent's own MCP configuration; no global installation is needed. Start the
+browser daemon separately in a private `XDG_RUNTIME_DIR`; the MCP process only
+connects to its existing Unix socket and opens no listener. The stdio server
+exposes only `browser_tabs`, `browser_snapshot`, `browser_click`, and
+`browser_fill`. Every page operation requires the exact `tab_id` and fixture
+URL; click/fill also require the snapshot's `document_generation` and an `@eN`
+reference. Click accepts only a non-submitting `<button type="button">`; fill
+accepts text inputs and textareas, never password inputs. It has no general
+RPC, navigation operation, JavaScript, shell, cookie, or credential operation.
 Refs such as `@eN` come from the latest `snapshot`; take a new snapshot after
 switching tabs or navigating. Pass `--tab <id>` to every agent action.
 Refs are not shared across tabs or documents. `--expect-url` validates the URL

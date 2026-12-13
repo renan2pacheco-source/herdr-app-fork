@@ -94,13 +94,21 @@ pub fn send_rpc(method: &str, params: serde_json::Value) -> Result<serde_json::V
     send_rpc_with_timeout(method, params, Duration::from_secs(10))
 }
 
+/// Send one request to an already running daemon without spawning or retrying it.
+pub fn send_rpc_existing(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let path = socket_path();
+    let stream = UnixStream::connect(&path)
+        .with_context(|| format!("connecting to existing browser daemon at {}", path.display()))?;
+    send_rpc_stream(stream, method, params, Duration::from_secs(10))
+}
+
 pub fn send_rpc_with_timeout(
     method: &str,
     params: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     let path = socket_path();
-    let mut stream = UnixStream::connect(&path).or_else(|_| {
+    let stream = UnixStream::connect(&path).or_else(|_| {
         spawn_daemon().map_err(std::io::Error::other)?;
         // Cold GTK/WebKit start can take seconds; retry with backoff up to the request timeout (cap 10s).
         let deadline = std::time::Instant::now()
@@ -117,6 +125,15 @@ pub fn send_rpc_with_timeout(
             delay = (delay * 2).min(Duration::from_millis(500));
         }
     })?;
+    send_rpc_stream(stream, method, params, timeout)
+}
+
+fn send_rpc_stream(
+    mut stream: UnixStream,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     stream.set_read_timeout(Some(timeout))?;
     let req = RpcRequest {
         id: 1,

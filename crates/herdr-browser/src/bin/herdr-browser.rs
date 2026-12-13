@@ -4,7 +4,7 @@ use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cook
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
 use herdr_browser::engine::{BrowserEngine, DeltaTracker, LoadState, ViewportSpec};
 use herdr_browser::ipc::{
-    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
+    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_existing, send_rpc_with_timeout,
 };
 use herdr_browser::scripts::{
     A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_fill_js_indexed,
@@ -63,6 +63,8 @@ enum DialogCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the fixture-scoped Model Context Protocol server over stdio
+    McpStdio,
     /// Run background WebKitGTK browser daemon (used by herdr-app & CLI)
     Daemon {
         #[command(subcommand)]
@@ -489,9 +491,45 @@ fn read_text_arg(positional: Option<String>, flag: Option<String>, from_stdin: b
     Ok(flag.or(positional).unwrap_or_default())
 }
 
+fn run_mcp_stdio() -> Result<()> {
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    let fixture_url = std::env::var("HERDR_BROWSER_MCP_FIXTURE_URL").ok();
+    let mut server = herdr_browser::mcp::BrowserMcp::new(fixture_url, |method: &str, params| {
+        send_rpc_existing(method, params).map_err(|error| format!("{error:#}"))
+    });
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    let mut stdout = std::io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = input.read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            anyhow::bail!("MCP stdio request exceeds 1 MiB cap");
+        }
+        let response = match serde_json::from_slice::<serde_json::Value>(&line) {
+            Ok(request) => server.handle_request(request),
+            Err(error) => Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":null,
+                "error":{"code":-32700,"message":format!("parse error: {error}")}
+            })),
+        };
+        if let Some(response) = response {
+            serde_json::to_writer(&mut stdout, &response)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::McpStdio => run_mcp_stdio(),
         Cmd::Daemon { action } => match action {
             Some(DaemonCmd::Shutdown) => {
                 let res = send_rpc("daemon.shutdown", json!({}))?;
