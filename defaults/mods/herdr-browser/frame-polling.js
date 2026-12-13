@@ -1,3 +1,31 @@
+export function canPollBrowser({ closed, hasConsumer }) {
+  return Boolean(!closed && hasConsumer);
+}
+
+export function withConsumerId(params, consumerId) {
+  return consumerId ? { ...params, consumer_id: consumerId } : { ...params };
+}
+
+export class PendingRpcDrain {
+  pending = 0;
+  waiters = [];
+
+  begin() {
+    this.pending++;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.pending--;
+      if (this.pending === 0) this.waiters.splice(0).forEach((resolve) => resolve());
+    };
+  }
+
+  wait() {
+    return this.pending === 0 ? Promise.resolve() : new Promise((resolve) => this.waiters.push(resolve));
+  }
+}
+
 export function shouldPollTabList({ visible, active, hasBridge, pollTick }) {
   if (!visible) return false;
   const interval = active ? (hasBridge ? 1 : 25) : (hasBridge ? 6 : 63);

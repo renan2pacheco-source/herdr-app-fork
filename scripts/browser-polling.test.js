@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   shouldPollTabList,
+  canPollBrowser,
+  withConsumerId,
+  PendingRpcDrain,
   frameCaptureParams,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
@@ -12,6 +15,38 @@ async function flushPromises() {
 }
 
 describe("browser frame polling", () => {
+  test("does not poll or start CLI fallback without a live consumer lease", () => {
+    expect(canPollBrowser({ closed: false, hasConsumer: false })).toBe(false);
+    expect(canPollBrowser({ closed: true, hasConsumer: true })).toBe(false);
+    expect(canPollBrowser({ closed: false, hasConsumer: true })).toBe(true);
+  });
+
+  test("binds panel RPCs to their lease so stale in-flight creates are rejected", () => {
+    expect(withConsumerId({ url: "file:///fixture.html" }, "lease-a")).toEqual({
+      url: "file:///fixture.html",
+      consumer_id: "lease-a",
+    });
+    expect(withConsumerId({ consumer_id: "caller-value" }, null)).toEqual({
+      consumer_id: "caller-value",
+    });
+  });
+
+  test("waits for all started RPCs before releasing the panel lease", async () => {
+    const drain = new PendingRpcDrain();
+    const endCreate = drain.begin();
+    const endOther = drain.begin();
+    let closed = false;
+    const closing = drain.wait().then(() => { closed = true; });
+    endCreate();
+    await flushPromises();
+    expect(closed).toBe(false);
+    endOther();
+    await closing;
+    expect(closed).toBe(true);
+    endOther();
+    expect(drain.pending).toBe(0);
+  });
+
   test("stays quiet for hidden windows", () => {
     expect(shouldPollTabList({ visible: false, active: true, hasBridge: true, pollTick: 1 })).toBe(false);
   });
