@@ -187,9 +187,10 @@ retry or replay an action after timeout.
 `query <target>` reads structured attributes/properties; targets accept CSS,
 `@eN`, `role=`, `label=` and `text=`. Actions accept `--index <n>` (0-based)
 to choose a matching occurrence. `snapshot --json` returns structured `refs`
-and `lines`, plus `tab_id` and `document_generation`; pass that
-`document_generation` to `click`/`fill` so a stale ref fails with
-`browser_document_changed`. RPC errors may include `failure_code` values
+and `lines`, plus `tab_id` and `document_generation`; pass that value with
+`--document-generation <n>` to `click`/`fill` so a stale ref fails with
+`browser_document_changed` after navigation. Omitting it preserves legacy
+behavior. RPC errors may include `failure_code` values
 `condition_unmet`, `document_changed`, or `stale_ref`; the existing `ok` and
 `error` fields remain unchanged.
 For opt-in daemon capture timings, set `HERDR_BROWSER_CAPTURE_METRICS=1`

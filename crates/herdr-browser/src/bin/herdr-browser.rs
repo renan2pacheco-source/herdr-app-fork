@@ -195,6 +195,9 @@ enum Cmd {
         tab: Option<String>,
         #[arg(long)]
         expect_url: Option<String>,
+        /// Document generation returned by snapshot; rejects references after navigation
+        #[arg(long)]
+        document_generation: Option<u64>,
     },
     /// Fill an input by @eN ref or CSS selector
     Fill {
@@ -209,6 +212,9 @@ enum Cmd {
         tab: Option<String>,
         #[arg(long)]
         expect_url: Option<String>,
+        /// Document generation returned by snapshot; rejects references after navigation
+        #[arg(long)]
+        document_generation: Option<u64>,
     },
     /// Type text key-by-key into an element by @eN ref or CSS selector
     Type {
@@ -621,14 +627,31 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Click { target, index, tab, expect_url } => {
-            let res = send_rpc("page.click", target_params(tab, target, index, expect_url))?;
+        Cmd::Click {
+            target,
+            index,
+            tab,
+            expect_url,
+            document_generation,
+        } => {
+            let res = send_rpc(
+                "page.click",
+                target_params(tab, target, index, expect_url, document_generation),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Fill { target, index, value, value_stdin, tab, expect_url } => {
+        Cmd::Fill {
+            target,
+            index,
+            value,
+            value_stdin,
+            tab,
+            expect_url,
+            document_generation,
+        } => {
             let text = read_text_arg(None, value, value_stdin)?;
-            let mut params = target_params(tab, target, index, expect_url);
+            let mut params = target_params(tab, target, index, expect_url, document_generation);
             params["value"] = json!(text);
             let res = send_rpc("page.fill", params)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
@@ -887,8 +910,15 @@ fn target_params(
     target: String,
     index: usize,
     expect_url: Option<String>,
+    document_generation: Option<u64>,
 ) -> serde_json::Value {
-    json!({"tab_id":tab,"target":target,"index":index,"expect_url":expect_url})
+    json!({
+        "tab_id": tab,
+        "target": target,
+        "index": index,
+        "expect_url": expect_url,
+        "document_generation": document_generation
+    })
 }
 
 fn wait_for_page(
@@ -2306,7 +2336,7 @@ fn agent_help_text() -> &'static str {
          \x20 snapshot --json returns structured refs/lines plus tab_id and document_generation\n\
          \x20 text [--selector <target>] [--index <n>] [--expect-url <substr>]\n\
          \x20 query <target> [--attr <name>]... [--prop <name>]... [--all] [--text] [--index <n>]\n\
-         \x20 click <target> [--index <n>] | fill <target> [--index <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
+         \x20 click <target> [--index <n>] [--document-generation <n>] | fill <target> [--index <n>] [--document-generation <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
          \x20 click/fill accept document_generation from a snapshot to reject stale refs with browser_document_changed.\n\
          \x20 select <target> <value> [--index <n>] | check <target> [--index <n>] | uncheck <target> [--index <n>] | hover <target> [--index <n>] | focus <target> [--index <n>]\n\
          \x20 Targets accept CSS, @eN, role=NAME, label=TEXT, or text=TEXT; --index is 0-based.\n\
@@ -2502,9 +2532,44 @@ mod tests {
     #[test]
     fn target_params_send_action_index() {
         assert_eq!(
-            target_params(Some("tab".into()), "text=Send".into(), 2, Some("/form".into())),
-            json!({"tab_id":"tab","target":"text=Send","index":2,"expect_url":"/form"})
+            target_params(
+                Some("tab".into()),
+                "text=Send".into(),
+                2,
+                Some("/form".into()),
+                Some(17),
+            ),
+            json!({
+                "tab_id":"tab", "target":"text=Send", "index":2,
+                "expect_url":"/form", "document_generation":17
+            })
         );
+    }
+
+    #[test]
+    fn target_params_keep_generation_optional_for_legacy_calls() {
+        assert_eq!(
+            target_params(Some("tab".into()), "#submit".into(), 0, None, None),
+            json!({
+                "tab_id":"tab", "target":"#submit", "index":0,
+                "expect_url":null, "document_generation":null
+            })
+        );
+    }
+
+    #[test]
+    fn action_generation_from_before_navigation_is_rejected() {
+        let params = target_params(
+            Some("tab-1".into()),
+            "@e1".into(),
+            0,
+            Some("file:///fixture.html".into()),
+            Some(4),
+        );
+        let stale_generation = params["document_generation"].as_u64();
+
+        let error = check_document_generation(stale_generation, 5).unwrap_err();
+        assert!(format!("{error:#}").contains("browser_document_changed"));
     }
 
     #[test]

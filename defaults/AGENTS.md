@@ -1206,8 +1206,11 @@ complete object: `tab_id`, `document_generation`, `url`, `title`, `content`,
 (each with ref/role/tag/label/value/states/href/x/y), and `lines`. Refs such as
 `@eN` come from the latest snapshot and go stale after navigation or re-render;
 take a fresh snapshot before using them. Pass the snapshot's
-`document_generation` to `click`/`fill` to make them reject a stale ref with
-`browser_document_changed` instead of acting on a new document. Use `--tab <id>` explicitly for every
+`document_generation` to `click`/`fill` with `--document-generation <n>` to make
+them reject a stale ref with `browser_document_changed` instead of acting on a
+new document. For example, `herdr-browser click @e1 --tab "$TAB"
+--document-generation "$GEN" --expect-url "$URL"`. Omitting the option keeps
+the legacy behavior. Use `--tab <id>` explicitly for every
 action; refs are not shared across tabs or documents. `--expect-url` checks a
 URL substring *before* the action; it does not wait. `wait` and `goto/open --wait`
 use bounded deadlines and do not retry or replay actions after timeout. Errors are
