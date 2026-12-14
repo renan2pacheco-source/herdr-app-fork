@@ -11,6 +11,7 @@ import {
   shouldSyncActiveTab,
   ViewportSyncQueue,
 } from "./frame-polling.js";
+import { BrowserLeaseController, shouldFallbackToCli } from "./lease-controller.js";
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -195,6 +196,58 @@ export default class HerdrBrowser extends View {
     this.consumerId = null;
     this.lastConsumerRenewAt = 0;
     this.rpcDrain = new PendingRpcDrain();
+    this.recoveryState = null;
+    this.lastCx = null;
+    this.leaseController = new BrowserLeaseController({
+      rpc: (method, params, cliFallbackArgs) => this.fastRpc(method, params, cliFallbackArgs),
+      resyncTabs: () => this.fastRpc("tab.list", {}, null),
+      sleep: (ms) => new Promise((resolve) => {
+        if (this.lastCx?.timer?.after) {
+          this.lastCx.timer.after(ms, () => resolve());
+        } else {
+          resolve();
+        }
+      }),
+      onLeaseLost: (_epoch, _reason, info) => {
+        this.consumerId = null;
+        this.pendingMove = null;
+        this.scrollPending = null;
+        this.desiredFocus = null;
+        this.syncedFocus = null;
+        this.lastTabsSig = "";
+        this.lastFrameSig = "";
+        this.lastFrameSeq = 0;
+        if (info?.daemonLost) {
+          this.tabs = [];
+          this.activeTabId = null;
+          this.lastServerActiveId = null;
+        }
+      },
+      onTabsResynced: (tabs) => {
+        this.consumerId = this.leaseController.consumerId;
+        this.error = null;
+        this.recoveryState = null;
+        this.applyResyncedTabs(tabs, this.lastCx);
+      },
+      onEmptyDaemon: (_epoch, state) => {
+        this.consumerId = this.leaseController.consumerId;
+        this.tabs = [];
+        this.activeTabId = null;
+        this.lastServerActiveId = null;
+        this.lastTabsSig = "";
+        this.lastFrameSig = "";
+        this.lastFrameSeq = 0;
+        this.desiredFocus = null;
+        this.syncedFocus = null;
+        this.error = null;
+        this.recoveryState = state;
+        this.lastCx?.notify?.();
+      },
+      onRecoveryState: (state) => {
+        this.recoveryState = state;
+        this.lastCx?.notify?.();
+      },
+    });
     this.focusGen = 0;
     this.desiredFocus = null;
     this.syncedFocus = null;
@@ -224,7 +277,9 @@ export default class HerdrBrowser extends View {
             run("pane.focus", { pane: me.pane });
           }
           this.viewportFocus.focus();
+          const cmdEpoch = this.leaseController.epoch;
           const list = await this.fastRpc("tab.list", {}, ["tabs"]).catch(() => null);
+          if (this.closed || cmdEpoch !== this.leaseController.epoch) continue;
           if (Array.isArray(list)) {
             this.tabs = list;
             const serverActive = list.find((t) => t.active)?.id;
@@ -268,12 +323,14 @@ export default class HerdrBrowser extends View {
     if (this.closed && method !== "consumer.release") {
       throw new Error("browser pane is closed");
     }
-    if (!this.consumerId && method !== "consumer.acquire" && method !== "consumer.release") {
+    const consumerId = this.leaseController?.consumerId ?? this.consumerId;
+    if (!consumerId && method !== "consumer.acquire" && method !== "consumer.release") {
       throw new Error("browser consumer lease is missing");
     }
+    const epoch = this.leaseController?.epoch ?? 0;
     const boundParams = method === "consumer.acquire" || method === "consumer.release"
       ? (params || {})
-      : withConsumerId(params || {}, this.consumerId);
+      : withConsumerId(params || {}, consumerId);
     const tracked = method !== "consumer.acquire" && method !== "consumer.release";
     const endRpc = tracked ? this.rpcDrain.begin() : null;
     try {
@@ -281,8 +338,10 @@ export default class HerdrBrowser extends View {
         try {
           return await globalThis.__herdrBrowserRpc(method, boundParams);
         } catch (err) {
-          const msg = String(err && err.message ? err.message : err);
-          if (!msg.includes("daemon_not_running") || !cliFallbackArgs) {
+          if (!shouldFallbackToCli(method, err, cliFallbackArgs)) {
+            if (method !== "consumer.acquire" && method !== "consumer.renew" && method !== "consumer.release") {
+              this.leaseController?.handleRpcError(err, epoch);
+            }
             throw err;
           }
         }
@@ -297,7 +356,12 @@ export default class HerdrBrowser extends View {
   }
 
   enqueueInput(fn) {
-    const next = this.inputChain.then(fn, fn);
+    const epoch = this.leaseController?.epoch ?? 0;
+    const guarded = () => {
+      if (this.closed || epoch !== (this.leaseController?.epoch ?? 0)) return;
+      return fn();
+    };
+    const next = this.inputChain.then(guarded, guarded);
     this.inputChain = next.catch(() => {});
     return next;
   }
@@ -403,22 +467,18 @@ export default class HerdrBrowser extends View {
   }
 
   boot(initialUrl, cx) {
+    this.lastCx = cx;
     cx.spawn(async (cx) => {
       try {
-        const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
-        this.consumerId = lease?.consumer_id || null;
-        if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
-        if (this.closed) {
-          if (this.consumerId) await this.fastRpc("consumer.release", { consumer_id: this.consumerId }, ["consumer", "release", this.consumerId]).catch(() => {});
-          this.consumerId = null;
-          return;
-        }
+        this.consumerId = await this.leaseController.acquireInitial();
+        if (!this.consumerId || this.closed) return;
+        const bootEpoch = this.leaseController.epoch;
         const [cfg, profs, list] = await Promise.all([
           this.fastRpc("settings.get", {}, ["settings"]).catch(() => null),
           this.fastRpc("profile.list", {}, ["profile", "list"]).catch(() => null),
           this.fastRpc("tab.list", {}, ["tabs"]),
         ]);
-        if (this.closed) return;
+        if (this.closed || bootEpoch !== this.leaseController.epoch) return;
         if (cfg) {
           this.settings = cfg;
           this.appearance = cfg.appearance || "system";
@@ -454,23 +514,45 @@ export default class HerdrBrowser extends View {
     });
   }
 
+  applyResyncedTabs(list, cx) {
+    this.tabs = list;
+    const preserved = this.activeTabId && list.some((t) => t.id === this.activeTabId)
+      ? this.activeTabId
+      : null;
+    const serverActive = list.find((t) => t.active)?.id || null;
+    this.activeTabId = preserved || serverActive || list[list.length - 1]?.id || null;
+    this.lastServerActiveId = serverActive || this.activeTabId;
+    const selected = this.activeTab();
+    if (selected?.frame_seq > 0) {
+      this.lastFrameSeq = selected.frame_seq;
+      this.lastFrameAt = Date.now();
+    }
+    this.lastFrameSig = selected
+      ? `${selected.id}|${selected.frame_seq ?? ""}|${selected.is_loading ? 1 : 0}`
+      : "";
+    this.lastTabsSig = list
+      .map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`)
+      .join(";");
+    this.syncUrlFromActive(cx, true);
+    this.syncViewportToPane(this.viewSize);
+    this.syncFocusState(selected, this.currentMosaicPane());
+    cx?.notify?.();
+  }
+
+  retryReconnect(cx) {
+    this.lastCx = cx;
+    this.error = null;
+    this.leaseController.reacquire("manual");
+    cx?.notify?.();
+  }
+
   startPolling(cx) {
+    this.lastCx = cx;
     cx.timer.every(16, (cx) => {
-      if (!canPollBrowser({ closed: this.closed, hasConsumer: Boolean(this.consumerId) })) return;
+      this.lastCx = cx;
+      if (!canPollBrowser({ closed: this.closed, hasConsumer: this.leaseController.hasLiveLease })) return;
       this.pollTick++;
-      if (this.consumerId && Date.now() - this.lastConsumerRenewAt >= 500) {
-        this.lastConsumerRenewAt = Date.now();
-        const consumerId = this.consumerId;
-        this.fastRpc("consumer.renew", { consumer_id: consumerId }, ["consumer", "renew", consumerId])
-          .then((result) => {
-            if (!result?.renewed && this.consumerId === consumerId) {
-              this.consumerId = null;
-              this.error = "Lease do navegador expirou; reabra o painel para reconectar.";
-              cx.notify();
-            }
-          })
-          .catch(() => {});
-      }
+      this.leaseController.maybeRenew();
       this.syncFocusState(this.activeTab(), this.currentMosaicPane());
       if (window()?.visible === false) return;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
@@ -501,6 +583,7 @@ export default class HerdrBrowser extends View {
         || this.pollTick % 6 === 0;
       if (this.pollBusy || (!checkTabs && !checkEvents)) return;
       this.pollBusy = true;
+      const pollEpoch = this.leaseController.epoch;
       cx.spawn(async (cx) => {
         try {
           if (checkTabs) {
@@ -508,8 +591,12 @@ export default class HerdrBrowser extends View {
               "tab.list",
               frameCaptureParams({ frameCaptureVisible, active }),
               ["tabs"],
-            );
+            ).catch(() => null);
+            if (this.closed || pollEpoch !== this.leaseController.epoch) return;
             if (Array.isArray(list)) {
+              if (list.length > 0 && this.recoveryState) {
+                this.leaseController.clearRecovery();
+              }
               const selected = list.find((t) => t.id === this.activeTabId) || list.find((t) => t.active) || list[0];
               if (selected?.frame_seq > 0 && selected.frame_seq !== this.lastFrameSeq) {
                 this.lastFrameSeq = selected.frame_seq;
@@ -707,6 +794,8 @@ export default class HerdrBrowser extends View {
           ["open", startUrl, "--profile", this.profileId],
         );
         if (created) {
+          this.leaseController.clearRecovery();
+          this.error = null;
           this.tabs.push(created);
           this.activeTabId = created.id;
           this.lastServerActiveId = created.id;
@@ -1546,12 +1635,8 @@ export default class HerdrBrowser extends View {
       await this.fastRpc("tab.focus", { tab_id: activeFocus.tabId, focused: false, generation: gen }).catch(() => {});
     }
     this.closed = true;
-    await this.rpcDrain.wait();
-    const consumerId = this.consumerId;
     this.consumerId = null;
-    if (consumerId) {
-      await this.fastRpc("consumer.release", { consumer_id: consumerId }, ["consumer", "release", consumerId]).catch(() => {});
-    }
+    await this.leaseController.close(() => this.rpcDrain.wait());
   }
 
   iconBtn(id, icon, tooltip, onClick, t, active = false, disabled = false) {
@@ -1814,8 +1899,28 @@ export default class HerdrBrowser extends View {
             }
           }
         })
-        .when(Boolean(tab?.shm_path), (el) => el.child(
+        .when(!this.recoveryState && Boolean(tab?.shm_path), (el) => el.child(
           shmSurface(tab.shm_path).size_full()
+        ))
+        .when(Boolean(this.recoveryState), (el) => el.child(
+          v_flex().size_full().items_center().justify_center().gap(10).p(24)
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(
+              this.recoveryState.kind === "empty_daemon"
+                ? "Sessão do navegador reiniciada"
+                : "Conexão com o navegador perdida"
+            ))
+            .child(div().max_w(380).text_size(11.5).text_color(t.muted).child(this.recoveryState.message))
+            .child(h_flex().gap(8)
+              .when(this.recoveryState.kind === "empty_daemon", (row) => row.child(
+                Button.new("browser-recover-new-tab").h(28).px(12).rounded(6).bg(t.solid)
+                  .on_click((_e, cx) => this.newTab(cx))
+                  .child(div().text_size(11.5).text_color(t.solid_foreground).child("Nova aba"))
+              ))
+              .child(
+                Button.new("browser-recover-reconnect").h(28).px(12).rounded(6).bg(t.raised)
+                  .on_click((_e, cx) => this.retryReconnect(cx))
+                  .child(div().text_size(11.5).text_color(t.foreground).child("Reconectar"))
+              ))
         ))
         .when(this.drawMode && this.strokes.length > 0, (el) => {
           const dots = [];
