@@ -2,6 +2,9 @@ import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
 import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
 import {
+  canPollBrowser,
+  PendingRpcDrain,
+  withConsumerId,
   shouldPollTabList,
   frameCaptureParams,
   shouldRequestFrameCapture,
@@ -189,6 +192,13 @@ export default class HerdrBrowser extends View {
     this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
+    this.consumerId = null;
+    this.lastConsumerRenewAt = 0;
+    this.rpcDrain = new PendingRpcDrain();
+    this.focusGen = 0;
+    this.desiredFocus = null;
+    this.syncedFocus = null;
+    this.focusFlushRunning = false;
 
     const initialUrl = props()?.url || "https://www.google.com";
     this.pollTick = 0;
@@ -255,20 +265,35 @@ export default class HerdrBrowser extends View {
   }
 
   async fastRpc(method, params, cliFallbackArgs) {
-    if (typeof globalThis.__herdrBrowserRpc === "function") {
-      try {
-        return await globalThis.__herdrBrowserRpc(method, params || {});
-      } catch (err) {
-        const msg = String(err && err.message ? err.message : err);
-        if (!msg.includes("daemon_not_running") || !cliFallbackArgs) {
-          throw err;
+    if (this.closed && method !== "consumer.release") {
+      throw new Error("browser pane is closed");
+    }
+    if (!this.consumerId && method !== "consumer.acquire" && method !== "consumer.release") {
+      throw new Error("browser consumer lease is missing");
+    }
+    const boundParams = method === "consumer.acquire" || method === "consumer.release"
+      ? (params || {})
+      : withConsumerId(params || {}, this.consumerId);
+    const tracked = method !== "consumer.acquire" && method !== "consumer.release";
+    const endRpc = tracked ? this.rpcDrain.begin() : null;
+    try {
+      if (typeof globalThis.__herdrBrowserRpc === "function") {
+        try {
+          return await globalThis.__herdrBrowserRpc(method, boundParams);
+        } catch (err) {
+          const msg = String(err && err.message ? err.message : err);
+          if (!msg.includes("daemon_not_running") || !cliFallbackArgs) {
+            throw err;
+          }
         }
       }
+      if (!cliFallbackArgs) {
+        throw new Error("daemon_not_running");
+      }
+      return await this.rpc(cliFallbackArgs);
+    } finally {
+      endRpc?.();
     }
-    if (!cliFallbackArgs) {
-      throw new Error("daemon_not_running");
-    }
-    return this.rpc(cliFallbackArgs);
   }
 
   enqueueInput(fn) {
@@ -380,11 +405,20 @@ export default class HerdrBrowser extends View {
   boot(initialUrl, cx) {
     cx.spawn(async (cx) => {
       try {
+        const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+        this.consumerId = lease?.consumer_id || null;
+        if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
+        if (this.closed) {
+          if (this.consumerId) await this.fastRpc("consumer.release", { consumer_id: this.consumerId }, ["consumer", "release", this.consumerId]).catch(() => {});
+          this.consumerId = null;
+          return;
+        }
         const [cfg, profs, list] = await Promise.all([
           this.fastRpc("settings.get", {}, ["settings"]).catch(() => null),
           this.fastRpc("profile.list", {}, ["profile", "list"]).catch(() => null),
           this.fastRpc("tab.list", {}, ["tabs"]),
         ]);
+        if (this.closed) return;
         if (cfg) {
           this.settings = cfg;
           this.appearance = cfg.appearance || "system";
@@ -398,6 +432,7 @@ export default class HerdrBrowser extends View {
           this.activeTabId = list.find((t) => t.active)?.id || list[list.length - 1].id;
           this.lastServerActiveId = this.activeTabId;
         } else {
+          if (this.closed) return;
           const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
           const tab = await this.fastRpc(
             "tab.create",
@@ -421,9 +456,23 @@ export default class HerdrBrowser extends View {
 
   startPolling(cx) {
     cx.timer.every(16, (cx) => {
-      if (this.closed) return;
-      if (window()?.visible === false) return;
+      if (!canPollBrowser({ closed: this.closed, hasConsumer: Boolean(this.consumerId) })) return;
       this.pollTick++;
+      if (this.consumerId && Date.now() - this.lastConsumerRenewAt >= 500) {
+        this.lastConsumerRenewAt = Date.now();
+        const consumerId = this.consumerId;
+        this.fastRpc("consumer.renew", { consumer_id: consumerId }, ["consumer", "renew", consumerId])
+          .then((result) => {
+            if (!result?.renewed && this.consumerId === consumerId) {
+              this.consumerId = null;
+              this.error = "Lease do navegador expirou; reabra o painel para reconectar.";
+              cx.notify();
+            }
+          })
+          .catch(() => {});
+      }
+      this.syncFocusState(this.activeTab(), this.currentMosaicPane());
+      if (window()?.visible === false) return;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
       const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
@@ -1399,8 +1448,110 @@ export default class HerdrBrowser extends View {
     }
   }
 
+  syncFocusState(tab = this.activeTab(), myPane = this.currentMosaicPane()) {
+    if (checking?.() || this.closed || !this.consumerId) return;
+    const win = typeof window === "function" ? window() : null;
+    const isWinActive = Boolean(win && win.active === true && win.visible !== false);
+    const isPaneFocused = !myPane || focused?.()?.pane === myPane.pane;
+    const isViewportFocused = Boolean(this.viewportFocus?.is_focused?.());
+    const targetTabId = tab?.id || null;
+    const shouldFocus = Boolean(
+      targetTabId
+      && isWinActive
+      && isPaneFocused
+      && isViewportFocused,
+    );
+
+    const nextIntent = targetTabId
+      ? { tabId: targetTabId, consumerId: this.consumerId, focused: shouldFocus }
+      : null;
+    const prevDesired = this.desiredFocus;
+    const sameIntent = Boolean(
+      prevDesired
+      && nextIntent
+      && prevDesired.tabId === nextIntent.tabId
+      && prevDesired.consumerId === nextIntent.consumerId
+      && prevDesired.focused === nextIntent.focused,
+    );
+    if (!sameIntent) {
+      if (prevDesired?.focused && (!nextIntent || !nextIntent.focused || prevDesired.tabId !== nextIntent.tabId || prevDesired.consumerId !== nextIntent.consumerId)) {
+        this.desiredFocus = {
+          tabId: prevDesired.tabId,
+          consumerId: this.consumerId,
+          focused: false,
+          generation: ++this.focusGen,
+        };
+      }
+      if (nextIntent) {
+        this.desiredFocus = {
+          tabId: nextIntent.tabId,
+          consumerId: nextIntent.consumerId,
+          focused: nextIntent.focused,
+          generation: ++this.focusGen,
+        };
+      } else if (!prevDesired?.focused) {
+        this.desiredFocus = null;
+      }
+      this.flushFocusSync();
+    }
+  }
+
+  flushFocusSync() {
+    if (this.focusFlushRunning) return;
+    this.focusFlushRunning = true;
+    this.enqueueInput(async () => {
+      try {
+        while (!this.closed && this.consumerId && this.desiredFocus) {
+          const target = this.desiredFocus;
+          const synced = this.syncedFocus;
+          if (
+            synced
+            && synced.tabId === target.tabId
+            && synced.consumerId === target.consumerId
+            && synced.focused === target.focused
+            && synced.generation >= target.generation
+          ) {
+            break;
+          }
+          if (!target.focused && (!synced || !synced.focused || synced.tabId !== target.tabId)) {
+            this.syncedFocus = target;
+            continue;
+          }
+          try {
+            await this.fastRpc("tab.focus", {
+              tab_id: target.tabId,
+              focused: target.focused,
+              generation: target.generation,
+            });
+            if (!this.closed && this.consumerId === target.consumerId) {
+              this.syncedFocus = target;
+            }
+          } catch {
+            this.syncedFocus = null;
+            break;
+          }
+        }
+      } finally {
+        this.focusFlushRunning = false;
+      }
+    });
+  }
+
   async close() {
+    const activeFocus = this.desiredFocus?.focused ? this.desiredFocus : (this.syncedFocus?.focused ? this.syncedFocus : null);
+    this.desiredFocus = null;
+    if (activeFocus?.tabId && this.consumerId) {
+      const gen = ++this.focusGen;
+      this.syncedFocus = null;
+      await this.fastRpc("tab.focus", { tab_id: activeFocus.tabId, focused: false, generation: gen }).catch(() => {});
+    }
     this.closed = true;
+    await this.rpcDrain.wait();
+    const consumerId = this.consumerId;
+    this.consumerId = null;
+    if (consumerId) {
+      await this.fastRpc("consumer.release", { consumer_id: consumerId }, ["consumer", "release", consumerId]).catch(() => {});
+    }
   }
 
   iconBtn(id, icon, tooltip, onClick, t, active = false, disabled = false) {
@@ -1431,6 +1582,7 @@ export default class HerdrBrowser extends View {
     const tab = this.activeTab();
     const currentProfile = this.profiles.find((p) => p.id === this.profileId)?.name || "Padrão";
     const myPane = this.currentMosaicPane();
+    this.syncFocusState(tab, myPane);
 
     return v_flex().id("browser-root").size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
       .on_key_down((event, cx) => { this.handleGlobalKey(event, cx); })
@@ -1577,6 +1729,7 @@ export default class HerdrBrowser extends View {
             return;
           }
           this.viewportFocus.focus();
+          cx?.notify?.();
           if (this.drawMode && event.local_position) {
             this.activeStroke = [event.local_position];
             this.strokes.push(this.activeStroke);

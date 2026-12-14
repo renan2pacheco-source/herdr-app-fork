@@ -316,12 +316,21 @@ struct SignalCtx {
     pending_history: Rc<RefCell<Vec<(String, String, String)>>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FocusOwner {
+    consumer_id: String,
+    tab_id: String,
+    generation: u64,
+}
+
 pub struct WebKitEngine {
     base_dir: PathBuf,
     shm_dir: PathBuf,
     tabs: HashMap<String, WebKitTab>,
     tab_order: Vec<String>,
     active_tab_id: Option<String>,
+    focus_owner: Option<FocusOwner>,
+    focus_generations: HashMap<String, u64>,
     capture_tick: u64,
     capture_timing_enabled: bool,
     capture_stage_metrics: CaptureStageMetrics,
@@ -458,6 +467,8 @@ impl WebKitEngine {
             tabs: HashMap::new(),
             tab_order: Vec::new(),
             active_tab_id: None,
+            focus_owner: None,
+            focus_generations: HashMap::new(),
             capture_tick: 0,
             capture_timing_enabled: false,
             capture_stage_metrics: CaptureStageMetrics::default(),
@@ -1431,6 +1442,9 @@ impl BrowserEngine for WebKitEngine {
             .borrow_mut()
             .retain(|v| v.get("tab_id").and_then(|x| x.as_str()) != Some(tab_id));
         self.tab_order.retain(|id| id != tab_id);
+        if self.focus_owner.as_ref().is_some_and(|o| o.tab_id == tab_id) {
+            self.focus_owner = None;
+        }
         if let Some(tab) = self.tabs.remove(tab_id) {
             let _ = std::fs::remove_file(&tab.shm_path);
             unsafe { tab.window.destroy(); }
@@ -1445,6 +1459,12 @@ impl BrowserEngine for WebKitEngine {
         self.flush_pending_tabs();
         if !self.tabs.contains_key(tab_id) {
             bail!("tab not found: {tab_id}");
+        }
+        if let Some(prev) = self.focus_owner.as_ref().filter(|o| o.tab_id != tab_id).cloned() {
+            if let Some(prev_tab) = self.tabs.get(&prev.tab_id) {
+                apply_webview_focus(prev_tab, false);
+            }
+            self.focus_owner = None;
         }
         self.active_tab_id = Some(tab_id.to_owned());
         let tab = self.tabs.get(tab_id).context("tab not found")?;
@@ -1860,6 +1880,120 @@ impl BrowserEngine for WebKitEngine {
             gtk::main_iteration_do(false);
         }
         self.flush_pending_tabs();
+    }
+}
+
+impl WebKitEngine {
+    pub fn set_tab_focus(
+        &mut self,
+        tab_id: &str,
+        consumer_id: &str,
+        generation: u64,
+        focused: bool,
+    ) -> Result<bool> {
+        self.flush_pending_tabs();
+        if !self.tabs.contains_key(tab_id) {
+            bail!("tab not found: {tab_id}");
+        }
+        if generation == 0
+            || self
+                .focus_generations
+                .get(consumer_id)
+                .is_some_and(|&prev| generation <= prev)
+        {
+            return Ok(false);
+        }
+        self.focus_generations
+            .insert(consumer_id.to_owned(), generation);
+
+        if !focused {
+            let matches_owner = self
+                .focus_owner
+                .as_ref()
+                .is_some_and(|o| o.consumer_id == consumer_id && o.tab_id == tab_id);
+            if !matches_owner {
+                return Ok(false);
+            }
+            if let Some(tab) = self.tabs.get(tab_id) {
+                apply_webview_focus(tab, false);
+            }
+            self.focus_owner = None;
+            return Ok(true);
+        }
+
+        if self.active_tab_id.as_deref() != Some(tab_id) {
+            return Ok(false);
+        }
+        if let Some(owner) = self.focus_owner.as_mut() {
+            if owner.consumer_id == consumer_id && owner.tab_id == tab_id {
+                owner.generation = generation;
+                return Ok(true);
+            }
+            let prev_tab_id = owner.tab_id.clone();
+            if let Some(prev_tab) = self.tabs.get(&prev_tab_id) {
+                apply_webview_focus(prev_tab, false);
+            }
+            self.focus_owner = None;
+        }
+        if let Some(tab) = self.tabs.get(tab_id) {
+            apply_webview_focus(tab, true);
+            self.focus_owner = Some(FocusOwner {
+                consumer_id: consumer_id.to_owned(),
+                tab_id: tab_id.to_owned(),
+                generation,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn blur_consumer(&mut self, consumer_id: &str) {
+        self.focus_generations.remove(consumer_id);
+        if self
+            .focus_owner
+            .as_ref()
+            .is_some_and(|o| o.consumer_id == consumer_id)
+        {
+            if let Some(owner) = self.focus_owner.take()
+                && let Some(tab) = self.tabs.get(&owner.tab_id)
+            {
+                apply_webview_focus(tab, false);
+            }
+        }
+    }
+
+    pub fn prune_dead_focus_owner(&mut self, is_live: impl Fn(&str) -> bool) {
+        if let Some(owner) = self.focus_owner.as_ref()
+            && !is_live(&owner.consumer_id)
+        {
+            let consumer_id = owner.consumer_id.clone();
+            self.blur_consumer(&consumer_id);
+        }
+    }
+}
+
+fn dispatch_gdk_focus(widget: &gtk::Widget, focused: bool) {
+    let Some(gdk_win) = widget.window() else {
+        return;
+    };
+    let mut ev = gdk::Event::new(gdk::EventType::FocusChange);
+    if let Some(focus_ev) = ev.downcast_mut::<gdk::EventFocus>() {
+        let raw = focus_ev.as_mut();
+        raw.window = ToGlibPtr::to_glib_full(&gdk_win);
+        raw.send_event = 1;
+        raw.in_ = if focused { 1 } else { 0 };
+    }
+    widget.event(&ev);
+}
+
+fn apply_webview_focus(tab: &WebKitTab, focused: bool) {
+    if focused {
+        dispatch_gdk_focus(tab.window.upcast_ref(), true);
+        tab.webview.grab_focus();
+        dispatch_gdk_focus(tab.webview.upcast_ref(), true);
+    } else {
+        dispatch_gdk_focus(tab.webview.upcast_ref(), false);
+        dispatch_gdk_focus(tab.window.upcast_ref(), false);
     }
 }
 
@@ -2946,6 +3080,92 @@ mod tests {
         assert_eq!(info.height, 287);
         assert!(info.phys_width >= 458 && info.phys_width <= 462, "phys_width={}", info.phys_width);
         assert!(info.phys_height >= 285 && info.phys_height <= 289, "phys_height={}", info.phys_height);
+        });
+    }
+
+    #[test]
+    fn tab_focus_respects_lease_generation_idempotency_and_blur_lifecycle() {
+        run_on_gtk_thread(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+                return;
+            };
+            let html = r#"<!doctype html><html><body>
+<input id="user" type="text" style="position:fixed;left:20px;top:20px;width:200px;height:30px;">
+<input id="pass" type="password" style="position:fixed;left:20px;top:70px;width:200px;height:30px;">
+<script>
+window.__c = { uf: 0, ub: 0, pf: 0, pb: 0 };
+user.addEventListener('focus', () => window.__c.uf++);
+user.addEventListener('blur', () => window.__c.ub++);
+pass.addEventListener('focus', () => window.__c.pf++);
+pass.addEventListener('blur', () => window.__c.pb++);
+</script></body></html>"#;
+            let data_url = format!("data:text/html;charset=utf-8,{html}");
+            let t1 = engine.create_tab("default", &data_url).unwrap().id;
+            let t2 = engine.create_tab("default", "about:blank").unwrap().id;
+            engine.activate_tab(&t1).unwrap();
+            for _ in 0..200 {
+                engine.pump_events();
+                if let Some(tab) = engine.tabs.get(&t1) {
+                    let st = tab.state.borrow();
+                    if !st.is_loading && st.load_state == LoadState::Finished {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let pump_briefly = |eng: &mut WebKitEngine| {
+                for _ in 0..10 {
+                    eng.pump_events();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+
+            let rect = |eng: &mut WebKitEngine, sel: &str| -> (f64, f64) {
+                let r = eng.eval_js(&t1, &format!("(() => {{ const b = document.querySelector('{sel}').getBoundingClientRect(); return {{ x: b.left + b.width / 2, y: b.top + b.height / 2 }}; }})()")).unwrap();
+                (r["value"]["x"].as_f64().unwrap(), r["value"]["y"].as_f64().unwrap())
+            };
+
+            // Unconditional click / activate must NOT grant document.hasFocus().
+            let (ux, uy) = rect(&mut engine, "#user");
+            engine.mouse_event(&t1, "click", ux, uy, 0).unwrap();
+            pump_briefly(&mut engine);
+            let before = engine.eval_js(&t1, "({ a: document.activeElement?.id, f: document.hasFocus(), c: window.__c })").unwrap();
+            assert_eq!(before["value"]["a"], serde_json::json!("user"), "before={before}");
+            assert_eq!(before["value"]["f"], serde_json::json!(false), "before={before}");
+
+            // Lease A focuses t1, idempotent repeat does not re-emit focus.
+            assert!(engine.set_tab_focus(&t1, "c1", 1, true).unwrap());
+            pump_briefly(&mut engine);
+            assert!(engine.set_tab_focus(&t1, "c1", 2, true).unwrap());
+            // Stale generation ignored.
+            assert!(!engine.set_tab_focus(&t1, "c1", 1, false).unwrap());
+            // Blur from another consumer ignored.
+            assert!(!engine.set_tab_focus(&t1, "c2", 1, false).unwrap());
+
+            let (px, py) = rect(&mut engine, "#pass");
+            engine.mouse_event(&t1, "click", px, py, 0).unwrap();
+            pump_briefly(&mut engine);
+            let focused = engine.eval_js(&t1, "({ a: document.activeElement?.id, f: document.hasFocus(), c: window.__c })").unwrap();
+            assert_eq!(focused["value"]["a"], serde_json::json!("pass"), "focused={focused}");
+            assert_eq!(focused["value"]["f"], serde_json::json!(true), "focused={focused}");
+            assert!(focused["value"]["c"]["pf"].as_u64().unwrap_or(0) >= 1, "focused={focused}");
+
+            // Tab switch blurs t1 without focusing t2 unconditionally.
+            engine.activate_tab(&t2).unwrap();
+            pump_briefly(&mut engine);
+            let after_switch = engine.eval_js(&t1, "({ f: document.hasFocus(), pb: window.__c.pb })").unwrap();
+            assert_eq!(after_switch["value"]["f"], serde_json::json!(false), "after_switch={after_switch}");
+            assert!(after_switch["value"]["pb"].as_u64().unwrap_or(0) >= 1, "after_switch={after_switch}");
+
+            // Re-activate t1 + focus + blur on consumer release.
+            engine.activate_tab(&t1).unwrap();
+            assert!(engine.set_tab_focus(&t1, "c1", 3, true).unwrap());
+            pump_briefly(&mut engine);
+            engine.blur_consumer("c1");
+            pump_briefly(&mut engine);
+            let after_release = engine.eval_js(&t1, "document.hasFocus()").unwrap();
+            assert_eq!(after_release["value"], serde_json::json!(false), "after_release={after_release}");
         });
     }
 }
