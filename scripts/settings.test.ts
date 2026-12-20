@@ -93,6 +93,10 @@ const makeElement = () => record ? recordElement() : element;
 let unavailable: Record<string, unknown> = {};
 const values: Record<string, any> = {
   View: class {},
+  localAgentInventory: async () => [
+    { name: "Alpha", run: ["alpha", "--flag"], path: "/qa/bin/alpha" },
+    { name: "Beta", run: ["beta"], path: null },
+  ],
   div: makeElement,
   h_flex: makeElement,
   v_flex: makeElement,
@@ -387,4 +391,21 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("agents section shows both executable paths and missing commands", async () => {
+  record = true;
+  try {
+    const view = new Settings();
+    await view.loadAgents();
+    const tree = view.agents({});
+    const text = [...renderedItems(tree)].filter(item => typeof item === "string");
+    expect(text).toContain("1 de 2 CLIs encontradas");
+    expect(text).toContain("/qa/bin/alpha");
+    expect(text).toContain("beta");
+    expect(text).toContain("Não encontrada");
+    expect(control(tree, "st-agents-refresh")?.click).toBeFunction();
+  } finally {
+    record = false;
+  }
 });

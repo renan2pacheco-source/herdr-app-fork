@@ -21,6 +21,9 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+`herdr-app do app.settings --section agents` opens the local CLI inventory.
+It checks executable files without starting the programs.
+
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use
 `app.download_update` to stage it and `app.update` to restart into it.
