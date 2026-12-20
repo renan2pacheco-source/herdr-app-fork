@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stage an already built Linux desktop and the companion for layouts using
+# herdr-browser-startup. Never install, run the window, or package Core/WebKit.
+set -euo pipefail
+bin=$(realpath "${1:?expected path to release herdr-app}")
+out=${2:?expected a new staging directory}
+test -x "$bin"
+mkdir "$out"
+out=$(realpath "$out")
+cd "$(dirname "$0")/.."
+mod="$out/mods/herdr-browser-startup"
+mkdir -p "$mod"
+cp defaults/mods/herdr-browser/{mod.json,workspace.js,frame-polling.js,main.js} "$mod/"
+patch --batch --fuzz=0 -d "$mod" -p0 < distribution/herdr-browser-startup.patch
+cp "$bin" "$out/herdr-app"
+cp assets/icons/herdr-ui-icon-clean.svg "$out/herdr-app.svg"
+cp LICENSE THIRD-PARTY-NOTICES "$out/"
+(cd "$out" && sha256sum herdr-app herdr-app.svg LICENSE THIRD-PARTY-NOTICES mods/herdr-browser-startup/* > SHA256SUMS)

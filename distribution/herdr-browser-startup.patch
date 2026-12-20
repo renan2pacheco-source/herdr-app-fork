@@ -1,0 +1,17 @@
+--- main.js
++++ main.js
+@@ -424,5 +424,13 @@
+     cx.spawn(async (cx) => {
+       try {
+-        const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
++        const acquire = () => this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
++        let lease;
++        try {
++          lease = await acquire();
++        } catch (err) {
++          if (!String(err?.message || err).includes("daemon_not_running") || this.closed) throw err;
++          await this.rpc(["tabs"]);
++          lease = await acquire();
++        }
+         this.consumerId = lease?.consumer_id || null;
+         if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
