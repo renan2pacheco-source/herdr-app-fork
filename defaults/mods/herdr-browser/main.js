@@ -183,10 +183,8 @@ export default class HerdrBrowser extends View {
     this.customViewport = false;
     this.lastViewportSync = "";
     this.browserBin = null;
-    this.scrollPending = null;
-    this.scrollTimerScheduled = false;
+    this.scrollPending = [];
     this.scrollInFlight = false;
-    this.moveInFlight = false;
     this.pendingMove = null;
     this.viewportRetry = new Map();
     this.viewportSyncSeq = 0;
@@ -335,6 +333,8 @@ export default class HerdrBrowser extends View {
   }
 
   enqueueInput(fn) {
+    // A new queue entry seals the previous move before a button or key.
+    this.pendingMove = null;
     const next = this.inputChain.then(fn, fn);
     this.inputChain = next.catch(() => {});
     return next;
@@ -356,32 +356,24 @@ export default class HerdrBrowser extends View {
 
   sendMouseMove(pt, tabId) {
     this.lastInteractionAt = Date.now();
-    this.pendingMove = { x: Math.round(pt.x), y: Math.round(pt.y), tabId };
-    if (this.moveInFlight) return;
-    this.moveInFlight = true;
-    return this._drainMove();
-  }
-
-  _drainMove() {
-    return this.enqueueInput(async () => {
-      const move = this.pendingMove;
-      this.pendingMove = null;
-      try {
-        if (move) {
-          await this.fastRpc(
-            "page.mouse",
-            { tab_id: move.tabId, kind: "move", x: move.x, y: move.y, button: 0 },
-            ["mouse", "move", String(move.x), String(move.y), "--tab", move.tabId],
-          ).catch(() => {});
-        }
-      } finally {
-        if (this.pendingMove) {
-          this._drainMove();
-        } else {
-          this.moveInFlight = false;
-        }
-      }
-    }).catch(() => {});
+    const x = Math.round(pt.x);
+    const y = Math.round(pt.y);
+    if (this.pendingMove && this.pendingMove.tabId === tabId) {
+      this.pendingMove.x = x;
+      this.pendingMove.y = y;
+      return;
+    }
+    const move = { x, y, tabId };
+    const sent = this.enqueueInput(() => {
+      if (this.pendingMove === move) this.pendingMove = null;
+      return this.fastRpc(
+        "page.mouse",
+        { tab_id: tabId, kind: "move", x: move.x, y: move.y, button: 0 },
+        ["mouse", "move", String(move.x), String(move.y), "--tab", tabId],
+      );
+    });
+    this.pendingMove = move;
+    return sent.catch(() => {});
   }
 
   sendKey(kind, key, tabId, mods = 0) {
@@ -395,31 +387,21 @@ export default class HerdrBrowser extends View {
     ).catch(() => {});
   }
 
-  queueScroll(x, y, dx, dy, tabId, cx) {
+  async queueScroll(x, y, dx, dy, tabId) {
+    if (this.closed) return;
     this.lastInteractionAt = Date.now();
-    if (!this.scrollPending) {
-      this.scrollPending = { x, y, dx, dy, tabId };
+    const tail = this.scrollPending[this.scrollPending.length - 1];
+    if (tail && tail.tabId === tabId) {
+      tail.x = x;
+      tail.y = y;
+      tail.dx += dx;
+      tail.dy += dy;
     } else {
-      this.scrollPending.x = x;
-      this.scrollPending.y = y;
-      this.scrollPending.dx += dx;
-      this.scrollPending.dy += dy;
-      this.scrollPending.tabId = tabId;
+      this.scrollPending.push({ x, y, dx, dy, tabId });
     }
-    if (!this.scrollTimerScheduled && !this.scrollInFlight) {
-      this.scrollTimerScheduled = true;
-      cx.timer.after(16, (cx) => {
-        this.flushScroll(cx).catch(() => {});
-      });
-    }
-  }
-
-  async flushScroll(cx) {
-    this.scrollTimerScheduled = false;
-    if (this.scrollInFlight || this.closed) return;
-    while (this.scrollPending && !this.closed) {
-      const s = this.scrollPending;
-      this.scrollPending = null;
+    if (this.scrollInFlight) return;
+    while (this.scrollPending.length && !this.closed) {
+      const s = this.scrollPending.shift();
       if (s.dx === 0 && s.dy === 0) continue;
       this.scrollInFlight = true;
       try {
@@ -433,10 +415,6 @@ export default class HerdrBrowser extends View {
       } finally {
         this.scrollInFlight = false;
       }
-    }
-    if (this.scrollPending && !this.scrollTimerScheduled && !this.closed) {
-      this.scrollTimerScheduled = true;
-      cx.timer.after(16, (cx) => this.flushScroll(cx).catch(() => {}));
     }
   }
 
@@ -1892,7 +1870,7 @@ export default class HerdrBrowser extends View {
             dy = -Math.round(event.delta.y);
           }
           if (dx !== 0 || dy !== 0) {
-            this.queueScroll(pt.x, pt.y, dx, dy, tab.id, cx);
+            this.queueScroll(pt.x, pt.y, dx, dy, tab.id);
           }
         })
         .on_mouse_down("left", (event, cx) => {
@@ -1951,7 +1929,7 @@ export default class HerdrBrowser extends View {
               return;
             }
             const now = Date.now();
-            if (now - this.lastMouseMoveAt >= 28) {
+            if (this.pointerDragged || now - this.lastMouseMoveAt >= 28) {
               const pt = this.mapPointer(event);
               if (pt && (!this.lastMousePt || Math.abs(pt.x - this.lastMousePt.x) >= 1 || Math.abs(pt.y - this.lastMousePt.y) >= 1)) {
                 this.lastMouseMoveAt = now;

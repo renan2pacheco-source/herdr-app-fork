@@ -295,3 +295,88 @@ describe("browser workspace isolation", () => {
   });
 
 });
+
+describe("browser input", () => {
+  test("60 distinct drag samples per second reach an idle transport", async () => {
+    const { browser, cx } = makeBrowser();
+    const handler = browserSource.split(".on_window_mouse_move(")[1].split(")\n        .on_window_mouse_up")[0];
+    let now = 1000;
+    const move = new Function("tab", "Date", `return ${handler}`).call(browser, { id: "a" }, { now: () => now });
+    browser.pointerDownInViewport = browser.pointerDragged = true;
+    browser.mapPointer = e => e.local_position;
+    let count = 0;
+    browser.fastRpc = async () => { count++; };
+    for (let x = 1; x <= 60; x++) {
+      now += 1000 / 60;
+      move({ local_position: { x, y: 0 } }, cx);
+      await browser.inputChain;
+    }
+    expect(count).toBe(60);
+  });
+
+  test("slow move preserves up, key and next tab boundaries", async () => {
+    const { browser } = makeBrowser();
+    const events = [];
+    let release;
+    browser.fastRpc = async (_, p) => {
+      events.push([p.tab_id, p.kind, p.x]);
+      if (events.length === 1) await new Promise(resolve => { release = resolve; });
+    };
+    browser.sendMouseMove({ x: 1, y: 0 }, "a");
+    await Promise.resolve();
+    for (const x of [2, 3]) browser.sendMouseMove({ x, y: 0 }, "a");
+    browser.sendMouse("up", { x: 4, y: 0 }, 0, "a");
+    browser.sendKey("press", "Enter", "a");
+    browser.sendMouseMove({ x: 5, y: 0 }, "a");
+    browser.sendMouseMove({ x: 6, y: 0 }, "b");
+    release();
+    await browser.inputChain;
+    expect(events).toEqual([["a","move",1], ["a","move",3], ["a","up",4],
+      ["a","press",undefined], ["a","move",5], ["b","move",6]]);
+  });
+
+  test("scroll starts immediately and drains deltas per tab after failure", async () => {
+    const { browser, cx } = makeBrowser();
+    const events = [];
+    browser.fastRpc = async (_, p) => {
+      events.push([p.tab_id, p.dy]);
+      if (events.length === 1) throw Error("offline");
+    };
+    for (const [tab, dy] of [["a",1], ["a",2], ["a",3], ["b",4]]) browser.queueScroll(0,0,0,dy,tab,cx);
+    expect(events).toEqual([["a",1]]);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(events).toEqual([["a",1], ["a",5], ["b",4]]);
+  });
+});
+
+test("reopening after lease expiry restores the workspace tab without another create", async () => {
+  const profile = profileIdForSpace("sp-a");
+  const tabs = [];
+  let leases = 0;
+  for (const attempt of [1, 2]) {
+    const { browser, cx, tasks, timers, activate } = makeBrowser();
+    browser.syncViewportToPane = () => {};
+    browser.fastRpc = async (method, params) => {
+      if (method === "consumer.acquire") return { consumer_id: String(++leases) };
+      if (method === "consumer.renew") return { renewed: false };
+      if (method === "profile.list") return [{ id: profile, name: "Herdr workspace sp-a" }];
+      if (method === "tab.list") return [...tabs];
+      if (method === "tab.create") {
+        const tab = { ...params, id: "tab-a", active: true };
+        tabs.push(tab);
+        return tab;
+      }
+    };
+    await tasks.shift()(cx);
+    expect(browser.error || null).toBeNull();
+    expect(browser.consumerId).toBe(String(attempt));
+    expect(browser.activeTabId).toBe("tab-a");
+    expect(tabs.map(t => t.profile_id)).toEqual([profile]);
+    if (attempt === 1) {
+      activate("sp-b");
+      timers[0](cx);
+      await Promise.resolve();
+      expect(browser.consumerId).toBeNull();
+    }
+  }
+});
