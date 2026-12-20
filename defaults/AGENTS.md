@@ -1099,7 +1099,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   (drawn in `color` on a tile, or the text color), false for a picture.
 - `match`: other process names (or agents' `app` names) for the entry.
 - `run`: how to start it (`["agent"]` for Cursor), for agents people start
-  from a menu: `knownAgents()` lists the entries with one, and whether this
+  from a menu. Settings → Agentes e ferramentas checks local executable files on the app PATH or at absolute paths without launching them.
+  `knownAgents()` lists the entries with one, and whether this
   machine (or another) has them installed. For example, override
   `"claude": { "run": ["my-claude"] }` or add
   `"claude-alt": { "name": "Claude (alt)", "icon": "icons/claude.svg", "run": ["my-claude-alt"] }`

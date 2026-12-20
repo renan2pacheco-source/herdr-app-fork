@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import { localAgentInventory, hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
 import { alertEnabled, toggleAlert } from "./alert-policy.js";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -10,6 +10,7 @@ const I = (name) => `frame/settings/${name}.svg`;
 const SECTIONS = [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
+  { id: "agents", title: "Agentes e ferramentas", icon: "plug" },
   { id: "machines", title: "Machines", icon: "server" },
   { id: "integrations", title: "Integrações", icon: "plug" },
   { id: "alerts", title: "Alerts", icon: "bell" },
@@ -174,6 +175,7 @@ export default class Settings extends View {
     this.handle.focus();
     cx.spawn(async (cx) => {
       await this.load();
+      if (this.section === "agents") await this.loadAgents();
       if (this.section === "machines") await this.loadMachines();
       if (this.section === "integrations") await this.loadIntegrations();
       cx.notify();
@@ -977,6 +979,34 @@ export default class Settings extends View {
         .child(div().text_size(13.5).text_color(t.foreground).child(label));
     });
     return this.group(t, "Option key", rows, "Use Option for terminal shortcuts or to type accents and special characters.");
+  }
+
+  async loadAgents() {
+    if (this.checkingAgents) return;
+    this.checkingAgents = true;
+    try {
+      this.agentList = await localAgentInventory();
+    } catch {
+      this.agentList = null;
+    } finally {
+      this.checkingAgents = false;
+    }
+  }
+
+  agents(t) {
+    const list = this.agentList;
+    const summary = this.checkingAgents || list === undefined ? "Verificando…"
+      : list === null ? "Falha ao verificar as CLIs."
+      : `${list.filter(a => a.path).length} de ${list.length} CLIs encontradas`;
+    const refresh = this.button(t, "st-agents-refresh", "Atualizar", (_e, cx) => {
+      cx.spawn(async (cx) => { await this.loadAgents(); cx.notify(); });
+      cx.notify();
+    });
+    return this.group(t, "Agentes e ferramentas", [
+      this.row(t, "Neste computador", summary, refresh),
+      ...(list || []).map(a => this.row(t, a.name || a.key, a.path || a.run[0],
+        div().text_size(12).text_color(a.path ? t.foreground : t.muted).child(a.path ? "Encontrada" : "Não encontrada"))),
+    ], "Busca local no PATH do aplicativo e nos caminhos absolutos do catálogo. Nenhuma CLI é executada.");
   }
 
   // Machines -------------------------------------------------------------
@@ -2004,6 +2034,7 @@ export default class Settings extends View {
     this.picking = null;
     this.machineEdit = null;
     this.handle.focus();
+    if (id === "agents") cx.spawn(async (cx) => { await this.loadAgents(); cx.notify(); });
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
     cx.notify();
@@ -2202,6 +2233,8 @@ export default class Settings extends View {
                           ? this.look(t, cx)
                           : this.section === "keyboard"
                             ? this.keyboard(t)
+                          : this.section === "agents"
+                            ? this.agents(t)
                           : this.section === "machines"
                             ? this.machines(t)
                           : this.section === "integrations"

@@ -303,7 +303,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         });
     }
     if settings_frame {
-        module.declarations(super::settings_frame_declarations())
+        module.async_function("localAgentInventory", |_| Ok(async { Ok(HostValue::Array(vec![])) }))
+            .declarations(super::settings_frame_declarations())
     } else {
         module.declarations(DECLARATIONS)
     }

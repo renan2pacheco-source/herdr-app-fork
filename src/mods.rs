@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 
+mod inventory;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
@@ -1554,7 +1555,7 @@ fn cached_settings() -> HostValue {
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
+    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function localAgentInventory(): Promise<(Program & {{ run: string[]; path: string | null }})[]>;")
 }
 
 fn module(inst: Instance, copy: u64) -> HostModule {
@@ -1833,6 +1834,23 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         });
     if settings_frame {
         module
+            .async_function("localAgentInventory", |_| {
+                // Read the merged catalog on the window thread. Only inspect local file metadata.
+                let mut list = crate::programs::startable();
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+                    for agent in &mut list {
+                        let path = agent["run"][0].as_str().and_then(|cmd| inventory::resolve(cmd, &dirs));
+                        agent["path"] = json!(path.as_ref().map(|p| p.to_string_lossy()));
+                    }
+                    let _ = tx.send_blocking(Value::Array(list));
+                });
+                Ok(async move {
+                    let agents = rx.recv().await.map_err(|_| HostError::new("the local agent check was lost"))?;
+                    Ok(to_host(&agents))
+                })
+            })
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .declarations(settings_frame_declarations())
     } else {
