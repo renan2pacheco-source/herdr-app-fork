@@ -73,7 +73,7 @@ struct PendingScriptDialog {
 struct WebKitTab {
     id: String,
     profile_id: String,
-    window: gtk::OffscreenWindow,
+    window: gtk::Window,
     webview: WebView,
     ucm: UserContentManager,
     state: Rc<RefCell<TabRuntimeState>>,
@@ -749,7 +749,7 @@ impl WebKitEngine {
             }
             let mut captured = false;
             let cairo_started = capture_timing_enabled.then(Instant::now);
-            if let Some(surface) = tab.window.surface() {
+            if let Some(surface) = tab.window.downcast_ref::<gtk::OffscreenWindow>().and_then(|w| w.surface()) {
                 if let Ok(mut img) = gtk::cairo::ImageSurface::try_from(surface) {
                     if img.format() == gtk::cairo::Format::ARgb32 {
                         let w = img.width().max(1) as u32;
@@ -818,7 +818,7 @@ impl WebKitEngine {
                     continue;
                 }
                 let pixbuf_started = capture_timing_enabled.then(Instant::now);
-                if let Some(pixbuf) = tab.window.pixbuf() {
+                if let Some(pixbuf) = tab.window.downcast_ref::<gtk::OffscreenWindow>().and_then(|w| w.pixbuf()) {
                     let w = pixbuf.width().max(1) as u32;
                     let h = pixbuf.height().max(1) as u32;
                     let channels = pixbuf.n_channels() as usize;
@@ -1039,7 +1039,21 @@ impl WebKitEngine {
         let dirty = Rc::new(Cell::new(true));
         let closed = Rc::new(Cell::new(false));
 
-        let window = gtk::OffscreenWindow::new();
+        // WebKitGTK does not start media loading in an OffscreenWindow.
+        // Exercise its regular toplevel path only on the opt-in X11 QA display.
+        let window = if std::env::var("HERDR_BROWSER_QA_VIDEO").as_deref() == Ok("1")
+            && std::env::var("GDK_BACKEND").as_deref() == Ok("x11")
+        {
+            let host = gtk::Window::new(gtk::WindowType::Popup);
+            host.set_accept_focus(false);
+            host.set_focus_on_map(false);
+            let empty = gtk::cairo::Region::create();
+            host.shape_combine_region(Some(&empty));
+            host.input_shape_combine_region(Some(&empty));
+            host
+        } else {
+            gtk::OffscreenWindow::new().upcast::<gtk::Window>()
+        };
         window.add(&webview);
         window.show_all();
 
