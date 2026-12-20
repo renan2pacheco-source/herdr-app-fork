@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { shouldPollTabList, shouldRequestFrameCapture } from "../defaults/mods/herdr-browser/frame-polling.js";
+import {
+  shouldPollTabList,
+  frameCaptureParams,
+  shouldRequestFrameCapture,
+  shouldSyncActiveTab,
+  ViewportSyncQueue,
+} from "../defaults/mods/herdr-browser/frame-polling.js";
+
+async function flushPromises() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
 
 describe("browser frame polling", () => {
   test("stays quiet for hidden windows", () => {
@@ -31,10 +41,81 @@ describe("browser frame polling", () => {
     expect(shouldRequestFrameCapture({ ...visible, paneZoomed: true, hasZoomedSibling: true })).toBe(true);
   });
 
+  test("serializes fast-capture demand only while a visible page is active", () => {
+    expect(frameCaptureParams({ frameCaptureVisible: true, active: false })).toEqual({ capture_demand: false });
+    expect(frameCaptureParams({ frameCaptureVisible: true, active: true })).toEqual({ capture_demand: true });
+    expect(frameCaptureParams({ frameCaptureVisible: false, active: true })).toEqual({ capture_demand: false });
+  });
+
   test("keeps the process fallback rate bounded", () => {
     const options = { visible: true, hasBridge: false };
     expect(shouldPollTabList({ ...options, active: false, pollTick: 63 })).toBe(true);
     expect(shouldPollTabList({ ...options, active: true, pollTick: 25 })).toBe(true);
     expect(shouldPollTabList({ ...options, active: true, pollTick: 26 })).toBe(false);
+  });
+
+  test("syncs a newly active desktop tab to the visible pane", () => {
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: false,
+      tab: { id: "desktop", mobile: false },
+    })).toBe(true);
+  });
+
+  test("does not replace an explicitly selected custom or mobile viewport", () => {
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: true,
+      tab: { id: "custom", mobile: false },
+    })).toBe(false);
+    expect(shouldSyncActiveTab({
+      tabChanged: true,
+      customViewport: false,
+      tab: { id: "mobile", mobile: true },
+    })).toBe(false);
+  });
+
+  test("serializes automatic and manual viewport RPCs and keeps the manual one latest", async () => {
+    const calls = [];
+    const settled = [];
+    let releaseFirst;
+    const send = (request) => {
+      calls.push(request);
+      if (calls.length === 1) return new Promise((resolve) => { releaseFirst = resolve; });
+      return Promise.resolve(request);
+    };
+    const queue = new ViewportSyncQueue(send, (...args) => settled.push(args));
+    const automatic = { tabId: "tab", width: 508, height: 867, automatic: true };
+    const mobile = { tabId: "tab", width: 390, height: 844, mobile: true, automatic: false };
+    queue.enqueue(automatic);
+    await flushPromises();
+    queue.enqueue({ ...automatic, width: 900, height: 700 });
+    queue.enqueue(mobile);
+    expect(calls).toEqual([automatic]);
+    releaseFirst({ width: 508, height: 867 });
+    await flushPromises();
+    expect(calls).toEqual([automatic, mobile]);
+    expect(settled[0][0]).toBe(automatic);
+    expect(settled[1][0]).toBe(mobile);
+  });
+
+  test("reports an RPC failure and permits a bounded retry for the same dimensions", async () => {
+    const calls = [];
+    const settled = [];
+    const send = (request) => {
+      calls.push(request);
+      return calls.length === 1
+        ? Promise.reject(new Error("temporary failure"))
+        : Promise.resolve(request);
+    };
+    const queue = new ViewportSyncQueue(send, (...args) => settled.push(args));
+    const request = { key: "tab:508x867@1", tabId: "tab", width: 508, height: 867, automatic: true };
+    queue.enqueue(request);
+    await flushPromises();
+    expect(settled[0][2].message).toBe("temporary failure");
+    queue.enqueue(request);
+    await flushPromises();
+    expect(calls).toEqual([request, request]);
+    expect(settled[1][1]).toBe(request);
   });
 });

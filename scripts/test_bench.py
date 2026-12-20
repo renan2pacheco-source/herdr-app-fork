@@ -24,12 +24,13 @@ class BenchmarkTest(unittest.TestCase):
     def test_frames_since_reports_browser_shared_memory_cost(self):
         with tempfile.TemporaryDirectory(prefix="herdr-bench-test-") as root:
             with open(os.path.join(root, "frames.jsonl"), "w") as f:
-                f.write('{"shm_surface_reads":12,"shm_surface_read_ms":4.5,"shm_surface_cache_hits":3}\n')
+                f.write('{"shm_surface_reads":12,"shm_surface_read_ms":4.5,"shm_surface_cache_hits":3,"shm_surface_pixel_copies":7}\n')
             with patch.object(bench, "ROOT", root):
                 result = bench.frames_since(0)
         self.assertEqual(result["shm_surface_reads"], 12)
         self.assertEqual(result["shm_surface_read_ms"], 4.5)
         self.assertEqual(result["shm_surface_cache_hits"], 3)
+        self.assertEqual(result["shm_surface_pixel_copies"], 7)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows process accounting")
     def test_native_cpu_and_memory_account_for_real_work(self):

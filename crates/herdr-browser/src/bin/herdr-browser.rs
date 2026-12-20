@@ -1380,7 +1380,7 @@ fn run_daemon() -> Result<()> {
         eprintln!("herdr-browser: set_appearance failed: {e:#}");
     }
 
-    let mut last_capture = Instant::now();
+    let mut capture_schedule = CaptureSchedule::new(Instant::now());
     let mut last_activity_at = Instant::now();
     loop {
         if shutdown || SHUTDOWN_SIGNAL.load(Ordering::SeqCst) != 0 {
@@ -1502,6 +1502,7 @@ fn run_daemon() -> Result<()> {
             flush_history(&engine, &store);
         }
         let tabs = engine.list_tabs();
+        let mut next_capture_deadline = None;
         if !tabs.is_empty() {
             let any_loading = tabs.iter().any(|t| t.is_loading);
             if any_loading {
@@ -1512,15 +1513,57 @@ fn run_daemon() -> Result<()> {
             } else {
                 Duration::from_millis(50)
             };
-            if last_capture.elapsed() >= capture_interval {
+            next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
+            if capture_schedule.is_due(Instant::now(), capture_interval) {
+                let capture_started = Instant::now();
                 engine.capture_frames();
-                last_capture = Instant::now();
+                capture_schedule.record(capture_started, Instant::now(), capture_interval);
+                next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
             }
         }
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(capture_poll_sleep(Instant::now(), next_capture_deadline));
     }
     let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct CaptureSchedule {
+    last_start: Instant,
+}
+
+impl CaptureSchedule {
+    fn new(now: Instant) -> Self {
+        Self { last_start: now }
+    }
+
+    fn is_due(&mut self, now: Instant, interval: Duration) -> bool {
+        now >= self.last_start + interval
+    }
+
+    fn deadline(&self, interval: Duration) -> Instant {
+        self.last_start + interval
+    }
+
+    fn record(&mut self, started: Instant, finished: Instant, interval: Duration) {
+        self.last_start = if finished.duration_since(started) >= interval {
+            finished
+        } else {
+            started
+        };
+    }
+}
+
+fn capture_poll_sleep(now: Instant, deadline: Option<Instant>) -> Duration {
+    let poll_interval = Duration::from_millis(4);
+    match deadline {
+        Some(deadline) => deadline
+            .checked_duration_since(now)
+            .unwrap_or(Duration::from_millis(1))
+            .min(poll_interval)
+            .max(Duration::from_millis(1)),
+        None => poll_interval,
+    }
 }
 
 fn handle_rpc(
@@ -2277,6 +2320,49 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_poll_sleep_caps_rpc_polling_and_avoids_zero_duration() {
+        let now = Instant::now();
+
+        assert_eq!(capture_poll_sleep(now, None), Duration::from_millis(4));
+        assert_eq!(
+            capture_poll_sleep(now, Some(now + Duration::from_millis(2))),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            capture_poll_sleep(now, Some(now)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            capture_poll_sleep(now, Some(now + Duration::from_millis(10))),
+            Duration::from_millis(4)
+        );
+    }
+
+    #[test]
+    fn capture_schedule_uses_start_to_start_cadence_and_recomputes_interval_changes() {
+        let start = Instant::now();
+        let mut schedule = CaptureSchedule::new(start);
+
+        assert!(!schedule.is_due(start + Duration::from_millis(15), Duration::from_millis(16)));
+        assert!(schedule.is_due(start + Duration::from_millis(16), Duration::from_millis(16)));
+
+        schedule.record(start + Duration::from_millis(50), start + Duration::from_millis(55), Duration::from_millis(50));
+        assert!(!schedule.is_due(start + Duration::from_millis(65), Duration::from_millis(16)));
+        assert!(schedule.is_due(start + Duration::from_millis(66), Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn capture_schedule_waits_a_full_interval_after_an_overrun() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        let mut schedule = CaptureSchedule::new(start);
+
+        schedule.record(start, start + Duration::from_millis(20), interval);
+        assert!(!schedule.is_due(start + Duration::from_millis(35), interval));
+        assert!(schedule.is_due(start + Duration::from_millis(36), interval));
+    }
 
     #[test]
     fn stale_document_generation_is_rejected() {

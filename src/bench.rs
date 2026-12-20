@@ -50,6 +50,7 @@ pub static MATERIALIZE_US: AtomicU64 = AtomicU64::new(0);
 pub static SHM_SURFACE_READS: AtomicU64 = AtomicU64::new(0);
 pub static SHM_SURFACE_READ_US: AtomicU64 = AtomicU64::new(0);
 pub static SHM_SURFACE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static SHM_SURFACE_PIXEL_COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub fn note_mods(m: &herdr_shell::metrics::RuntimeMetrics) {
     SCRIPT_RENDERS.store(m.script_renders(), Relaxed);
@@ -59,6 +60,7 @@ pub fn note_mods(m: &herdr_shell::metrics::RuntimeMetrics) {
     SHM_SURFACE_READS.store(m.shm_surface_reads(), Relaxed);
     SHM_SURFACE_READ_US.store(m.shm_surface_read_time().as_micros() as u64, Relaxed);
     SHM_SURFACE_CACHE_HITS.store(m.shm_surface_cache_hits(), Relaxed);
+    SHM_SURFACE_PIXEL_COPIES.store(m.shm_surface_pixel_copies(), Relaxed);
 }
 
 /// Adds the time until it's dropped to a counter.
@@ -85,12 +87,12 @@ pub fn start() {
     std::thread::spawn(move || {
         use std::io::Write;
         let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
-        let mut last = [0u64; 7];
+        let mut last = [0u64; 8];
         let mut presentation_samples = std::collections::VecDeque::new();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed), SHM_SURFACE_READS.load(Relaxed), SHM_SURFACE_READ_US.load(Relaxed), SHM_SURFACE_CACHE_HITS.load(Relaxed)];
+            let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed), SHM_SURFACE_READS.load(Relaxed), SHM_SURFACE_READ_US.load(Relaxed), SHM_SURFACE_CACHE_HITS.load(Relaxed), SHM_SURFACE_PIXEL_COPIES.load(Relaxed)];
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n.saturating_sub(l)).collect();
             last = now;
             #[cfg(target_os = "linux")]
@@ -118,7 +120,7 @@ pub fn start() {
                 (false, 0u64, 0u64, [None; 3]);
             let _ = writeln!(
                 f,
-                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"shm_surface_reads":{},"shm_surface_read_ms":{},"shm_surface_cache_hits":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{},"presentation_available":{},"presentation_presented":{},"presentation_discarded":{},"presentation_p50_ms":{},"presentation_p95_ms":{},"presentation_p99_ms":{}}}"#,
+                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"shm_surface_reads":{},"shm_surface_read_ms":{},"shm_surface_cache_hits":{},"shm_surface_pixel_copies":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"publishes":{},"publish_ms":{},"panes_ms":{},"refreshes":{},"refresh_ms":{},"presentation_available":{},"presentation_presented":{},"presentation_discarded":{},"presentation_p50_ms":{},"presentation_p95_ms":{},"presentation_p99_ms":{}}}"#,
                 d[0],
                 d[1] as f64 / 1000.0,
                 d[2],
@@ -126,6 +128,7 @@ pub fn start() {
                 d[4],
                 d[5] as f64 / 1000.0,
                 d[6],
+                d[7],
                 WINDOW.swap(0, Relaxed),
                 TERMINAL.swap(0, Relaxed),
                 GRID.swap(0, Relaxed),

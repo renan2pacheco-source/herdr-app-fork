@@ -745,6 +745,10 @@ impl AppWindow {
                 cx.hide();
                 return false;
             }
+            #[cfg(target_os = "linux")]
+            if crate::tray_linux::try_hide() {
+                return false;
+            }
             let _ = closing.update(cx, |this, cx| {
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
@@ -2697,7 +2701,13 @@ impl AppWindow {
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
     /// looking at that agent.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if settings::get().sounds.enabled {
+        let s = settings::get();
+        let enabled = match alert {
+            model::Alert::Blocked => self.person.notifications.needs_decision,
+            model::Alert::Done => self.person.notifications.finished,
+        };
+        let (play, toast) = crate::notification_policy::agent_outputs(enabled, looking, s.sounds.enabled);
+        if play {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
         }
         // Needing the person brings a settled tab back.
@@ -2707,7 +2717,7 @@ impl AppWindow {
             self.save();
             self.publish(cx);
         }
-        if looking {
+        if !toast {
             return;
         }
         let rec = self.live.get(addr);
@@ -2957,7 +2967,9 @@ impl AppWindow {
             }).await;
             if let Some(body) = failure {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error"}}), window, cx);
+                    if this.person.notifications.launch_failure {
+                        this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":{"title":"Terminal failed to start", "body":body, "level":"error"}}), window, cx);
+                    }
                 });
             }
         }).detach();
@@ -5184,6 +5196,11 @@ impl AppWindow {
     // ---- mods on disk ----------------------------------------------------
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if crate::tray_linux::take_quit() {
+            cx.quit();
+            return;
+        }
         self.flush_documents(false, window, cx);
         let ready = Self::update_label();
         if ready != self.update_ready {

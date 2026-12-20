@@ -4541,14 +4541,16 @@ fn read_shm_render_image(
 ) -> Option<Arc<gpui::RenderImage>> {
     let started = std::time::Instant::now();
     let mut cache_hit = false;
-    let result = read_shm_render_image_inner(path, &mut cache_hit);
-    metrics.record_shm_surface_read(started.elapsed(), cache_hit);
+    let mut pixel_read_succeeded = false;
+    let result = read_shm_render_image_inner(path, &mut cache_hit, &mut pixel_read_succeeded);
+    metrics.record_shm_surface_read(started.elapsed(), cache_hit, pixel_read_succeeded);
     result
 }
 
 fn read_shm_render_image_inner(
     path: &str,
     cache_hit: &mut bool,
+    pixel_read_succeeded: &mut bool,
 ) -> Option<Arc<gpui::RenderImage>> {
     const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
     static CACHE: std::sync::OnceLock<
@@ -4608,6 +4610,7 @@ fn read_shm_render_image_inner(
     }
     let mut pixels = vec![0u8; expected];
     file.read_exact(&mut pixels).ok()?;
+    *pixel_read_succeeded = true;
     let image = crate::android_video::bgra_to_render_image(width, height, &pixels)?;
     if let Ok(mut guard) = cache.lock() {
         let is_new = !guard.0.contains_key(path);

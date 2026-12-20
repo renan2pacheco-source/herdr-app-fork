@@ -13,6 +13,7 @@ mod layout;
 mod layout_sync;
 mod links;
 mod model;
+mod notification_policy;
 mod mirror;
 mod mirror_sync;
 mod place;
@@ -35,6 +36,8 @@ mod sprites;
 mod telemetry;
 mod feedback;
 mod terminal;
+#[cfg(target_os = "linux")]
+mod tray_linux;
 mod update;
 mod update_notes;
 mod vt;
@@ -282,5 +285,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
                 .expect("cannot open the Herdr window");
+            #[cfg(target_os = "linux")]
+            tray_linux::startup();
             cx.activate(true);
 }

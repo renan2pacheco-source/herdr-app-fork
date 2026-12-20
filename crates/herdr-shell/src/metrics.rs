@@ -41,6 +41,9 @@
 
 use std::{cell::Cell, time::{Duration, Instant}};
 
+#[path = "shm_copy_count.rs"]
+mod shm_copy_count;
+
 /// A reading of the runtime's counters.
 ///
 /// Values are a snapshot taken at the moment
@@ -60,6 +63,7 @@ pub struct RuntimeMetrics {
     shm_surface_reads: u64,
     shm_surface_read_time: Duration,
     shm_surface_cache_hits: u64,
+    shm_surface_pixel_copies: u64,
 }
 
 impl RuntimeMetrics {
@@ -147,6 +151,11 @@ impl RuntimeMetrics {
         self.shm_surface_cache_hits
     }
 
+    /// Successful pixel-buffer copies made on `shmSurface` cache misses.
+    pub fn shm_surface_pixel_copies(&self) -> u64 {
+        self.shm_surface_pixel_copies
+    }
+
     pub fn mean_script_render(&self) -> Duration {
         mean(self.script_render_time, self.script_renders)
     }
@@ -232,6 +241,9 @@ impl RuntimeMetrics {
             shm_surface_cache_hits: self
                 .shm_surface_cache_hits
                 .saturating_sub(earlier.shm_surface_cache_hits),
+            shm_surface_pixel_copies: self
+                .shm_surface_pixel_copies
+                .saturating_sub(earlier.shm_surface_pixel_copies),
         }
     }
 }
@@ -262,6 +274,7 @@ pub(crate) struct Metrics {
     shm_surface_reads: Cell<u64>,
     shm_surface_read_nanos: Cell<u64>,
     shm_surface_cache_hits: Cell<u64>,
+    shm_surface_pixel_copies: Cell<u64>,
 }
 
 impl Metrics {
@@ -339,7 +352,12 @@ impl Metrics {
         counter.set(counter.get() + 1);
     }
 
-    pub(crate) fn record_shm_surface_read(&self, elapsed: Duration, cache_hit: bool) {
+    pub(crate) fn record_shm_surface_read(
+        &self,
+        elapsed: Duration,
+        cache_hit: bool,
+        pixel_read_succeeded: bool,
+    ) {
         self.shm_surface_reads
             .set(self.shm_surface_reads.get() + 1);
         self.shm_surface_read_nanos.set(
@@ -350,6 +368,10 @@ impl Metrics {
         if cache_hit {
             self.shm_surface_cache_hits
                 .set(self.shm_surface_cache_hits.get() + 1);
+        }
+        if shm_copy_count::should_count_pixel_copy(cache_hit, pixel_read_succeeded) {
+            self.shm_surface_pixel_copies
+                .set(self.shm_surface_pixel_copies.get() + 1);
         }
     }
 
@@ -367,6 +389,7 @@ impl Metrics {
             shm_surface_reads: self.shm_surface_reads.get(),
             shm_surface_read_time: Duration::from_nanos(self.shm_surface_read_nanos.get()),
             shm_surface_cache_hits: self.shm_surface_cache_hits.get(),
+            shm_surface_pixel_copies: self.shm_surface_pixel_copies.get(),
         }
     }
 }
@@ -382,13 +405,14 @@ mod shm_surface_tests {
     #[test]
     fn shm_surface_reads_accumulate_time_and_cache_hits() {
         let metrics = Metrics::default();
-        metrics.record_shm_surface_read(Duration::from_micros(20), true);
-        metrics.record_shm_surface_read(Duration::from_micros(30), false);
+        metrics.record_shm_surface_read(Duration::from_micros(20), true, false);
+        metrics.record_shm_surface_read(Duration::from_micros(30), false, true);
 
         let reading = metrics.read();
         assert_eq!(reading.shm_surface_reads(), 2);
         assert_eq!(reading.shm_surface_read_time(), Duration::from_micros(50));
         assert_eq!(reading.shm_surface_cache_hits(), 1);
+        assert_eq!(reading.shm_surface_pixel_copies(), 1);
         assert_eq!(reading.since(&RuntimeMetrics::default()).shm_surface_reads(), 2);
     }
 }

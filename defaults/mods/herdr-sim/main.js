@@ -10,8 +10,8 @@ function activeSpaceId() {
   return spaces().find((s) => s.active)?.id ?? "local";
 }
 
-function serialKey() {
-  return `panel.serial:${activeSpaceId()}`;
+function serialKey(spaceId = activeSpaceId()) {
+  return `panel.serial:${spaceId}`;
 }
 
 const ANDROID_KEY = {
@@ -39,8 +39,9 @@ function uiIcon(name, color, size = 14) {
 
 export default class HerdrSim extends View {
   init(_props, cx) {
-    this.serial = props()?.serial ?? shared(serialKey()) ?? "";
-    this.spaceKey = serialKey();
+    this.workspaceId = activeSpaceId();
+    this.spaceKey = serialKey(this.workspaceId);
+    this.serial = props()?.serial ?? shared(this.spaceKey) ?? "";
     this.devices = []; // [{ id, name, os, booted, avd }]
     this.picking = false;
     this.booting = new Set();
@@ -56,6 +57,8 @@ export default class HerdrSim extends View {
     this.aspect = 9 / 19.5;
     this.size = { width: 420, height: 820 };
     this.generation = 0;
+    this.selectionGeneration = 0;
+    this.deviceRefreshGeneration = 0;
     this.pointerDown = false;
     this.closed = false;
     this.screenFocus = cx.focus_handle();
@@ -65,21 +68,9 @@ export default class HerdrSim extends View {
 
     if (checking()) return;
     this.refreshDevices(true, cx);
-    // Reconecta quando o AVD boots depois de o mod ter sido iniciado.
+    // Retry explicit bindings; workspace switches never change this copy's device.
     this.retry = cx.timer.every(3000, (timerCx) => {
       if (this.closed || this.picking) return;
-      const key = serialKey();
-      if (key !== this.spaceKey) {
-        this.spaceKey = key;
-        const wanted = shared(key) ?? "";
-        if (wanted !== this.serial) {
-          this.stop(timerCx);
-          this.serial = wanted;
-          if (wanted) this.start(timerCx);
-        }
-        timerCx.notify();
-        return;
-      }
       if (this.status === "disconnected" && this.serial && !this.serial.startsWith("avd:")) {
         this.start(timerCx);
       } else if (this.status === "idle") {
@@ -166,21 +157,21 @@ export default class HerdrSim extends View {
   }
 
   refreshDevices(autoConnect, cx) {
+    const workspaceId = this.workspaceId;
+    const selectionGeneration = this.selectionGeneration;
+    const refreshGeneration = ++this.deviceRefreshGeneration;
     cx.spawn(async (cx) => {
       const list = await this.fetchDevices();
-      if (this.closed) return;
+      if (this.closed || workspaceId !== this.workspaceId
+        || selectionGeneration !== this.selectionGeneration
+        || refreshGeneration !== this.deviceRefreshGeneration) return;
       this.devices = list;
       if (this.serial.startsWith("avd:")) {
         const name = this.serial.slice(4);
         const booted = list.find((d) => d.booted && (d.avd === name || d.name === name));
-        if (booted) this.serial = booted.id;
-      }
-      if (!this.serial && list.length > 0) {
-        const firstBooted = list.find((d) => d.booted) ?? list[0];
-        this.serial = firstBooted.id;
-        if (autoConnect && firstBooted.booted) {
-          this.start(cx);
-          return;
+        if (booted) {
+          this.serial = booted.id;
+          setShared(this.spaceKey, this.serial);
         }
       } else if (autoConnect && this.serial && !this.serial.startsWith("avd:") && this.status === "idle") {
         this.start(cx);
@@ -197,8 +188,9 @@ export default class HerdrSim extends View {
   pickDevice(device, cx) {
     this.picking = false;
     if (!device) return;
+    this.selectionGeneration++;
     if (!device.booted && device.avd) {
-      this.bootAvd(device, cx);
+      this.bootAvd(device, cx, this.selectionGeneration);
       return;
     }
     if (this.serial === device.id && this.status === "ready") {
@@ -207,14 +199,15 @@ export default class HerdrSim extends View {
     }
     this.stop(cx);
     this.serial = device.id;
-    setShared(serialKey(), this.serial);
+    setShared(this.spaceKey, this.serial);
     this.start(cx);
   }
 
-  bootAvd(device, cx) {
+  bootAvd(device, cx, selectionGeneration = this.selectionGeneration) {
     if (!device?.avd || this.booting.has(device.id) || this.stopping.has(device.id)) return;
+    const workspaceId = this.workspaceId;
     this.serial = device.id;
-    setShared(serialKey(), this.serial);
+    setShared(this.spaceKey, this.serial);
     this.booting.add(device.id);
     this.error = null;
     cx.notify();
@@ -230,20 +223,21 @@ export default class HerdrSim extends View {
         const parsed = JSON.parse(res.stdout || "{}");
         const serial = parsed.serial;
         this.booting.delete(device.id);
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration || this.serial !== device.id) return;
         this.devices = await this.fetchDevices();
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration || this.serial !== device.id) return;
         if (serial) {
-          if (this.serial === device.id || this.serial.startsWith("avd:")) {
-            this.serial = serial;
-            setShared(serialKey(), this.serial);
-            this.start(cx);
-            return;
-          }
+          this.serial = serial;
+          setShared(this.spaceKey, this.serial);
+          this.start(cx);
+          return;
         }
       } catch (e) {
         this.booting.delete(device.id);
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration) return;
         this.error = `Falha ao iniciar AVD: ${String(e)}`;
       }
       cx.notify();
@@ -253,6 +247,7 @@ export default class HerdrSim extends View {
   start(cx) {
     const serial = this.serial.trim();
     if (!serial || serial.startsWith("avd:") || this.status === "starting" || this.stopping.has(serial)) return;
+    const workspaceId = this.workspaceId;
     const generation = ++this.generation;
     this.status = "starting";
     this.error = null;
@@ -260,22 +255,22 @@ export default class HerdrSim extends View {
     cx.spawn(async (cx) => {
       try {
         const session = startVideo(serial);
-        if (this.closed || generation !== this.generation) {
+        if (this.closed || workspaceId !== this.workspaceId || generation !== this.generation) {
           session.stop();
           return;
         }
         this.session = session;
         await session.ready();
-        if (this.closed || generation !== this.generation) return;
+        if (this.closed || workspaceId !== this.workspaceId || generation !== this.generation) return;
         this.status = "ready";
         this.metrics = session.metrics();
         if (this.metrics?.width && this.metrics?.height) {
           this.aspect = this.metrics.width / this.metrics.height;
         }
         cx.notify();
-        while (!this.closed && generation === this.generation && session.status === "ready") {
+        while (!this.closed && workspaceId === this.workspaceId && generation === this.generation && session.status === "ready") {
           const hasFrame = await session.waitFrame(250);
-          if (this.closed || generation !== this.generation) break;
+          if (this.closed || workspaceId !== this.workspaceId || generation !== this.generation) break;
           this.metrics = session.metrics();
           if (this.metrics?.width && this.metrics?.height) {
             this.aspect = this.metrics.width / this.metrics.height;
@@ -284,17 +279,17 @@ export default class HerdrSim extends View {
             cx.notify();
           }
         }
-        if (generation === this.generation && session.status !== "ready") {
+        if (workspaceId === this.workspaceId && generation === this.generation && session.status !== "ready") {
           this.status = session.status;
           this.error = session.status === "disconnected" ? "Stream Android desconectado." : null;
         }
       } catch (error) {
-        if (generation === this.generation) {
+        if (workspaceId === this.workspaceId && generation === this.generation) {
           this.status = "disconnected";
           this.error = String(error);
         }
       } finally {
-        if (generation === this.generation) {
+        if (workspaceId === this.workspaceId && generation === this.generation) {
           this.pointerDown = false;
           cx.notify();
         }
@@ -315,6 +310,8 @@ export default class HerdrSim extends View {
   shutdownAvd(cx) {
     const serial = this.serial.trim();
     if (!serial || !serial.startsWith("emulator-") || this.stopping.has(serial)) return;
+    const workspaceId = this.workspaceId;
+    const selectionGeneration = ++this.selectionGeneration;
     const avdName = this.targetDevice()?.avd ?? null;
     this.stop(cx);
     this.stopping.add(serial);
@@ -329,19 +326,21 @@ export default class HerdrSim extends View {
           throw new Error(res.stderr || res.stdout || `exit ${res.code}`);
         }
         this.stopping.delete(serial);
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration) return;
         this.devices = await this.fetchDevices();
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration) return;
         if (this.serial === serial) {
           const next = (avdName && this.devices.find((d) => !d.booted && d.avd === avdName))
-            || this.devices.find((d) => d.id === serial)
-            || this.devices[0];
+            || this.devices.find((d) => d.id === serial);
           this.serial = next ? next.id : "";
-          setShared(serialKey(), this.serial);
+          setShared(this.spaceKey, this.serial);
         }
       } catch (e) {
         this.stopping.delete(serial);
-        if (this.closed) return;
+        if (this.closed || workspaceId !== this.workspaceId
+          || selectionGeneration !== this.selectionGeneration) return;
         this.error = `Falha ao desligar AVD: ${String(e)}`;
       }
       cx.notify();
@@ -479,6 +478,8 @@ export default class HerdrSim extends View {
     this.closed = true;
     this.retry?.cancel();
     this.generation++;
+    this.selectionGeneration++;
+    this.deviceRefreshGeneration++;
     this.session?.stop();
     this.session = null;
   }

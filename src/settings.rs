@@ -370,6 +370,7 @@ pub struct Person {
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
     pub sounds: Sounds,
+    pub notifications: Notifications,
     /// The herdr-core to use, when it isn't where Herdr looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -486,6 +487,7 @@ impl Default for Person {
         Person {
             zoom: 1.0,
             sounds: Sounds::default(),
+            notifications: Notifications::default(),
             core: None,
             wsl: None,
             font: None,
@@ -558,6 +560,21 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
     pub sounds: Sounds,
+}
+
+/// Presentation preferences. A missing key preserves legacy notification behavior.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub needs_decision: bool,
+    pub finished: bool,
+    pub launch_failure: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self { needs_decision: true, finished: true, launch_failure: true }
+    }
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -1213,6 +1230,16 @@ mod tests {
         assert_eq!(Settings::compose(&person, &look, true).terminal_cell_width, 0.8);
         let person = Person { terminal_cell_width: 5.0, ..default };
         assert_eq!(Settings::compose(&person, &none, true).terminal_cell_width, 2.0);
+    }
+
+    #[test]
+    fn alert_preferences_keep_defaults_and_reload_independently() {
+        assert_eq!(parse_person("{}").unwrap().notifications, Notifications::default());
+        let p = parse_person(r#"{"notifications":{"needs_decision":false}}"#).unwrap();
+        let saved = serde_json::to_string(&p).unwrap();
+        assert_eq!(parse_person(&saved).unwrap().notifications, p.notifications);
+        assert!(!p.notifications.needs_decision);
+        assert!(p.notifications.finished && p.notifications.launch_failure);
     }
 
     #[test]

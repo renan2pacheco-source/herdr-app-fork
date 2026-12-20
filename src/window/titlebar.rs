@@ -209,6 +209,10 @@ impl AppWindow {
     pub(super) fn window_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         match name {
             "window.close" => {
+                #[cfg(target_os = "linux")]
+                if crate::tray_linux::try_hide() {
+                    return;
+                }
                 self.drain_documents(window, cx);
                 self.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
                 crate::place::save(window, cx);

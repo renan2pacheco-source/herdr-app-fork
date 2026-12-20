@@ -3,6 +3,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import { alertEnabled, toggleAlert } from "./alert-policy.js";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -1820,16 +1821,26 @@ export default class Settings extends View {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const file = (f) => (f ? f.split(/[\\/]/).pop() : "Herdr's sound");
-    return this.group(t, "Sounds", [
+    const alerts = [
+      ["needs_decision", "Agente precisa de decisão", "Aviso de agente bloqueado ou esperando sua ação."],
+      ["finished", "Agente terminou", "Aviso de fim de turno quando você não está olhando."],
+      ["launch_failure", "Falha ao iniciar", "Aviso de falha ao abrir um terminal."],
+    ];
+    const notifications = this.group(t, "Notificações", alerts.map(([key, label, hint]) =>
+      this.row(t, label, hint, this.toggle(t, `st-notification-${key}`,
+        alertEnabled(this.person, key), (_e, cx) => this.change(p => toggleAlert(p, key), cx)))),
+      "As mudanças são salvas na hora. Desligar um aviso não para sessões nem automações.");
+    const controls = this.group(t, "Sounds", [
       this.row(
           t,
           "Play sounds",
-          "When an agent needs you, and when one finishes while you're not looking. A note shows in the corner either way.",
+          "Play sound only for the agent notifications still enabled above.",
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
       ),
       this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))),
       this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done"))),
     ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3.");
+    return v_flex().gap(26).child(notifications).child(controls);
   }
 
   // Updates --------------------------------------------------------------

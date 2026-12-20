@@ -1,7 +1,39 @@
 import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
-import { shouldPollTabList, shouldRequestFrameCapture } from "./frame-polling.js";
+import { checking, exec, focused, nextCommand, panes, props, run, setShared, shared, spaces, theme, window } from "herdr";
+import {
+  canPollBrowser,
+  PendingRpcDrain,
+  withConsumerId,
+  shouldPollTabList,
+  frameCaptureParams,
+  shouldRequestFrameCapture,
+  shouldSyncActiveTab,
+  ViewportSyncQueue,
+} from "./frame-polling.js";
+import {
+  activeTabForProfile,
+  isProfileForSpace,
+  profileIdForSpace,
+  tabsForProfile,
+  workspaceResultIsCurrent,
+} from "./workspace.js";
+
+function activeSpaceId() {
+  return spaces().find((space) => space.active)?.id || "local";
+}
+
+function workspaceProfileName(spaceId) {
+  return `Herdr workspace ${spaceId}`;
+}
+
+function profileChoiceKey(spaceId) {
+  return `browser.profile:${spaceId}`;
+}
+
+function activeTabKey(spaceId, profileId) {
+  return `browser.active-tab:${spaceId}:${profileId}`;
+}
 
 function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
@@ -58,10 +90,19 @@ const VIEWPORT_PRESETS = [
 
 export default class HerdrBrowser extends View {
   init(_props, cx) {
+    this.workspaceId = activeSpaceId();
+    this.workspaceGeneration = 1;
+    this.workspaceProfileId = profileIdForSpace(this.workspaceId);
+    this.profileChoiceStorageKey = profileChoiceKey(this.workspaceId);
+    const savedProfileId = shared(this.profileChoiceStorageKey);
+    this.profileId = isProfileForSpace(savedProfileId, this.workspaceProfileId)
+      ? savedProfileId
+      : this.workspaceProfileId;
+    this.activeTabStorageKey = activeTabKey(this.workspaceId, this.profileId);
     this.tabs = [];
+    this.workspaceTabs = [];
     this.activeTabId = null;
-    this.profileId = "default";
-    this.profiles = [{ id: "default", name: "Padrão" }];
+    this.profiles = [];
     this.zoom = 1.0;
     this.appearance = "system";
     this.viewportLabel = "Desktop";
@@ -148,9 +189,49 @@ export default class HerdrBrowser extends View {
     this.moveInFlight = false;
     this.pendingMove = null;
     this.viewportRetry = new Map();
+    this.viewportSyncSeq = 0;
+    this.viewportQueue = new ViewportSyncQueue(
+      (request) => this.fastRpc(
+        "tab.viewport",
+        {
+          tab_id: request.tabId,
+          width: request.width,
+          height: request.height,
+          mobile: request.mobile,
+          scale: request.scale,
+        },
+        [
+          "viewport",
+          String(request.width),
+          String(request.height),
+          "--scale",
+          String(request.scale),
+          ...(request.mobile ? ["--mobile"] : []),
+          "--tab",
+          request.tabId,
+        ],
+      ),
+      (request, updated, error) => this.finishViewportSync(request, updated, error),
+      (request) => !this.closed && (
+        !request.automatic
+        || (
+          !this.customViewport
+          && request.tabId === this.activeTabId
+          && !this.activeTab()?.mobile
+        )
+      ),
+    );
     this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
+    this.consumerId = null;
+    this.lastConsumerRenewAt = 0;
+    this.rpcDrain = new PendingRpcDrain();
+    this.focusGen = 0;
+    this.desiredFocus = null;
+    this.pendingFocusIntent = null;
+    this.syncedFocus = null;
+    this.focusFlushRunning = false;
 
     const initialUrl = props()?.url || "https://www.google.com";
     this.pollTick = 0;
@@ -169,6 +250,9 @@ export default class HerdrBrowser extends View {
         const cmd = await nextCommand().catch(() => null);
         if (!cmd || this.closed) break;
         if (cmd === "focus") {
+          if (activeSpaceId() !== this.workspaceId) continue;
+          const workspaceId = this.workspaceId;
+          const workspaceGeneration = this.workspaceGeneration;
           const myPaneId = props()?.pane;
           const me = (panes?.() || []).find((p) => (myPaneId ? p.pane === myPaneId : p.mod === "herdr-browser"));
           if (me) {
@@ -177,13 +261,14 @@ export default class HerdrBrowser extends View {
           }
           this.viewportFocus.focus();
           const list = await this.fastRpc("tab.list", {}, ["tabs"]).catch(() => null);
-          if (Array.isArray(list)) {
-            this.tabs = list;
-            const serverActive = list.find((t) => t.active)?.id;
-            if (serverActive) {
-              this.activeTabId = serverActive;
-              this.lastServerActiveId = serverActive;
-            }
+          if (Array.isArray(list)
+            && this.isCurrentWorkspace(workspaceId, workspaceGeneration)
+            && activeSpaceId() === workspaceId) {
+            this.workspaceTabs = list.filter((tab) => this.profiles.some((profile) => profile.id === tab.profile_id));
+            this.tabs = tabsForProfile(this.workspaceTabs, this.profileId);
+            this.activeTabId = activeTabForProfile(this.tabs, this.profileId, shared(this.activeTabStorageKey));
+            this.lastServerActiveId = this.tabs.find((tab) => tab.active)?.id || this.lastServerActiveId;
+            if (this.activeTabId) setShared(this.activeTabStorageKey, this.activeTabId);
             this.syncUrlFromActive(cx, true);
           }
           cx.notify();
@@ -217,20 +302,36 @@ export default class HerdrBrowser extends View {
   }
 
   async fastRpc(method, params, cliFallbackArgs) {
-    if (typeof globalThis.__herdrBrowserRpc === "function") {
-      try {
-        return await globalThis.__herdrBrowserRpc(method, params || {});
-      } catch (err) {
-        const msg = String(err && err.message ? err.message : err);
-        if (!msg.includes("daemon_not_running") || !cliFallbackArgs) {
-          throw err;
+    if (this.closed && method !== "consumer.release") {
+      throw new Error("browser pane is closed");
+    }
+    if (!this.consumerId && method !== "consumer.acquire" && method !== "consumer.release") {
+      throw new Error("browser consumer lease is missing");
+    }
+    const boundParams = method === "consumer.acquire" || method === "consumer.release"
+      ? (params || {})
+      : withConsumerId(params || {}, this.consumerId);
+    const cliFallbackAllowed = !method.startsWith("consumer.") && method !== "tab.focus";
+    const tracked = method !== "consumer.acquire" && method !== "consumer.release";
+    const endRpc = tracked ? this.rpcDrain.begin() : null;
+    try {
+      if (typeof globalThis.__herdrBrowserRpc === "function") {
+        try {
+          return await globalThis.__herdrBrowserRpc(method, boundParams);
+        } catch (err) {
+          const msg = String(err && err.message ? err.message : err);
+          if (!msg.includes("daemon_not_running") || !cliFallbackArgs || !cliFallbackAllowed) {
+            throw err;
+          }
         }
       }
+      if (!cliFallbackArgs || !cliFallbackAllowed) {
+        throw new Error("daemon_not_running");
+      }
+      return await this.rpc(cliFallbackArgs);
+    } finally {
+      endRpc?.();
     }
-    if (!cliFallbackArgs) {
-      throw new Error("daemon_not_running");
-    }
-    return this.rpc(cliFallbackArgs);
   }
 
   enqueueInput(fn) {
@@ -340,52 +441,123 @@ export default class HerdrBrowser extends View {
   }
 
   boot(initialUrl, cx) {
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     cx.spawn(async (cx) => {
       try {
+        const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+        this.consumerId = lease?.consumer_id || null;
+        if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
+        if (this.closed) {
+          if (this.consumerId) await this.fastRpc("consumer.release", { consumer_id: this.consumerId }, ["consumer", "release", this.consumerId]).catch(() => {});
+          this.consumerId = null;
+          return;
+        }
         const [cfg, profs, list] = await Promise.all([
           this.fastRpc("settings.get", {}, ["settings"]).catch(() => null),
           this.fastRpc("profile.list", {}, ["profile", "list"]).catch(() => null),
           this.fastRpc("tab.list", {}, ["tabs"]),
         ]);
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         if (cfg) {
           this.settings = cfg;
           this.appearance = cfg.appearance || "system";
           this.homeInput.set_value(cfg.home_page || "https://www.google.com");
         }
-        if (Array.isArray(profs) && profs.length > 0) {
-          this.profiles = profs;
+        const knownProfiles = Array.isArray(profs) ? profs : [];
+        const baseProfile = knownProfiles.find((profile) => profile.id === this.workspaceProfileId);
+        const ownerName = workspaceProfileName(workspaceId);
+        if (baseProfile && baseProfile.name !== ownerName) {
+          throw new Error("ID de perfil do workspace já pertence a outro perfil; falha fechada para evitar compartilhar cookies.");
         }
-        if (Array.isArray(list) && list.length > 0) {
-          this.tabs = list;
-          this.activeTabId = list.find((t) => t.active)?.id || list[list.length - 1].id;
-          this.lastServerActiveId = this.activeTabId;
+        if (!baseProfile) {
+          await this.fastRpc(
+            "profile.create",
+            { id: this.workspaceProfileId, name: ownerName },
+            ["profile", "create", this.workspaceProfileId, ownerName],
+          );
+          if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
+        }
+        const prefix = `${ownerName} / `;
+        const ownProfiles = knownProfiles.filter((profile) => isProfileForSpace(profile.id, this.workspaceProfileId));
+        if (ownProfiles.some((profile) => profile.id !== this.workspaceProfileId && !profile.name.startsWith(prefix))) {
+          throw new Error("Perfil de workspace incompatível; falha fechada para não abrir dados de outro perfil.");
+        }
+        if (!ownProfiles.some((profile) => profile.id === this.workspaceProfileId)) {
+          ownProfiles.unshift({ id: this.workspaceProfileId, name: ownerName });
+        }
+        this.profiles = ownProfiles;
+        if (!ownProfiles.some((profile) => profile.id === this.profileId)) {
+          this.profileId = this.workspaceProfileId;
+          setShared(this.profileChoiceStorageKey, this.profileId);
+        }
+        this.activeTabStorageKey = activeTabKey(workspaceId, this.profileId);
+        this.workspaceTabs = Array.isArray(list)
+          ? list.filter((tab) => this.profiles.some((profile) => profile.id === tab.profile_id))
+          : [];
+        this.tabs = tabsForProfile(this.workspaceTabs, this.profileId);
+        this.activeTabId = activeTabForProfile(this.tabs, this.profileId, shared(this.activeTabStorageKey));
+        this.lastServerActiveId = this.tabs.find((tab) => tab.active)?.id || null;
+        if (this.activeTabId) {
+          setShared(this.activeTabStorageKey, this.activeTabId);
         } else {
+          if (this.closed) return;
           const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
           const tab = await this.fastRpc(
             "tab.create",
             { url: normalizeBrowserUrl(startUrl), profile_id: this.profileId, show: false },
             ["open", startUrl, "--profile", this.profileId],
           );
-          if (tab) {
+          if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
+          if (tab?.profile_id === this.profileId) {
             this.tabs = [tab];
+            this.workspaceTabs = [...this.workspaceTabs, tab];
             this.activeTabId = tab.id;
             this.lastServerActiveId = tab.id;
+            setShared(this.activeTabStorageKey, tab.id);
           }
         }
         this.syncUrlFromActive(cx, true);
         this.syncViewportToPane(this.viewSize);
       } catch (err) {
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.error = `Erro ao iniciar herdr-browser: ${String(err)}`;
       }
       cx.notify();
     });
   }
 
+  isCurrentWorkspace(workspaceId, generation) {
+    return !this.closed && workspaceResultIsCurrent(
+      workspaceId,
+      generation,
+      this.workspaceId,
+      this.workspaceGeneration,
+    );
+  }
+
   startPolling(cx) {
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     cx.timer.every(16, (cx) => {
-      if (this.closed) return;
-      if (window()?.visible === false) return;
+      if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration) ||
+          !canPollBrowser({ closed: this.closed, hasConsumer: Boolean(this.consumerId) })) return;
       this.pollTick++;
+      if (this.consumerId && Date.now() - this.lastConsumerRenewAt >= 500) {
+        this.lastConsumerRenewAt = Date.now();
+        const consumerId = this.consumerId;
+        this.fastRpc("consumer.renew", { consumer_id: consumerId }, ["consumer", "renew", consumerId])
+          .then((result) => {
+            if (!result?.renewed && this.consumerId === consumerId) {
+              this.consumerId = null;
+              this.error = "Lease do navegador expirou; reabra o painel para reconectar.";
+              cx.notify();
+            }
+          })
+          .catch(() => {});
+      }
+      this.syncFocusState(this.activeTab(), this.currentMosaicPane());
+      if (window()?.visible === false || activeSpaceId() !== workspaceId) return;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
       const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
@@ -419,11 +591,15 @@ export default class HerdrBrowser extends View {
           if (checkTabs) {
             const list = await this.fastRpc(
               "tab.list",
-              { capture_demand: frameCaptureVisible },
+              frameCaptureParams({ frameCaptureVisible, active }),
               ["tabs"],
             );
+            if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
             if (Array.isArray(list)) {
-              const selected = list.find((t) => t.id === this.activeTabId) || list.find((t) => t.active) || list[0];
+              this.workspaceTabs = list.filter((tab) => this.profiles.some((profile) => profile.id === tab.profile_id));
+              const ownTabs = tabsForProfile(this.workspaceTabs, this.profileId);
+              const nextActiveId = activeTabForProfile(ownTabs, this.profileId, shared(this.activeTabStorageKey));
+              const selected = ownTabs.find((tab) => tab.id === nextActiveId) || null;
               if (selected?.frame_seq > 0 && selected.frame_seq !== this.lastFrameSeq) {
                 this.lastFrameSeq = selected.frame_seq;
                 this.lastFrameAt = Date.now();
@@ -433,27 +609,35 @@ export default class HerdrBrowser extends View {
                 : "";
               if (nextFrameSig !== this.lastFrameSig) {
                 this.lastFrameSig = nextFrameSig;
-                const localSelected = this.tabs.find((t) => t.id === selected?.id);
+                const localSelected = ownTabs.find((t) => t.id === selected?.id);
                 if (localSelected) localSelected.frame_seq = selected.frame_seq;
                 cx.notify();
               }
-              const metaSig = list.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`).join(";");
+              const metaSig = ownTabs.map((t) => `${t.id}|${t.url}|${t.title}|${t.is_loading}|${t.can_go_back}|${t.can_go_forward}|${t.active}|${t.width}x${t.height}|${t.scale}|${t.zoom}`).join(";");
               if (metaSig !== this.lastTabsSig) {
                 this.lastTabsSig = metaSig;
-                this.tabs = list;
-                const serverActive = list.find((t) => t.active)?.id || null;
-                const tabChanged = Boolean(serverActive && serverActive !== this.lastServerActiveId);
+                this.tabs = ownTabs;
+                const serverActive = ownTabs.find((tab) => tab.active)?.id || null;
+                const tabChanged = Boolean(nextActiveId && nextActiveId !== this.activeTabId);
                 if (tabChanged) {
-                  this.lastServerActiveId = serverActive;
-                  this.activeTabId = serverActive;
-                  if (this.selectMenu && this.selectMenu.tab_id !== serverActive) {
+                  this.lastServerActiveId = serverActive || this.lastServerActiveId;
+                  this.activeTabId = nextActiveId;
+                  setShared(this.activeTabStorageKey, nextActiveId);
+                  if (this.selectMenu && this.selectMenu.tab_id !== nextActiveId) {
                     this.selectMenu = null;
                   }
-                  if (this.pendingDialog && this.pendingDialog.tab_id !== serverActive) {
+                  if (this.pendingDialog && this.pendingDialog.tab_id !== nextActiveId) {
                     this.pendingDialog = null;
                   }
-                } else if (this.activeTabId && !list.some((t) => t.id === this.activeTabId)) {
-                  this.activeTabId = serverActive || list[list.length - 1]?.id || null;
+                  if (shouldSyncActiveTab({
+                    tabChanged,
+                    customViewport: this.customViewport,
+                    tab: ownTabs.find((t) => t.id === nextActiveId),
+                  })) {
+                    this.syncViewportToPane(this.viewSize);
+                  }
+                } else if (this.activeTabId && !ownTabs.some((tab) => tab.id === this.activeTabId)) {
+                  this.activeTabId = nextActiveId;
                 }
                 this.syncUrlFromActive(cx, tabChanged);
                 cx.notify();
@@ -462,6 +646,7 @@ export default class HerdrBrowser extends View {
           }
           if (checkEvents) {
             const ev = await this.fastRpc("page.poll_events", {}, ["events"]).catch(() => null);
+            if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration) || activeSpaceId() !== workspaceId) return;
             const tab = this.activeTab();
             const pending = ev?.passwords?.find((p) =>
               p.tab_id === tab?.id && !this.ignoredPasswordEvents.has(`${p.tab_id}:${p.submitted_at}`)
@@ -478,8 +663,9 @@ export default class HerdrBrowser extends View {
               this.pendingPassword = null;
               cx.notify();
             }
-            if (ev?.picks?.length > 0) {
-              const pick = ev.picks[ev.picks.length - 1];
+            const picks = ev?.picks?.filter((pick) => pick.tab_id === tab?.id) || [];
+            if (picks.length > 0) {
+              const pick = picks[picks.length - 1];
               this.pickingElement = false;
               if (pick.cancelled) {
                 this.statusMsg = "Captura cancelada";
@@ -537,21 +723,26 @@ export default class HerdrBrowser extends View {
   }
 
   activateTab(tabId, cx) {
+    if (!tabsForProfile(this.tabs, this.profileId).some((tab) => tab.id === tabId)) return;
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     const previousServerId = this.lastServerActiveId;
     const seq = ++this.activateSeq;
     this.activeTabId = tabId;
+    setShared(this.activeTabStorageKey, tabId);
     this.lastViewportSync = "";
     this.viewportRetry.clear();
     cx.spawn(async (cx) => {
       try {
         await this.fastRpc("tab.activate", { tab_id: tabId }, ["switch", tabId]);
-        if (seq !== this.activateSeq) return;
+        if (seq !== this.activateSeq || !this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.lastServerActiveId = tabId;
         this.error = null;
       } catch (err) {
-        if (seq !== this.activateSeq) return;
+        if (seq !== this.activateSeq || !this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.activeTabId = previousServerId;
         this.lastServerActiveId = previousServerId;
+        setShared(this.activeTabStorageKey, previousServerId);
         this.error = String(err);
         this.syncUrlFromActive(cx, true);
       }
@@ -576,6 +767,8 @@ export default class HerdrBrowser extends View {
     const tab = this.activeTab();
     const target = (url || "").trim();
     if (!target) return;
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     this.error = null;
     cx.spawn(async (cx) => {
       try {
@@ -585,9 +778,13 @@ export default class HerdrBrowser extends View {
             { url: normalizeBrowserUrl(target), profile_id: this.profileId, show: false },
             ["open", target, "--profile", this.profileId],
           );
+          if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
           if (created) {
+            if (created.profile_id !== this.profileId) return;
             this.tabs.push(created);
+            this.workspaceTabs.push(created);
             this.activeTabId = created.id;
+            setShared(this.activeTabStorageKey, created.id);
           }
         } else {
           await this.fastRpc(
@@ -595,8 +792,10 @@ export default class HerdrBrowser extends View {
             { tab_id: tab.id, url: normalizeBrowserUrl(target) },
             ["goto", target, "--tab", tab.id],
           );
+          if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         }
       } catch (err) {
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.error = String(err);
       }
       cx.notify();
@@ -604,6 +803,8 @@ export default class HerdrBrowser extends View {
   }
 
   newTab(cx) {
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     cx.spawn(async (cx) => {
       try {
         const startUrl = this.settings.home_page || "https://www.google.com";
@@ -612,15 +813,20 @@ export default class HerdrBrowser extends View {
           { url: normalizeBrowserUrl(startUrl), profile_id: this.profileId, show: false },
           ["open", startUrl, "--profile", this.profileId],
         );
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         if (created) {
+          if (created.profile_id !== this.profileId) return;
           this.tabs.push(created);
+          this.workspaceTabs.push(created);
           this.activeTabId = created.id;
           this.lastServerActiveId = created.id;
+          setShared(this.activeTabStorageKey, created.id);
           this.urlEditing = false;
           this.syncUrlFromActive(cx, true);
           this.syncViewportToPane(this.viewSize);
         }
       } catch (err) {
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.error = String(err);
       }
       cx.notify();
@@ -628,13 +834,19 @@ export default class HerdrBrowser extends View {
   }
 
   closeTab(tabId, cx) {
+    if (!tabsForProfile(this.tabs, this.profileId).some((tab) => tab.id === tabId)) return;
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     cx.spawn(async (cx) => {
       await this.fastRpc("tab.close", { tab_id: tabId }, ["close", tabId]).catch(() => {});
+      if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
       this.tabs = this.tabs.filter((t) => t.id !== tabId);
+      this.workspaceTabs = this.workspaceTabs.filter((t) => t.id !== tabId);
       if (this.activeTabId === tabId) {
         const nextId = this.tabs[this.tabs.length - 1]?.id || null;
         this.activeTabId = nextId;
         this.lastServerActiveId = nextId;
+        setShared(this.activeTabStorageKey, nextId);
         this.urlEditing = false;
         this.syncUrlFromActive(cx, true);
       }
@@ -658,17 +870,18 @@ export default class HerdrBrowser extends View {
         } else if (cmd === "viewport") {
           const scaleIdx = extraArgs.indexOf("--scale");
           const scale = scaleIdx >= 0 ? (Number(extraArgs[scaleIdx + 1]) || (this.hidpi ? 2.0 : 1.0)) : (this.hidpi ? 2.0 : 1.0);
-          await this.fastRpc(
-            "tab.viewport",
-            {
-              tab_id: tab.id,
-              width: Number(extraArgs[0]) || 1280,
-              height: Number(extraArgs[1]) || 800,
-              mobile: extraArgs.includes("--mobile"),
-              scale,
-            },
-            cliArgs,
-          );
+          this.lastViewportSync = "";
+          this.viewportRetry.clear();
+          this.viewportQueue.enqueue({
+            key: `manual:${tab.id}:${Date.now()}:${Math.random()}`,
+            tabId: tab.id,
+            width: Number(extraArgs[0]) || 1280,
+            height: Number(extraArgs[1]) || 800,
+            mobile: extraArgs.includes("--mobile"),
+            scale,
+            automatic: false,
+            syncSeq: ++this.viewportSyncSeq,
+          });
         } else {
           await this.rpc(cliArgs);
         }
@@ -714,7 +927,7 @@ export default class HerdrBrowser extends View {
   syncViewportToPane(size) {
     if (this.customViewport || this.closed) return;
     const tab = this.activeTab();
-    if (!tab) return;
+    if (!tab || tab.mobile) return;
     const w = Math.max(320, Math.round(size.width));
     const h = Math.max(240, Math.round(size.height));
     const scale = this.hidpi ? 2.0 : 1.0;
@@ -729,22 +942,41 @@ export default class HerdrBrowser extends View {
     if (attempts >= 2) return;
     this.viewportRetry.set(key, attempts + 1);
     this.lastViewportSync = key;
-    this.fastRpc(
-      "tab.viewport",
-      { tab_id: tab.id, width: w, height: h, mobile: false, scale },
-      ["viewport", String(w), String(h), "--scale", String(scale), "--tab", tab.id],
-    ).then((updated) => {
-      this.viewportRetry.delete(key);
-      if (updated && updated.id === tab.id) {
-        tab.width = updated.width || w;
-        tab.height = updated.height || h;
-        if (updated.phys_width) tab.phys_width = updated.phys_width;
-        if (updated.phys_height) tab.phys_height = updated.phys_height;
-        tab.scale = updated.scale || scale;
+    const request = {
+      key,
+      tabId: tab.id,
+      width: w,
+      height: h,
+      scale,
+      syncSeq: ++this.viewportSyncSeq,
+    };
+    request.automatic = true;
+    request.mobile = false;
+    this.viewportQueue.enqueue(request);
+  }
+
+  finishViewportSync(request, updated, error) {
+    if (error) {
+      if (this.lastViewportSync === request.key) this.lastViewportSync = "";
+      this.error = String(error);
+    } else {
+      this.viewportRetry.delete(request.key);
+    }
+    if (
+      updated
+      && request.syncSeq === this.viewportSyncSeq
+      && this.activeTabId === request.tabId
+      && updated.id === request.tabId
+    ) {
+      const currentTab = this.tabs.find((item) => item.id === request.tabId);
+      if (currentTab) {
+        currentTab.width = updated.width || request.width;
+        currentTab.height = updated.height || request.height;
+        if (updated.phys_width) currentTab.phys_width = updated.phys_width;
+        if (updated.phys_height) currentTab.phys_height = updated.phys_height;
+        currentTab.scale = updated.scale || request.scale;
       }
-    }).catch(() => {
-      if (this.lastViewportSync === key) this.lastViewportSync = "";
-    });
+    }
   }
 
   selectOption(opt, cx) {
@@ -979,11 +1211,23 @@ export default class HerdrBrowser extends View {
   }
 
   loadProfiles(cx) {
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
     cx.spawn(async (cx) => {
       try {
         const list = await this.rpc(["profile", "list"]);
-        if (Array.isArray(list) && list.length > 0) this.profiles = list;
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
+        if (Array.isArray(list)) {
+          const ownerName = workspaceProfileName(workspaceId);
+          const prefix = `${ownerName} / `;
+          if (list.some((profile) => isProfileForSpace(profile.id, this.workspaceProfileId)
+            && (profile.id === this.workspaceProfileId ? profile.name !== ownerName : !profile.name.startsWith(prefix)))) {
+            throw new Error("Perfil de workspace incompatível; falha fechada para não misturar dados.");
+          }
+          this.profiles = list.filter((profile) => isProfileForSpace(profile.id, this.workspaceProfileId));
+        }
       } catch (err) {
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.error = String(err);
       }
       cx.notify();
@@ -991,7 +1235,17 @@ export default class HerdrBrowser extends View {
   }
 
   switchProfile(profileId, cx) {
+    if (!isProfileForSpace(profileId, this.workspaceProfileId)
+      || !this.profiles.some((profile) => profile.id === profileId)) return;
+    this.historySeq++;
+    this.historyItems = [];
+    this.pendingPassword = this.pendingDialog = this.selectMenu = null;
     this.profileId = profileId;
+    this.profileChoiceStorageKey = profileChoiceKey(this.workspaceId);
+    this.activeTabStorageKey = activeTabKey(this.workspaceId, profileId);
+    setShared(this.profileChoiceStorageKey, profileId);
+    this.tabs = tabsForProfile(this.workspaceTabs, profileId);
+    this.activeTabId = activeTabForProfile(this.tabs, profileId, shared(this.activeTabStorageKey));
     this.modal = null;
     const existing = this.tabs.find((t) => t.profile_id === profileId);
     if (existing) {
@@ -1006,16 +1260,32 @@ export default class HerdrBrowser extends View {
   createProfile(cx) {
     const name = this.profileName.value().trim();
     if (!name) return;
-    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `p-${Date.now()}`;
+    const suffix = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `p-${Date.now()}`;
+    const id = `${this.workspaceProfileId}-${suffix.slice(0, 64 - this.workspaceProfileId.length - 1)}`;
+    if (this.profiles.some((profile) => profile.id === id)) {
+      this.error = `O perfil "${name}" já existe neste workspace`;
+      cx.notify();
+      return;
+    }
+    const workspaceId = this.workspaceId;
+    const workspaceGeneration = this.workspaceGeneration;
+    const profileDisplayName = `${workspaceProfileName(workspaceId)} / ${name}`;
     cx.spawn(async (cx) => {
       try {
-        await this.rpc(["profile", "create", id, name]);
+        await this.rpc(["profile", "create", id, profileDisplayName]);
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         const list = await this.rpc(["profile", "list"]).catch(() => null);
-        if (Array.isArray(list) && list.length > 0) this.profiles = list;
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
+        if (Array.isArray(list)) {
+          this.profiles = list.filter((profile) => isProfileForSpace(profile.id, this.workspaceProfileId));
+        } else {
+          this.profiles.push({ id, name: profileDisplayName });
+        }
         this.profileName.set_value("");
         this.switchProfile(id, cx);
         this.statusMsg = `Perfil "${name}" criado`;
       } catch (err) {
+        if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration)) return;
         this.error = String(err);
       }
       cx.notify();
@@ -1090,9 +1360,11 @@ export default class HerdrBrowser extends View {
   }
 
   clearHistory(cx) {
+    const profile = this.profileId;
     cx.spawn(async (cx) => {
       try {
-        await this.rpc(["history", "--profile", this.profileId, "--clear"]);
+        await this.rpc(["history", "--profile", profile, "--clear"]);
+        if (this.closed || profile !== this.profileId) return;
         this.historyItems = [];
         this.statusMsg = "Histórico limpo";
       } catch (err) {
@@ -1334,8 +1606,130 @@ export default class HerdrBrowser extends View {
     }
   }
 
+  syncFocusState(tab = this.activeTab(), myPane = this.currentMosaicPane()) {
+    if (checking?.() || this.closed || !this.consumerId) return;
+    const win = typeof window === "function" ? window() : null;
+    const isWinActive = Boolean(win && win.active === true && win.visible !== false);
+    const isPaneFocused = !myPane || focused?.()?.pane === myPane.pane;
+    const isViewportFocused = Boolean(this.viewportFocus?.is_focused?.());
+    const targetTabId = tab?.id || null;
+    const shouldFocus = Boolean(
+      targetTabId
+      && isWinActive
+      && activeSpaceId() === this.workspaceId
+      && isPaneFocused
+      && isViewportFocused,
+    );
+
+    const nextIntent = targetTabId
+      ? { tabId: targetTabId, consumerId: this.consumerId, focused: shouldFocus }
+      : null;
+    const prevDesired = this.desiredFocus;
+    const effectiveDesired = this.pendingFocusIntent || prevDesired;
+    const sameIntent = Boolean(
+      effectiveDesired
+      && nextIntent
+      && effectiveDesired.tabId === nextIntent.tabId
+      && effectiveDesired.consumerId === nextIntent.consumerId
+      && effectiveDesired.focused === nextIntent.focused,
+    );
+    if (!sameIntent) {
+      if (this.pendingFocusIntent) {
+        this.pendingFocusIntent = nextIntent
+          ? { ...nextIntent, generation: ++this.focusGen }
+          : null;
+      } else if (prevDesired?.focused && (!nextIntent || !nextIntent.focused || prevDesired.tabId !== nextIntent.tabId || prevDesired.consumerId !== nextIntent.consumerId)) {
+        this.desiredFocus = {
+          tabId: prevDesired.tabId,
+          consumerId: prevDesired.consumerId,
+          focused: false,
+          generation: ++this.focusGen,
+        };
+        this.pendingFocusIntent = nextIntent
+          ? { ...nextIntent, generation: ++this.focusGen }
+          : null;
+      } else {
+        this.desiredFocus = nextIntent
+          ? { ...nextIntent, generation: ++this.focusGen }
+          : null;
+      }
+      this.flushFocusSync();
+    }
+  }
+
+  flushFocusSync() {
+    if (this.focusFlushRunning) return;
+    this.focusFlushRunning = true;
+    this.enqueueInput(async () => {
+      try {
+        while (!this.closed && this.consumerId && this.desiredFocus) {
+          const target = this.desiredFocus;
+          const synced = this.syncedFocus;
+          if (
+            synced
+            && synced.tabId === target.tabId
+            && synced.consumerId === target.consumerId
+            && synced.focused === target.focused
+            && synced.generation >= target.generation
+          ) {
+            break;
+          }
+          if (!target.focused && (!synced || !synced.focused || synced.tabId !== target.tabId)) {
+            this.syncedFocus = target;
+            if (this.desiredFocus === target && this.pendingFocusIntent) {
+              this.desiredFocus = this.pendingFocusIntent;
+              this.pendingFocusIntent = null;
+            }
+            continue;
+          }
+          try {
+            await this.fastRpc("tab.focus", {
+              tab_id: target.tabId,
+              focused: target.focused,
+              generation: target.generation,
+            });
+            if (!this.closed && this.consumerId === target.consumerId) {
+              this.syncedFocus = target;
+              if (this.desiredFocus === target && !target.focused && this.pendingFocusIntent) {
+                this.desiredFocus = this.pendingFocusIntent;
+                this.pendingFocusIntent = null;
+              }
+            }
+          } catch {
+            this.syncedFocus = null;
+            this.pendingFocusIntent = null;
+            break;
+          }
+        }
+      } finally {
+        this.focusFlushRunning = false;
+      }
+    });
+  }
+
   async close() {
+    const activeFocus = this.desiredFocus?.focused ? this.desiredFocus : (this.syncedFocus?.focused ? this.syncedFocus : null);
+    this.desiredFocus = null;
+    this.pendingFocusIntent = null;
+    let finalBlur = Promise.resolve();
+    if (activeFocus?.tabId && this.consumerId) {
+      const gen = ++this.focusGen;
+      this.syncedFocus = null;
+      finalBlur = this.fastRpc("tab.focus", { tab_id: activeFocus.tabId, focused: false, generation: gen }).catch(() => {});
+    }
     this.closed = true;
+    this.workspaceGeneration++;
+    this.activateSeq++;
+    this.viewportSyncSeq++;
+    this.historySeq++;
+    await finalBlur;
+    await this.rpcDrain.wait();
+    const consumerId = this.consumerId;
+    this.consumerId = null;
+    if (consumerId) {
+      await this.fastRpc("consumer.release", { consumer_id: consumerId }, ["consumer", "release", consumerId]).catch(() => {});
+    }
+
   }
 
   iconBtn(id, icon, tooltip, onClick, t, active = false, disabled = false) {
@@ -1366,6 +1760,7 @@ export default class HerdrBrowser extends View {
     const tab = this.activeTab();
     const currentProfile = this.profiles.find((p) => p.id === this.profileId)?.name || "Padrão";
     const myPane = this.currentMosaicPane();
+    this.syncFocusState(tab, myPane);
 
     return v_flex().id("browser-root").size_full().min_h(0).bg(t.surface).text_color(t.foreground).relative()
       .on_key_down((event, cx) => { this.handleGlobalKey(event, cx); })
@@ -1512,6 +1907,7 @@ export default class HerdrBrowser extends View {
             return;
           }
           this.viewportFocus.focus();
+          cx?.notify?.();
           if (this.drawMode && event.local_position) {
             this.activeStroke = [event.local_position];
             this.strokes.push(this.activeStroke);

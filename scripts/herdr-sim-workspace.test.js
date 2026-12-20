@@ -1,0 +1,141 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
+
+const source = readFileSync(join(import.meta.dir, "../defaults/mods/herdr-sim/main.js"), "utf8")
+  .replace(/^import .*;\n/gm, "")
+  .replace("export default class HerdrSim extends View", "class HerdrSim extends View");
+
+function makeSim(initialSpace = "A") {
+  let spaces = [{ id: initialSpace, active: true }];
+  const bindings = new Map([
+    ["panel.serial:A", "serial-A"],
+  ]);
+  let poll;
+  let pollMs;
+  const spawned = [];
+  const View = class {};
+  const InputState = { new: () => ({ on() {} }) };
+  const noop = () => {};
+  const HerdrSim = new Function(
+    "View", "div", "svg", "videoSurface", "Button", "h_flex", "Input", "InputState", "v_flex",
+    "appHome", "checking", "exec", "props", "readTextFile", "setShared", "shared", "spaces", "theme", "writeTextFile", "startVideo",
+    `${source}\nreturn HerdrSim;`,
+  )(
+    View, noop, noop, noop, noop, noop, noop, InputState, noop,
+    noop, () => false, noop, () => null, noop, (key, value) => bindings.set(key, value),
+    (key) => bindings.get(key), () => spaces, noop, noop, noop,
+  );
+  const cx = {
+    focus_handle: () => ({}),
+    spawn: (task) => spawned.push(task),
+    notify: noop,
+    timer: { every(ms, callback) { pollMs = ms; poll = callback; return { cancel: noop }; } },
+  };
+  const sim = new HerdrSim();
+  sim.init({}, cx);
+  sim.start = noop;
+  sim.stop = noop;
+  return {
+    sim,
+    poll: () => poll(cx),
+    pollMs: () => pollMs,
+    spawned,
+    activate(id) { spaces = [{ id, active: true }]; },
+  };
+}
+
+describe("herdr-sim workspace switch contract", () => {
+  test("A→B→A hides B without rebinding or restarting A's preserved session", () => {
+    const { sim, activate, poll } = makeSim();
+    expect(sim.serial).toBe("serial-A");
+    const frame = { frameId: 19 };
+    const session = { frame: () => frame };
+    sim.session = session;
+    sim.status = "ready";
+    let starts = 0;
+    let stops = 0;
+    sim.start = () => starts++;
+    sim.stop = () => stops++;
+
+    activate("B");
+    expect(sim.workspaceId).toBe("A");
+    expect(sim.serial).toBe("serial-A");
+    poll();
+    expect(sim.workspaceId).toBe("A");
+    expect(sim.spaceKey).toBe("panel.serial:A");
+    expect(sim.serial).toBe("serial-A");
+    expect(sim.session).toBe(session);
+    expect(sim.session.frame()).toBe(frame);
+    expect(starts).toBe(0);
+    expect(stops).toBe(0);
+
+    activate("A");
+    expect(sim.workspaceId).toBe("A");
+    expect(sim.spaceKey).toBe("panel.serial:A");
+    expect(sim.serial).toBe("serial-A");
+    expect(sim.session).toBe(session);
+    expect(sim.session.frame()).toBe(frame);
+    expect(starts).toBe(0);
+    expect(stops).toBe(0);
+  });
+
+  test("unbound workspace stays empty even when inventory has booted devices", async () => {
+    const { sim, spawned } = makeSim();
+    sim.serial = "";
+    sim.start = () => { throw new Error("must not auto-connect an unbound workspace"); };
+    sim.fetchDevices = async () => [{ id: "emulator-5554", booted: true }];
+    spawned.length = 0;
+    sim.refreshDevices(true, {
+      spawn(task) { spawned.push(task); },
+      notify() {},
+    });
+    await spawned.shift()({ notify() {} });
+    expect(sim.serial).toBe("");
+  });
+
+  test("a stale inventory response cannot overwrite the latest device refresh", async () => {
+    const { sim, spawned } = makeSim();
+    let resolveOld;
+    let resolveNew;
+    sim.serial = "";
+    sim.fetchDevices = () => new Promise((resolve) => {
+      if (!resolveOld) resolveOld = resolve;
+      else resolveNew = resolve;
+    });
+    const cx = { spawn(task) { spawned.push(task); }, notify() {} };
+    spawned.length = 0;
+    sim.refreshDevices(false, cx);
+    sim.refreshDevices(false, cx);
+    const oldTask = spawned.shift()(cx);
+    const newTask = spawned.shift()(cx);
+    const newest = [{ id: "serial-B", booted: true }];
+    resolveNew(newest);
+    await newTask;
+    resolveOld([{ id: "serial-A", booted: true }]);
+    await oldTask;
+    expect(sim.devices).toEqual(newest);
+    expect(sim.serial).toBe("");
+  });
+
+  test("a late boot result cannot replace a newer explicit AVD binding", async () => {
+    const { sim, spawned } = makeSim();
+    let resolveBoot;
+    sim.runAndroidCli = () => new Promise((resolve) => { resolveBoot = resolve; });
+    sim.fetchDevices = async () => [{ id: "emulator-old", booted: true }];
+    let starts = 0;
+    sim.start = () => starts++;
+    const cx = { spawn(task) { spawned.push(task); }, notify() {} };
+    spawned.length = 0;
+    sim.bootAvd({ id: "avd:Old", avd: "Old", booted: false }, cx);
+    const bootTask = spawned.shift()(cx);
+
+    sim.selectionGeneration++;
+    sim.serial = "avd:New";
+    resolveBoot({ code: 0, stdout: JSON.stringify({ serial: "emulator-old" }) });
+    await bootTask;
+
+    expect(sim.serial).toBe("avd:New");
+    expect(starts).toBe(0);
+  });
+});
