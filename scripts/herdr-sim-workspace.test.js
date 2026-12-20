@@ -17,10 +17,10 @@ function makeSim(initialSpace = "A") {
   const View = class {};
   const InputState = { new: () => ({ on() {} }) };
   const noop = () => {};
-  const HerdrSim = new Function(
+  const { HerdrSim, fitOrcaPhoneFrame } = new Function(
     "View", "div", "svg", "videoSurface", "Button", "h_flex", "Input", "InputState", "v_flex",
     "appHome", "checking", "exec", "props", "readTextFile", "setShared", "shared", "spaces", "theme", "writeTextFile", "startVideo",
-    `${source}\nreturn HerdrSim;`,
+    `${source}\nreturn { HerdrSim, fitOrcaPhoneFrame };`,
   )(
     View, noop, noop, noop, noop, noop, noop, InputState, noop,
     noop, () => false, noop, () => null, noop, (key, value) => bindings.set(key, value),
@@ -38,6 +38,7 @@ function makeSim(initialSpace = "A") {
   sim.stop = noop;
   return {
     sim,
+    fitOrcaPhoneFrame,
     poll: () => poll(cx),
     pollMs: () => pollMs,
     spawned,
@@ -138,4 +139,33 @@ describe("herdr-sim workspace switch contract", () => {
     expect(sim.serial).toBe("avd:New");
     expect(starts).toBe(0);
   });
+});
+
+describe("herdr-sim phone frame", () => {
+  for (const [width, height] of [[1080, 2340], [2340, 1080]]) {
+    test(`${width}×${height} keeps aspect and maps touches within the screen`, () => {
+      const { sim, fitOrcaPhoneFrame } = makeSim();
+      sim.metrics = { width, height };
+      const touches = [];
+      sim.session = { touch: async (...args) => { touches.push(args); } };
+      for (const [paneW, paneH] of [[320, 900], [1200, 480]]) {
+        const frame = fitOrcaPhoneFrame(paneW, paneH, width / height);
+        const { screenWidth: w, screenHeight: h } = frame;
+        expect(frame.frameWidth).toBeLessThanOrEqual(paneW);
+        expect(frame.frameHeight).toBeLessThanOrEqual(paneH);
+        expect(Math.max(frame.frameWidth - paneW, frame.frameHeight - paneH)).toBeCloseTo(-0.5);
+        expect(w / h).toBeCloseTo(width / height, 8);
+        const send = (action, x, y) => sim.sendTouch({ local_position: { x, y } }, action, w, h);
+        send("down", -2, 0);
+        send("down", w / 4, h / 2);
+        send("move", w + 2, -2);
+        send("up", w, h);
+        expect(touches.splice(0)).toEqual([
+          ["down", width / 4, height / 2],
+          ["move", width - 1, 0],
+          ["up", width - 1, height - 1],
+        ]);
+      }
+    });
+  }
 });

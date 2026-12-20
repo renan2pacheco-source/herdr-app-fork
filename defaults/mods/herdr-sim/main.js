@@ -37,6 +37,46 @@ function uiIcon(name, color, size = 14) {
   return svg(`icons/ui/${name}.svg`).size(size).text_color(color);
 }
 
+function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  if (!(paneWidth > 0 && paneHeight > 0 && aspectRatio > 0)) return null;
+
+  let screenWidth = paneWidth;
+  let screenHeight = paneHeight;
+  let bezel = 7;
+  let outset = 3;
+  for (let i = 0; i < 4; i++) {
+    const shortSide = Math.min(screenWidth, screenHeight);
+    bezel = clamp(shortSide * 0.021, 7, 15);
+    outset = clamp(shortSide * 0.012, 3, 7);
+    const maxWidth = paneWidth - 2 * bezel - 2 * outset - 0.5;
+    const maxHeight = paneHeight - 2 * bezel - 0.5;
+    if (maxWidth <= 0 || maxHeight <= 0) return null;
+    screenHeight = Math.min(maxHeight, maxWidth / aspectRatio);
+    screenWidth = screenHeight * aspectRatio;
+  }
+
+  const shortSide = Math.min(screenWidth, screenHeight);
+  const outerRadius = clamp(shortSide * 0.135, 44, 92);
+  const innerRadius = clamp(outerRadius - bezel, 34, 82);
+  const sideButtonThickness = clamp(shortSide * 0.01, 3, 6);
+  const shellWidth = screenWidth + 2 * bezel;
+  const shellHeight = screenHeight + 2 * bezel;
+  return {
+    screenWidth,
+    screenHeight,
+    bezel,
+    outset,
+    outerRadius,
+    innerRadius,
+    sideButtonThickness,
+    shellWidth,
+    shellHeight,
+    frameWidth: shellWidth + 2 * outset,
+    frameHeight: shellHeight
+  };
+}
+
 export default class HerdrSim extends View {
   init(_props, cx) {
     this.workspaceId = activeSpaceId();
@@ -586,25 +626,12 @@ export default class HerdrSim extends View {
     const note = this.note();
 
     const availableH = Math.max(180, Math.floor((this.size.height - HEADER - 3 * PAD - (this.showTextBar ? 46 : 0) - (this.showMetrics ? 44 : 0)) * 0.96));
-    let screenH = availableH;
-    let screenW = Math.round(screenH * this.aspect);
-    let bezel = 9;
-    let outset = 3;
-    for (let i = 0; i < 4; i++) {
-      const shortSide = Math.min(screenW, screenH);
-      bezel = Math.round(Math.max(8, Math.min(12, shortSide * 0.028)));
-      outset = Math.round(Math.max(3, Math.min(5, shortSide * 0.011)));
-      const maxH = availableH - 2 * bezel;
-      const maxW = Math.max(120, this.size.width - 2 * PAD - 2 * bezel - 2 * outset);
-      screenH = Math.round(Math.max(120, Math.min(maxH, maxW / this.aspect)));
-      screenW = Math.round(screenH * this.aspect);
-    }
-    const shortSide = Math.min(screenW, screenH);
-    const sideButtonThickness = Math.max(3, Math.min(5, Math.round(shortSide * 0.01)));
-    const shellWidth = screenW + bezel * 2;
-    const shellHeight = screenH + bezel * 2;
-    const innerRadius = Math.round(Math.max(18, Math.min(30, shortSide * 0.075)));
-    const outerRadius = innerRadius + bezel;
+    const frameLayout = fitOrcaPhoneFrame(this.size.width - 2 * PAD, availableH, this.aspect);
+    if (!frameLayout) return v_flex().size_full().bg(t.background);
+    const {
+      screenWidth: screenW, screenHeight: screenH, bezel, outset,
+      sideButtonThickness, shellWidth, shellHeight, innerRadius, outerRadius
+    } = frameLayout;
     const screenRadius = innerRadius;
     const buttonInset = outset - sideButtonThickness;
     const actionHeight = Math.max(18, Math.min(34, shellHeight * 0.04));
