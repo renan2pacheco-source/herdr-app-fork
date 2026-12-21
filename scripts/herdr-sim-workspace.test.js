@@ -145,9 +145,10 @@ describe("herdr-sim phone frame", () => {
   test("keeps the compact Orca bezel and scales the chassis on larger panes", () => {
     const { fitOrcaPhoneFrame } = makeSim();
     const compact = fitOrcaPhoneFrame(320, 680, 9 / 16);
-    const large = fitOrcaPhoneFrame(920, 1700, 9 / 16);
+    const large = fitOrcaPhoneFrame(760, 1360, 1080 / 1920);
 
     expect(compact.bezel).toBeCloseTo(Math.max(7, Math.min(Math.min(compact.screenWidth, compact.screenHeight) * 0.021, 15)));
+    expect(large.bezel).toBeGreaterThanOrEqual(28);
     expect(large.bezel / Math.min(large.screenWidth, large.screenHeight))
       .toBeGreaterThan(compact.bezel / Math.min(compact.screenWidth, compact.screenHeight));
     expect(large.outerRadius).toBeGreaterThan(compact.outerRadius);

@@ -50,7 +50,7 @@ function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
     // Keep the compact Orca-like bezel on small panes; larger previews need
     // a little more chassis width to read as a phone rather than a screen rim.
     const largePane = clamp((shortSide - 420) / 580, 0, 1);
-    bezel = clamp(shortSide * (0.021 + largePane * 0.007), 7, 24);
+    bezel = clamp(shortSide * (0.021 + largePane * 0.05), 7, 36);
     outset = clamp(shortSide * 0.012, 3, 7);
     const maxWidth = paneWidth - 2 * bezel - 2 * outset - 0.5;
     const maxHeight = paneHeight - 2 * bezel - 0.5;
@@ -61,9 +61,9 @@ function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
 
   const shortSide = Math.min(screenWidth, screenHeight);
   const largePane = clamp((shortSide - 420) / 580, 0, 1);
-  const outerRadius = clamp(shortSide * (0.135 + largePane * 0.012), 44, 104);
+  const outerRadius = clamp(shortSide * (0.135 + largePane * 0.025), 44, 112);
   const innerRadius = clamp(outerRadius - bezel, 34, 82);
-  const sideButtonThickness = clamp(shortSide * 0.01, 3, 7);
+  const sideButtonThickness = clamp(shortSide * 0.01, 3, 8);
   const shellWidth = screenWidth + 2 * bezel;
   const shellHeight = screenHeight + 2 * bezel;
   return {
