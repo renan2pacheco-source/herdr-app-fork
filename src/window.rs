@@ -6795,7 +6795,9 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
 fn resume_space_agent(key: Option<&str>) -> Option<Vec<String>> {
     match key? {
         "claude" | "claude-code" => Some(vec!["claude".into(), "--continue".into()]),
-        "codex" => Some(vec!["codex".into(), "resume".into(), "--last".into()]),
+        // A generic "last" session is not tied to this pane. Resume Codex only
+        // when a trustworthy explicit session ID is available (not provided here).
+        "codex" => None,
         "opencode" => Some(vec!["opencode".into(), "--continue".into()]),
         "cursor" | "cursor-agent" => Some(vec!["cursor-agent".into(), "--continue".into()]),
         "command-code" | "commandcode" => Some(vec!["commandcode".into(), "--continue".into()]),
@@ -7115,7 +7117,6 @@ mod tests {
             let cases: &[(&str, &[&str])] = &[
                 ("claude", &["claude", "--continue"]),
                 ("claude-code", &["claude", "--continue"]),
-                ("codex", &["codex", "resume", "--last"]),
                 ("opencode", &["opencode", "--continue"]),
                 ("cursor", &["cursor-agent", "--continue"]),
                 ("cursor-agent", &["cursor-agent", "--continue"]),
@@ -7134,6 +7135,7 @@ mod tests {
                 );
             }
             assert_eq!(super::resume_space_agent(Some("zsh")), None);
+            assert_eq!(super::resume_space_agent(Some("codex")), None);
             assert_eq!(super::resume_space_agent(None), None);
         }
     #[test]

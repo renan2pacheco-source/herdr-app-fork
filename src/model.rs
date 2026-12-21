@@ -368,7 +368,11 @@ impl Model {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| space.folder.clone());
-                let argv = info.and_then(|i| i.get("argv")).cloned().unwrap_or_else(|| json!([]));
+                let argv = info
+                    .and_then(|i| i.get("argv"))
+                    .filter(|argv| Self::safe_recovery_argv(argv))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
                 let name = node.title.clone();
                 panes.push(json!({
                     "space": space.id,
@@ -394,6 +398,21 @@ impl Model {
             "error": null,
             "recovered": true
         }))
+    }
+
+    /// Reject Codex's ambiguous `resume --last` persisted by older versions.
+    /// A pane may resume only from a concrete session ID; other agents retain
+    /// their existing argv behavior.
+    fn safe_recovery_argv(argv: &Value) -> bool {
+        let Some(args) = argv.as_array() else { return false };
+        if args.first().and_then(Value::as_str) != Some("codex") {
+            return true;
+        }
+        args.len() == 3
+            && args[1].as_str() == Some("resume")
+            && args[2]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && !id.starts_with('-'))
     }
 
     /// The tab holding a node (pane, container).
@@ -970,6 +989,32 @@ mod tests {
         m.space_mut("s").unwrap().set_sleep_state(state);
         assert!(m.pane_sleep_managed("p"));
         assert!(m.space("s").unwrap().sleeping());
+    }
+
+    #[test]
+    fn cold_recovery_does_not_resume_codex_last_and_leaves_live_bash_alone() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "codex", "p", "codex-term"));
+        m.add_tab("s", Tab::new("bt", "bash", "bp", "bash-term"));
+        assert!(m.update_relaunch("p", "/work/project", Some(&[
+            "codex".into(), "resume".into(), "--last".into()
+        ])));
+        assert!(m.update_relaunch("bp", "/work", Some(&[])));
+
+        let state = m.recovery_sleep_state("s", &["p".into()]).unwrap();
+        assert_eq!(state["panes"][0]["pane"], json!("p"));
+        assert_eq!(state["panes"][0]["tab"], json!("t"));
+        assert_eq!(state["panes"][0]["argv"], json!([]));
+        assert_eq!(state["panes"].as_array().unwrap().len(), 1);
+        assert_eq!(m.tab("bt").unwrap().root.panes()[0].id, "bp");
+        assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["bp"]["argv"], json!([]));
+
+        // A concrete Codex session remains resumable; only the ambiguous alias is rejected.
+        assert!(m.update_relaunch("p", "/work/project", Some(&[
+            "codex".into(), "resume".into(), "session-123".into()
+        ])));
+        let state = m.recovery_sleep_state("s", &["p".into()]).unwrap();
+        assert_eq!(state["panes"][0]["argv"], json!(["codex", "resume", "session-123"]));
     }
 
     #[test]
