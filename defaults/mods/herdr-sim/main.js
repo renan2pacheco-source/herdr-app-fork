@@ -47,7 +47,10 @@ function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
   let outset = 3;
   for (let i = 0; i < 4; i++) {
     const shortSide = Math.min(screenWidth, screenHeight);
-    bezel = clamp(shortSide * 0.021, 7, 15);
+    // Keep the compact Orca-like bezel on small panes; larger previews need
+    // a little more chassis width to read as a phone rather than a screen rim.
+    const largePane = clamp((shortSide - 420) / 580, 0, 1);
+    bezel = clamp(shortSide * (0.021 + largePane * 0.007), 7, 24);
     outset = clamp(shortSide * 0.012, 3, 7);
     const maxWidth = paneWidth - 2 * bezel - 2 * outset - 0.5;
     const maxHeight = paneHeight - 2 * bezel - 0.5;
@@ -57,9 +60,10 @@ function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
   }
 
   const shortSide = Math.min(screenWidth, screenHeight);
-  const outerRadius = clamp(shortSide * 0.135, 44, 92);
+  const largePane = clamp((shortSide - 420) / 580, 0, 1);
+  const outerRadius = clamp(shortSide * (0.135 + largePane * 0.012), 44, 104);
   const innerRadius = clamp(outerRadius - bezel, 34, 82);
-  const sideButtonThickness = clamp(shortSide * 0.01, 3, 6);
+  const sideButtonThickness = clamp(shortSide * 0.01, 3, 7);
   const shellWidth = screenWidth + 2 * bezel;
   const shellHeight = screenHeight + 2 * bezel;
   return {
@@ -634,6 +638,7 @@ export default class HerdrSim extends View {
     } = frameLayout;
     const screenRadius = innerRadius;
     const buttonInset = outset - sideButtonThickness;
+    const edgeInset = Math.max(1, Math.min(2, bezel * 0.12));
     const actionHeight = Math.max(18, Math.min(34, shellHeight * 0.04));
     const volumeHeight = Math.max(34, Math.min(64, shellHeight * 0.08));
     const powerHeight = Math.max(42, Math.min(76, shellHeight * 0.095));
@@ -668,9 +673,11 @@ export default class HerdrSim extends View {
 
     const phone = div().id("phone-frame").relative().w(shellWidth + 2 * outset).h(shellHeight)
       .child(div().absolute().left(outset).top(0).w(shellWidth).h(shellHeight)
-        .rounded(outerRadius).border_1().border_color("#2e2e34").bg("#141416").shadow_lg()
-        .child(div().absolute().left(bezel - 1).top(bezel - 1).w(screenW).h(screenH)
-          .rounded(innerRadius).overflow_hidden().bg("#000000").child(screen)))
+        .rounded(outerRadius).border_1().border_color("#2e2e34").bg("#101012").shadow_lg()
+        .child(div().absolute().left(edgeInset).top(edgeInset).w(shellWidth - 2 * edgeInset).h(shellHeight - 2 * edgeInset)
+          .rounded(Math.max(1, outerRadius - edgeInset)).bg("#171719")
+          .child(div().absolute().left(bezel - edgeInset - 1).top(bezel - edgeInset - 1).w(screenW).h(screenH)
+            .rounded(innerRadius).overflow_hidden().bg("#000000").child(screen))))
       .child(div().absolute().left(buttonInset).top(shellHeight * 0.16).w(sideButtonThickness)
         .h(actionHeight).rounded_l_sm().bg("#000000"))
       .child(div().absolute().left(buttonInset).top(shellHeight * 0.24).w(sideButtonThickness)
