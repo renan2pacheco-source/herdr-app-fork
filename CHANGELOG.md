@@ -1,5 +1,10 @@
 # Herdr changelog
 
+## [0.1.22] - 2026-12-22
+
+### Fixed
+- The Tarefas sidebar no longer shows Automações; the terminal remains available.
+
 ## [0.1.20] - 2026-12-03
 
 ### Fixed

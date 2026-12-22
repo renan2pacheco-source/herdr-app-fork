@@ -957,6 +957,11 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+- `notifications`: `{ "needs_decision": true, "finished": true,
+  "launch_failure": true }`. Each boolean controls whether Herdr sends an alert
+  when an agent needs a decision, finishes while you aren't looking, or fails
+  to launch. All default to `true`; setting one to `false` suppresses that
+  alert. `sounds.enabled` separately controls attention sounds.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
