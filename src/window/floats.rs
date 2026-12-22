@@ -201,7 +201,7 @@ impl AppWindow {
                     .border_1()
                     .border_color(c(if drag.is_some() { "accent" } else { "border" }))
                     .rounded(settings::z(12.0))
-                    .shadow_lg()
+                    .shadow_sm()
             })
             .when_some(cut.zip(natural), |b, (c, n)| {
                 b.w(c.width + border * 2.0).h(n.height + pad * 2.0 + border * 2.0).overflow_hidden()
@@ -226,7 +226,7 @@ impl AppWindow {
             let size = bounds.get(&slot).map(|b| b.size).unwrap_or_default();
             let x = d.pointer.x - ob.origin.x - size.width * d.grab.0;
             let y = d.pointer.y - ob.origin.y - size.height * d.grab.1;
-            return div().absolute().inset_0().child(outer.absolute().left(x).top(y).opacity(0.92)).into_any_element();
+            return div().absolute().inset_0().child(outer.absolute().left(x).top(y)).into_any_element();
         }
         let mut layer = div().absolute().inset_0().p(settings::z(MARGIN)).flex();
         layer = if f.edge.vertical() { layer.flex_row() } else { layer.flex_col() };
