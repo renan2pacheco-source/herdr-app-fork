@@ -2,7 +2,7 @@ import {View,div,svg} from 'gpui-kit';
 import {v_flex,h_flex} from 'gpui-base';
 import {layout,run,theme} from 'herdr';
 import {navItems,transition,find} from './routes.mjs';
-export default class AutomationNav extends View {
+export default class TaskNav extends View {
   render() {
     const t=theme(), root=layout();
     const compact=(find(root,'sidebar')?.size?.px??Infinity)<160;

@@ -1,6 +1,5 @@
 export const navItems = [
   {id:'task-board', label:'Tarefas', icon:'file-text'},
-  {id:'automation-page', label:'Automações', icon:'clock'},
 ];
 export function find(node,id) {
   if(node?.id===id) return node;

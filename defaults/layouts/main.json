@@ -280,10 +280,10 @@
           ]
         },
         {
-          "id": "automation-nav",
+          "id": "task-nav",
           "type": "block",
           "size": { "px": 62 },
-          "content": { "mod": "automation-nav" }
+          "content": { "mod": "task-nav" }
         },
         {
           "id": "sidebar-footer",
@@ -459,8 +459,7 @@
                 }
               ]
             },
-            { "id": "task-board", "type": "block", "content": { "mod": "orchestrate" } },
-            { "id": "automation-page", "type": "block", "content": { "mod": "automation-page" } }
+            { "id": "task-board", "type": "block", "content": { "mod": "orchestrate" } }
           ]
         },
         {
