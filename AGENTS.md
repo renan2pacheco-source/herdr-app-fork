@@ -1,5 +1,21 @@
 # Herdr app
 
+## Fluxo de entrega do Renan — ler antes de começar
+
+1. **Uma entrega, um responsável.** Registre projeto, ref/checkout real, artefato esperado (APK, binário ou mudança no servidor), teste que libera, destino e como voltar atrás. Só paralelize frentes sem arquivos compartilhados. Um agente integra e publica; quem está ativo não recebe a mesma tarefa outra vez.
+2. **Prepare o ambiente antes de delegar.** Confira Git e situação da árvore, pasta gravável, versões do runtime, lockfile/cache, espaço, CLI, destino do simulador e permissões necessárias. Prepare entradas e dependências na cópia isolada; não reinicie somente para trocar de modelo. Se o comando é autorizado, peça a menor permissão de uma vez para o comando exato. Prefira leitura nativa a sequências shell longas. Não mude permissões globais, não desative sandbox, não reutilize credenciais de produção em QA.
+3. **Não faça fila de “vou investigar”.** Faça a menor mudança que fecha a entrega. Se uma tentativa falhar, capture o erro exato e tente uma alternativa concreta; se ambas falharem, passe o comando, diretório, diff e bloqueio ao coordenador. Não reenvie a mesma tarefa com a mesma configuração. O coordenador pode executar a etapa pontual autorizada no ambiente certo. Se acesso, quota ou modelo bloquear, use a rota alternativa já autorizada, sem custo adicional nem trabalho duplicado.
+4. **Teste o que muda a decisão.** Rode primeiro o teste focal que demonstra o problema e a correção, e depois um smoke pelo ponto que o usuário usa. Aproveite evidência da mesma revisão/configuração/artefato; não repita bateria por troca de agente. Preserve os checks obrigatórios do canal real. Separe fixture, teste isolado, teste pelo fluxo real, artefato construído, instalado e publicado.
+5. **Uma build pesada por máquina.** Use um lock compartilhado/coordenado; demais frentes podem preparar código e evidências. Guarde o primeiro APK/binário válido, versão/código, hash e assinatura pública; não reconstrua só para verificar a mesma coisa.
+6. **Autorizar, verificar, entregar.** Com publicação/instalação já autorizada e escopo, destino, backup/reversão e checks essenciais conferidos, siga direto; não peça novo aval só para repetir a mesma ação. Envie artefato antes de manifesto, verifique o destino final e confirme o que mudou. Se falta uma funcionalidade, entregue separadamente só o lote independente que passou, sem chamá-lo de versão completa.
+7. **Um recibo curto por etapa.** Anote o que mudou, SHA, teste com saída, se instalou/publicou de fato e o próximo passo com erro/comando, se houver. “Agente rodando” não é resultado. Comunique APK aberto, versão publicada, validação de uso real ou bloqueio que exige ação.
+
+### Herdr Desktop — lote local, navegador e retomada
+
+- Compare o comportamento novo com a referência Orca; não leve Electron ou mudanças do upstream para dentro do fork inadvertidamente. Não aguarde aval do upstream para editar o fork autorizado. Não publique release/tag em bucket ou canal do upstream.
+- Para instalar, use binário e módulos validados juntos, salve o launcher/configuração anteriores e verifique se o app aberto realmente carregou a build. “Instalado para a próxima abertura” não é “rodando agora”. Não reinicie o PC, Core ou sessões reais durante bancada. Não reative Automações.
+- Vídeo só conta entregue quando o clique normal dentro do painel faz conteúdo, relógio e quadros avançarem; RPC sintética é diagnóstico. Retomada só é comprovada com o fluxo de recuperação apropriado, identidade certa e sem duplicata; teste de reserva em memória não prova retomada após reiniciar. Preserve arquivos e sessões do usuário.
+
 The Herdr 2 desktop app (`herdr-app`): a native GPUI client of
 [herdr-core](https://github.com/herdrdev/herdr-core). Can (`ogulcancelik`)
 maintains it.
