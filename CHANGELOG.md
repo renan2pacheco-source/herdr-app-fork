@@ -1,5 +1,10 @@
 # Herdr changelog
 
+## [0.1.23] - 2026-12-22
+
+### Fixed
+- Git branch symbols display correctly in terminals, and scrolling output redraws only the lines that changed.
+
 ## [0.1.22] - 2026-12-22
 
 ### Fixed
