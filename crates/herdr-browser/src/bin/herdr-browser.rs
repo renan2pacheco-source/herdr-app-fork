@@ -1659,9 +1659,11 @@ fn dispatch_rpc(
         "tab.focus" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             let focused = p.get("focused").and_then(|v| v.as_bool()).unwrap_or(true);
+            let consumer_id = p.get("consumer_id").and_then(|v| v.as_str()).unwrap_or("");
             if focused {
                 let _ = engine.activate_tab(tab_id)?;
             }
+            update_tab_focus_state(tab_id, consumer_id, focused);
             Ok(json!({ "ok": true, "tab_id": tab_id, "focused": focused }))
         }
         "tab.close" => {
@@ -2614,43 +2616,140 @@ mod tests {
 
     #[test]
     fn consumer_lease_lifecycle_acquire_renew_release() {
-        let id = acquire_consumer_lease();
+        let now = std::time::Instant::now();
+        let mut state = ConsumerLeaseState::default();
+        let id = state.acquire(now);
         assert!(id.starts_with("consumer-"));
-        assert!(renew_consumer_lease(&id));
-        assert!(release_consumer_lease(&id));
-        assert!(!renew_consumer_lease(&id));
-        assert!(!release_consumer_lease(&id));
+        assert!(state.renew(&id, now + std::time::Duration::from_secs(5)));
+        // Expired lease is pruned and renew returns false.
+        assert!(!state.renew(&id, now + std::time::Duration::from_secs(25)));
+        assert!(!state.release(&id, now + std::time::Duration::from_secs(25)));
+
+        let id2 = state.acquire(now);
+        assert!(state.release(&id2, now));
+        assert!(!state.renew(&id2, now));
+
+        // Tab focus state tracks focus=true and clears on focus=false.
+        let mut focus = std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
+        set_tab_focus(&mut focus, "tab-1", "c1", true);
+        assert!(focus.get("tab-1").is_some_and(|s| s.contains("c1")));
+        set_tab_focus(&mut focus, "tab-1", "c1", false);
+        assert!(!focus.contains_key("tab-1"));
     }
 }
 
-fn consumer_leases() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static LEASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+const CONSUMER_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_CONSUMER_LEASES: usize = 64;
+
+#[derive(Default)]
+struct ConsumerLeaseState {
+    leases: std::collections::HashMap<String, std::time::Instant>,
+    next_id: u64,
+}
+
+impl ConsumerLeaseState {
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.leases
+            .retain(|_, last| now.saturating_duration_since(*last) <= CONSUMER_LEASE_TTL);
+    }
+
+    fn acquire(&mut self, now: std::time::Instant) -> String {
+        self.prune_expired(now);
+        while self.leases.len() >= MAX_CONSUMER_LEASES {
+            if let Some(oldest) = self
+                .leases
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.leases.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = format!("consumer-{}", self.next_id);
+        self.leases.insert(id.clone(), now);
+        id
+    }
+
+    fn renew(&mut self, id: &str, now: std::time::Instant) -> bool {
+        self.prune_expired(now);
+        if let Some(ts) = self.leases.get_mut(id) {
+            *ts = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&mut self, id: &str, now: std::time::Instant) -> bool {
+        self.prune_expired(now);
+        self.leases.remove(id).is_some()
+    }
+}
+
+fn consumer_leases() -> &'static std::sync::Mutex<ConsumerLeaseState> {
+    static LEASES: std::sync::OnceLock<std::sync::Mutex<ConsumerLeaseState>> =
         std::sync::OnceLock::new();
-    LEASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    LEASES.get_or_init(|| std::sync::Mutex::new(ConsumerLeaseState::default()))
+}
+
+fn tab_focus_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>> {
+    static FOCUS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    > = std::sync::OnceLock::new();
+    FOCUS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn set_tab_focus(
+    map: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+    tab_id: &str,
+    consumer_id: &str,
+    focused: bool,
+) {
+    let key = if consumer_id.is_empty() { "_" } else { consumer_id };
+    if focused {
+        map.entry(tab_id.to_owned()).or_default().insert(key.to_owned());
+    } else if let Some(set) = map.get_mut(tab_id) {
+        set.remove(key);
+        if set.is_empty() {
+            map.remove(tab_id);
+        }
+    }
+}
+
+fn update_tab_focus_state(tab_id: &str, consumer_id: &str, focused: bool) {
+    if let Ok(mut map) = tab_focus_map().lock() {
+        set_tab_focus(&mut map, tab_id, consumer_id, focused);
+    }
 }
 
 fn acquire_consumer_lease() -> String {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = format!(
-        "consumer-{}",
-        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    if let Ok(mut set) = consumer_leases().lock() {
-        set.insert(id.clone());
-    }
-    id
+    consumer_leases()
+        .lock()
+        .map(|mut s| s.acquire(std::time::Instant::now()))
+        .unwrap_or_else(|_| "consumer-fallback".to_owned())
 }
 
 fn renew_consumer_lease(id: &str) -> bool {
     consumer_leases()
         .lock()
-        .is_ok_and(|set| set.contains(id))
+        .is_ok_and(|mut s| s.renew(id, std::time::Instant::now()))
 }
 
 fn release_consumer_lease(id: &str) -> bool {
-    consumer_leases()
+    let removed = consumer_leases()
         .lock()
-        .is_ok_and(|mut set| set.remove(id))
+        .is_ok_and(|mut s| s.release(id, std::time::Instant::now()));
+    if !id.is_empty() && let Ok(mut map) = tab_focus_map().lock() {
+        map.retain(|_, set| {
+            set.remove(id);
+            !set.is_empty()
+        });
+    }
+    removed
 }
 
 fn reported_missing_extensions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {

@@ -425,7 +425,14 @@ export default class HerdrBrowser extends View {
     cx.spawn(async (cx) => {
       try {
         if (!this.consumerId) {
-          const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+          let lease;
+          try {
+            lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+          } catch (err) {
+            if (!String(err?.message || err).includes("daemon_not_running") || this.closed) throw err;
+            await this.rpc(["tabs"]);
+            lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+          }
           this.consumerId = lease?.consumer_id || null;
           if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
           if (this.closed) {
