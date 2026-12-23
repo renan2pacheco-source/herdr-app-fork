@@ -1096,6 +1096,33 @@ impl AppWindow {
         cx.notify();
     }
 
+    fn sync_panel_for_active_space(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.model.active.clone() else { return };
+        let Some(choice) = mods::shared(&format!("panel.choice:{sid}")) else { return };
+        match choice.as_str() {
+            Some(child) => {
+                if self.chrome_mut().select("panel-body", child)
+                    && !self.option_binds("panel", "hidden")
+                {
+                    if let Some(n) = self.chrome_mut().find_mut("panel") {
+                        n.hidden = false;
+                    }
+                    self.motion.show_node("panel");
+                }
+            }
+            None if choice.is_null() => {
+                if let Some(n) = self.chrome_mut().find_mut("panel") {
+                    n.hidden = true;
+                }
+                let _ = self.motion.hide_node("panel", 0.0);
+            }
+            None => {}
+        }
+        self.refresh_option_projection();
+        self.publish(cx);
+        cx.notify();
+    }
+
     fn report(&self, what: &str, message: &str) {
         tracing::warn!("{what}.json not applied: {message}");
         let _ = std::fs::write(file(&format!("{what}.error")), format!("{what}.json was not applied: {message}\n"));
@@ -4034,7 +4061,10 @@ impl AppWindow {
                     self.model.spaces.get(i.checked_sub(1)?).map(|p| p.id.clone())
                 });
                 match id.filter(|id| self.model.space(id).is_some()) {
-                    Some(id) => self.model.active = Some(id),
+                    Some(id) => {
+                        self.model.active = Some(id);
+                        self.sync_panel_for_active_space(cx);
+                    }
                     None => return self.fail("no such space"),
                 }
             }
@@ -4043,6 +4073,7 @@ impl AppWindow {
                 if let Some(i) = self.model.active_index().filter(|_| n > 0) {
                     let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
                     self.model.active = Some(self.model.spaces[j].id.clone());
+                    self.sync_panel_for_active_space(cx);
                 }
             }
             // ---- tabs
@@ -4597,6 +4628,8 @@ impl AppWindow {
                         n.hidden = true;
                     }
                     let _ = self.motion.hide_node("panel", 0.0);
+                    self.refresh_option_projection();
+                    self.publish(cx);
                     cx.notify();
                     self.answer(Ok(json!({ "ok": true, "space": space_id, "visible": false })));
                     return;
@@ -4620,6 +4653,8 @@ impl AppWindow {
                     }
                     self.motion.show_node("panel");
                 }
+                self.refresh_option_projection();
+                self.publish(cx);
                 cx.notify();
                 self.answer(Ok(json!({ "ok": true, "space": space_id, "child": child, "visible": name == "panel.open" })));
                 return;
