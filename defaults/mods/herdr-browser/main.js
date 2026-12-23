@@ -235,6 +235,7 @@ export default class HerdrBrowser extends View {
     const initialUrl = props()?.url || "https://www.google.com";
     this.pollTick = 0;
     this.pollBusy = false;
+    this.eventsPollBusy = false;
     this.lastTabsSig = "";
     this.boot(initialUrl, cx);
     this.startPolling(cx);
@@ -601,11 +602,10 @@ export default class HerdrBrowser extends View {
         || Boolean(this.selectMenu)
         || Boolean(this.pendingDialog)
         || this.pollTick % 6 === 0;
-      if (this.pollBusy || (!checkTabs && !checkEvents)) return;
-      this.pollBusy = true;
-      cx.spawn(async (cx) => {
-        try {
-          if (checkTabs) {
+      if (checkTabs && !this.pollBusy) {
+        this.pollBusy = true;
+        cx.spawn(async (cx) => {
+          try {
             const list = await this.fastRpc(
               "tab.list",
               frameCaptureParams({ frameCaptureVisible, active }),
@@ -660,8 +660,17 @@ export default class HerdrBrowser extends View {
                 cx.notify();
               }
             }
+          } catch {
+            // Ignore transient poll errors
+          } finally {
+            this.pollBusy = false;
           }
-          if (checkEvents) {
+        });
+      }
+      if (checkEvents && !this.eventsPollBusy) {
+        this.eventsPollBusy = true;
+        cx.spawn(async (cx) => {
+          try {
             const ev = await this.fastRpc("page.poll_events", {}, ["events"]).catch(() => null);
             if (!this.isCurrentWorkspace(workspaceId, workspaceGeneration) || activeSpaceId() !== workspaceId) return;
             const tab = this.activeTab();
@@ -716,13 +725,13 @@ export default class HerdrBrowser extends View {
                 cx.notify();
               }
             }
+          } catch {
+            // Ignore transient poll errors
+          } finally {
+            this.eventsPollBusy = false;
           }
-        } catch {
-          // Ignore transient poll errors
-        } finally {
-          this.pollBusy = false;
-        }
-      });
+        });
+      }
     });
   }
 

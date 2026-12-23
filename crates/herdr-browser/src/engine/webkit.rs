@@ -97,7 +97,142 @@ struct WebKitTab {
     picker_active: Rc<Cell<bool>>,
     pressed_buttons: gdk::ModifierType,
     snapshot_pending: bool,
+    snapshot_started_at: Option<Instant>,
+    snapshot_cancellable: Option<gio::Cancellable>,
     snapshot_result: Rc<RefCell<Option<std::result::Result<gtk::cairo::Surface, gdk::glib::Error>>>>,
+    shm_ring: Option<ShmRingWriter>,
+    publish_failed: bool,
+}
+
+const SHM_RING_MAGIC: &[u8; 8] = b"HRING01\0";
+const SHM_RING_HEADER_BYTES: usize = 64;
+const SNAPSHOT_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct ShmRingWriter {
+    ptr: *mut u8,
+    len: usize,
+    slot_capacity: usize,
+    active_slot: u32,
+    seq: u64,
+}
+
+impl Drop for ShmRingWriter {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+impl ShmRingWriter {
+    fn create(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        let needed = bgra.len();
+        let min_slot = 1280 * 800 * 4;
+        let slot_capacity = needed.max(min_slot).next_multiple_of(4096);
+        let file_len = SHM_RING_HEADER_BYTES
+            .checked_add(slot_capacity.checked_mul(2).context("ring size overflow")?)
+            .context("ring size overflow")?;
+        let tmp = path.with_extension("bgra.tmp");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.set_len(file_len as u64)?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("mmap failed for shm ring");
+        }
+        let ring = Self {
+            ptr: ptr as *mut u8,
+            len: file_len,
+            slot_capacity,
+            active_slot: 0,
+            seq: 1,
+        };
+        unsafe {
+            let hdr = std::slice::from_raw_parts_mut(ring.ptr, SHM_RING_HEADER_BYTES);
+            hdr.fill(0);
+            hdr[0..8].copy_from_slice(SHM_RING_MAGIC);
+            hdr[20..24].copy_from_slice(&(slot_capacity as u32).to_le_bytes());
+            hdr[24..28].copy_from_slice(&width.to_le_bytes());
+            hdr[28..32].copy_from_slice(&height.to_le_bytes());
+            std::ptr::copy_nonoverlapping(
+                bgra.as_ptr(),
+                ring.ptr.add(SHM_RING_HEADER_BYTES),
+                needed,
+            );
+            let slot_atomic = &*(ring.ptr.add(16) as *const AtomicU32);
+            slot_atomic.store(0, Ordering::Release);
+            let seq_atomic = &*(ring.ptr.add(8) as *const AtomicU64);
+            seq_atomic.store(ring.seq, Ordering::Release);
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(ring)
+    }
+
+    fn write_frame(&mut self, width: u32, height: u32, bgra: &[u8]) -> bool {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        if bgra.len() > self.slot_capacity {
+            return false;
+        }
+        let next_slot = 1 - (self.active_slot & 1);
+        let offset = SHM_RING_HEADER_BYTES + (next_slot as usize) * self.slot_capacity;
+        let dim_off = if next_slot == 0 { 24 } else { 32 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.ptr.add(offset), bgra.len());
+            let dims = std::slice::from_raw_parts_mut(self.ptr.add(dim_off), 8);
+            dims[0..4].copy_from_slice(&width.to_le_bytes());
+            dims[4..8].copy_from_slice(&height.to_le_bytes());
+            let slot_atomic = &*(self.ptr.add(16) as *const AtomicU32);
+            slot_atomic.store(next_slot, Ordering::Release);
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let seq_atomic = &*(self.ptr.add(8) as *const AtomicU64);
+            seq_atomic.store(self.seq, Ordering::Release);
+        }
+        self.active_slot = next_slot;
+        true
+    }
+}
+
+fn publish_tab_frame(tab: &mut WebKitTab, width: u32, height: u32) -> Result<()> {
+    if let Some(ring) = tab.shm_ring.as_mut() {
+        if ring.write_frame(width, height, &tab.bgra_buf) {
+            tab.publish_failed = false;
+            return Ok(());
+        }
+        // Capacity grew: drop old mapping and recreate atomically.
+        tab.shm_ring = None;
+    }
+    match ShmRingWriter::create(&tab.shm_path, width, height, &tab.bgra_buf) {
+        Ok(ring) => {
+            tab.shm_ring = Some(ring);
+            tab.publish_failed = false;
+            Ok(())
+        }
+        Err(_) => {
+            // Automatic fallback to legacy atomic .bgra file if mmap is unavailable.
+            write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf)?;
+            tab.publish_failed = false;
+            Ok(())
+        }
+    }
 }
 
 const CAPTURE_METRIC_SAMPLE_LIMIT: usize = 4096;
@@ -810,7 +945,7 @@ impl WebKitEngine {
                                     .record_copy(capture_stage_metrics, started.elapsed());
                             }
                             let publish_started = capture_timing_enabled.then(Instant::now);
-                            match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
+                            match publish_tab_frame(tab, w, h) {
                                 Ok(()) => {
                                     tab.phys_width = w;
                                     tab.phys_height = h;
@@ -820,7 +955,12 @@ impl WebKitEngine {
                                     tab.frame_seq = tab.frame_seq.wrapping_add(1);
                                     tab.dirty.set(false);
                                 }
-                                Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
+                                Err(e) => {
+                                    tab.publish_failed = true;
+                                    tab.bgra_buf.clear();
+                                    tab.dirty.set(true);
+                                    eprintln!("herdr-browser: frame write failed: {e}");
+                                }
                             }
                             if let Some(started) = publish_started {
                                 capture_stage_samples
@@ -890,7 +1030,7 @@ impl WebKitEngine {
                             .record_copy(capture_stage_metrics, started.elapsed());
                     }
                     let publish_started = capture_timing_enabled.then(Instant::now);
-                    match write_shm_frame(&tab.shm_path, w, h, &tab.bgra_buf) {
+                    match publish_tab_frame(tab, w, h) {
                         Ok(()) => {
                             tab.phys_width = w;
                             tab.phys_height = h;
@@ -900,7 +1040,12 @@ impl WebKitEngine {
                             tab.frame_seq = tab.frame_seq.wrapping_add(1);
                             tab.dirty.set(false);
                         }
-                        Err(e) => eprintln!("herdr-browser: frame write failed: {e}"),
+                        Err(e) => {
+                            tab.publish_failed = true;
+                            tab.bgra_buf.clear();
+                            tab.dirty.set(true);
+                            eprintln!("herdr-browser: frame write failed: {e}");
+                        }
                     }
                     if let Some(started) = publish_started {
                         capture_stage_samples
@@ -1130,7 +1275,11 @@ impl WebKitEngine {
             picker_active,
             pressed_buttons: gdk::ModifierType::empty(),
             snapshot_pending: false,
+            snapshot_started_at: None,
+            snapshot_cancellable: None,
             snapshot_result: Rc::new(RefCell::new(None)),
+            shm_ring: None,
+            publish_failed: false,
         }
     }
 
@@ -2354,16 +2503,34 @@ fn capture_snapshot_frame(
     timing: bool,
 ) -> bool {
     use webkit2gtk::{SnapshotOptions, SnapshotRegion};
+    use gio::prelude::CancellableExt as _;
     let started = timing.then(Instant::now);
+    if tab.snapshot_pending
+        && tab.snapshot_result.borrow().is_none()
+        && tab
+            .snapshot_started_at
+            .is_some_and(|t| t.elapsed() >= SNAPSHOT_STALE_TIMEOUT)
+    {
+        if let Some(cancel) = tab.snapshot_cancellable.take() {
+            cancel.cancel();
+        }
+        tab.snapshot_pending = false;
+        tab.snapshot_started_at = None;
+        *tab.snapshot_result.borrow_mut() = None;
+        tab.dirty.set(true);
+    }
     if !tab.snapshot_pending {
         *tab.snapshot_result.borrow_mut() = None;
         let result = Rc::clone(&tab.snapshot_result);
+        let cancel = gio::Cancellable::new();
         tab.webview.snapshot(
             SnapshotRegion::Visible,
             SnapshotOptions::NONE,
-            None::<&gio::Cancellable>,
+            Some(&cancel),
             move |snapshot| *result.borrow_mut() = Some(snapshot),
         );
+        tab.snapshot_cancellable = Some(cancel);
+        tab.snapshot_started_at = Some(Instant::now());
         tab.snapshot_pending = true;
     }
 
@@ -2388,6 +2555,8 @@ fn capture_snapshot_frame(
         return tab.frame_seq > 0;
     };
     tab.snapshot_pending = false;
+    tab.snapshot_started_at = None;
+    tab.snapshot_cancellable = None;
     let Ok(surface) = result else { return false };
     let Ok(mut image) = gtk::cairo::ImageSurface::try_from(surface) else {
         return false;
@@ -2428,7 +2597,7 @@ fn capture_snapshot_frame(
         samples.record_hash(metrics, started.elapsed());
     }
     let Some(start_row) = changed_row else {
-        if width == tab.published_width && height == tab.published_height && tab.frame_seq > 0 {
+        if !tab.publish_failed && width == tab.published_width && height == tab.published_height && tab.frame_seq > 0 {
             tab.dirty.set(false);
             return true;
         }
@@ -2440,12 +2609,16 @@ fn capture_snapshot_frame(
             samples.record_copy(metrics, started.elapsed());
         }
         let publish_started = timing.then(Instant::now);
-        let published = write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf);
+        let published = publish_tab_frame(tab, width, height);
         if let Some(started) = publish_started {
             samples.record_publish(metrics, started.elapsed());
         }
-        if published.is_err() {
-            return false;
+        if let Err(e) = published {
+            tab.publish_failed = true;
+            tab.bgra_buf.clear();
+            tab.dirty.set(true);
+            eprintln!("herdr-browser: frame write failed: {e}");
+            return true;
         }
         tab.published_width = width;
         tab.published_height = height;
@@ -2467,12 +2640,16 @@ fn capture_snapshot_frame(
         samples.record_copy(metrics, started.elapsed());
     }
     let publish_started = timing.then(Instant::now);
-    let published = write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf);
+    let published = publish_tab_frame(tab, width, height);
     if let Some(started) = publish_started {
         samples.record_publish(metrics, started.elapsed());
     }
-    if published.is_err() {
-        return false;
+    if let Err(e) = published {
+        tab.publish_failed = true;
+        tab.bgra_buf.clear();
+        tab.dirty.set(true);
+        eprintln!("herdr-browser: frame write failed: {e}");
+        return true;
     }
     tab.published_width = width;
     tab.published_height = height;
@@ -3179,6 +3356,35 @@ mod tests {
     }
 
     #[test]
+    fn shm_ring_writer_ping_pongs_slots_and_grows_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tab-1.bgra");
+        let frame1 = vec![0x11u8; 4 * 4 * 4];
+        let mut ring = ShmRingWriter::create(&path, 4, 4, &frame1).unwrap();
+        assert_eq!(ring.active_slot, 0);
+        assert_eq!(ring.seq, 1);
+
+        let frame2 = vec![0x22u8; 8 * 8 * 4];
+        assert!(ring.write_frame(8, 8, &frame2));
+        assert_eq!(ring.active_slot, 1);
+        assert_eq!(ring.seq, 2);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..8], SHM_RING_MAGIC);
+        let slot = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let cap = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(slot, 1);
+        let w = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+        let h = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        assert_eq!((w, h), (8, 8));
+        assert_eq!(&bytes[64 + cap..64 + cap + frame2.len()], &frame2[..]);
+
+        // Oversized frame returns false so caller recreates atomically.
+        let oversized = vec![0x33u8; cap + 4096];
+        assert!(!ring.write_frame(2048, 2048, &oversized));
+    }
+
+    #[test]
     fn set_viewport_same_area_solid_page_advances_frame_and_updates_shm_header() {
         run_on_gtk_thread(|| {
             let tmp = tempfile::tempdir().unwrap();
@@ -3223,8 +3429,19 @@ mod tests {
             assert_eq!((second.width, second.height), (600, 800));
             assert!(second.frame_seq > first.frame_seq, "expected frame_seq to advance: {} -> {}", first.frame_seq, second.frame_seq);
             let shm_bytes = std::fs::read(&second.shm_path).unwrap();
-            let hdr_w = u32::from_le_bytes(shm_bytes[0..4].try_into().unwrap());
-            let hdr_h = u32::from_le_bytes(shm_bytes[4..8].try_into().unwrap());
+            let (hdr_w, hdr_h) = if &shm_bytes[0..8] == SHM_RING_MAGIC {
+                let slot = u32::from_le_bytes(shm_bytes[16..20].try_into().unwrap()) & 1;
+                let off = if slot == 0 { 24 } else { 32 };
+                (
+                    u32::from_le_bytes(shm_bytes[off..off + 4].try_into().unwrap()),
+                    u32::from_le_bytes(shm_bytes[off + 4..off + 8].try_into().unwrap()),
+                )
+            } else {
+                (
+                    u32::from_le_bytes(shm_bytes[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(shm_bytes[4..8].try_into().unwrap()),
+                )
+            };
             assert_eq!((hdr_w, hdr_h), (600, 800));
         });
     }

@@ -418,7 +418,11 @@ pub(crate) struct ReadySurfaceFrame {
 }
 
 pub(crate) fn bgra_to_render_image(width: u32, height: u32, bgra: &[u8]) -> Option<Arc<gpui::RenderImage>> {
-    let pixels = image::RgbaImage::from_raw(width, height, bgra.to_vec())?;
+    bgra_vec_to_render_image(width, height, bgra.to_vec())
+}
+
+pub(crate) fn bgra_vec_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<gpui::RenderImage>> {
+    let pixels = image::RgbaImage::from_raw(width, height, bgra)?;
     let frames = smallvec::smallvec![image::Frame::new(pixels)];
     Some(Arc::new(gpui::RenderImage::new(frames)))
 }

@@ -132,49 +132,115 @@ fn call_unix_rpc(_request_line: &str, _timeout: Duration) -> std::result::Result
 }
 
 #[cfg(unix)]
+fn rpc_pool() -> &'static std::sync::Mutex<Option<(std::path::PathBuf, std::os::unix::net::UnixStream)>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::path::PathBuf, std::os::unix::net::UnixStream)>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(unix)]
+fn take_pooled_stream(path: &std::path::Path) -> Option<std::os::unix::net::UnixStream> {
+    let mut guard = rpc_pool().lock().ok()?;
+    match guard.take() {
+        Some((p, s)) if p == path => Some(s),
+        Some((p, s)) => {
+            *guard = Some((p, s));
+            None
+        }
+        None => None,
+    }
+}
+
+#[cfg(unix)]
+fn return_pooled_stream(path: &std::path::Path, stream: std::os::unix::net::UnixStream) {
+    if let Ok(mut guard) = rpc_pool().lock() {
+        if guard.is_none() {
+            *guard = Some((path.to_path_buf(), stream));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn exchange_unix_rpc(
+    stream: &mut std::os::unix::net::UnixStream,
+    request_line: &str,
+    timeout: Duration,
+) -> std::result::Result<String, std::io::Error> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream.write_all(request_line.as_bytes())?;
+    stream.flush()?;
+    let mut reply = String::new();
+    let mut reader = BufReader::new(std::io::Read::by_ref(stream).take((MAX_REPLY_BYTES + 1) as u64));
+    reader.read_line(&mut reply)?;
+    Ok(reply)
+}
+
+#[cfg(unix)]
 fn call_unix_rpc_at(
     path: &std::path::Path,
     request_line: &str,
     timeout: Duration,
 ) -> std::result::Result<JsonReply, String> {
-    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
-    let mut stream = match UnixStream::connect(path) {
-        Ok(stream) => stream,
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            ) =>
-        {
-            return Err("daemon_not_running".to_owned());
+    let mut stream = if let Some(mut pooled) = take_pooled_stream(path) {
+        match exchange_unix_rpc(&mut pooled, request_line, timeout) {
+            Ok(reply) if !reply.trim().is_empty() => {
+                return_pooled_stream(path, pooled);
+                return parse_unix_rpc_reply(&reply);
+            }
+            _ => {
+                // Stale keep-alive socket: fall back transparently to a fresh connect.
+                match UnixStream::connect(path) {
+                    Ok(s) => s,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        ) =>
+                    {
+                        return Err("daemon_not_running".to_owned());
+                    }
+                    Err(err) => return Err(format!("browser rpc connect failed: {err}")),
+                }
+            }
         }
-        Err(err) => return Err(format!("browser rpc connect failed: {err}")),
+    } else {
+        match UnixStream::connect(path) {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                return Err("daemon_not_running".to_owned());
+            }
+            Err(err) => return Err(format!("browser rpc connect failed: {err}")),
+        }
     };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    stream
-        .write_all(request_line.as_bytes())
-        .map_err(|err| format!("browser rpc write failed: {err}"))?;
-    stream
-        .flush()
-        .map_err(|err| format!("browser rpc flush failed: {err}"))?;
 
-    let mut reply = String::new();
-    let mut reader = BufReader::new(stream.take((MAX_REPLY_BYTES + 1) as u64));
-    reader
-        .read_line(&mut reply)
-        .map_err(|err| format!("browser rpc read failed: {err}"))?;
+    let reply = exchange_unix_rpc(&mut stream, request_line, timeout)
+        .map_err(|err| format!("browser rpc exchange failed: {err}"))?;
+    let parsed = parse_unix_rpc_reply(&reply)?;
+    return_pooled_stream(path, stream);
+    Ok(parsed)
+}
+
+#[cfg(unix)]
+fn parse_unix_rpc_reply(reply: &str) -> std::result::Result<JsonReply, String> {
     if reply.len() > MAX_REPLY_BYTES {
         return Err("browser rpc reply exceeded size limit".to_owned());
     }
     if reply.trim().is_empty() {
         return Err("browser rpc closed connection".to_owned());
     }
-
     let resp: RpcResponse =
-        serde_json::from_str(&reply).map_err(|err| format!("invalid browser rpc reply: {err}"))?;
+        serde_json::from_str(reply).map_err(|err| format!("invalid browser rpc reply: {err}"))?;
     if resp.ok {
         let serialized = resp
             .result
