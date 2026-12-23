@@ -81,6 +81,8 @@ struct WebKitTab {
     logical_height: u32,
     phys_width: u32,
     phys_height: u32,
+    published_width: u32,
+    published_height: u32,
     scale: f64,
     user_zoom: f64,
     mobile: bool,
@@ -770,7 +772,7 @@ impl WebKitEngine {
                                 capture_stage_samples
                                     .record_hash(capture_stage_metrics, started.elapsed());
                             }
-                            if unchanged && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
+                            if unchanged && w == tab.published_width && h == tab.published_height && tab.frame_seq > 0 {
                                 tab.dirty.set(false);
                                 continue;
                             }
@@ -790,6 +792,8 @@ impl WebKitEngine {
                                 Ok(()) => {
                                     tab.phys_width = w;
                                     tab.phys_height = h;
+                                    tab.published_width = w;
+                                    tab.published_height = h;
                                     tab.last_frame_sig = 0;
                                     tab.frame_seq = tab.frame_seq.wrapping_add(1);
                                     tab.dirty.set(false);
@@ -831,7 +835,7 @@ impl WebKitEngine {
                         capture_stage_samples
                             .record_hash(capture_stage_metrics, started.elapsed());
                     }
-                    if sig == tab.last_frame_sig && w == tab.phys_width && h == tab.phys_height && tab.frame_seq > 0 {
+                    if sig == tab.last_frame_sig && w == tab.published_width && h == tab.published_height && tab.frame_seq > 0 {
                         tab.dirty.set(false);
                         continue;
                     }
@@ -868,6 +872,8 @@ impl WebKitEngine {
                         Ok(()) => {
                             tab.phys_width = w;
                             tab.phys_height = h;
+                            tab.published_width = w;
+                            tab.published_height = h;
                             tab.last_frame_sig = sig;
                             tab.frame_seq = tab.frame_seq.wrapping_add(1);
                             tab.dirty.set(false);
@@ -1086,6 +1092,8 @@ impl WebKitEngine {
             logical_height,
             phys_width: (pw * gtk_scale) as u32,
             phys_height: (ph * gtk_scale) as u32,
+            published_width: 0,
+            published_height: 0,
             scale,
             user_zoom,
             mobile: false,
@@ -2398,7 +2406,7 @@ fn capture_snapshot_frame(
         samples.record_hash(metrics, started.elapsed());
     }
     let Some(start_row) = changed_row else {
-        if width == tab.phys_width && height == tab.phys_height && tab.frame_seq > 0 {
+        if width == tab.published_width && height == tab.published_height && tab.frame_seq > 0 {
             tab.dirty.set(false);
             return true;
         }
@@ -2417,6 +2425,8 @@ fn capture_snapshot_frame(
         if published.is_err() {
             return false;
         }
+        tab.published_width = width;
+        tab.published_height = height;
         tab.last_frame_sig = 0;
         tab.frame_seq = tab.frame_seq.wrapping_add(1);
         tab.dirty.set(false);
@@ -2442,6 +2452,8 @@ fn capture_snapshot_frame(
     if published.is_err() {
         return false;
     }
+    tab.published_width = width;
+    tab.published_height = height;
     tab.last_frame_sig = 0;
     tab.frame_seq = tab.frame_seq.wrapping_add(1);
     tab.dirty.set(false);
@@ -3141,6 +3153,57 @@ mod tests {
         assert_eq!(info.height, 287);
         assert!(info.phys_width >= 458 && info.phys_width <= 462, "phys_width={}", info.phys_width);
         assert!(info.phys_height >= 285 && info.phys_height <= 289, "phys_height={}", info.phys_height);
+        });
+    }
+
+    #[test]
+    fn set_viewport_same_area_solid_page_advances_frame_and_updates_shm_header() {
+        run_on_gtk_thread(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+                return;
+            };
+            let html = "<!doctype html><html><body style=\"margin:0;background:#fff\"></body></html>";
+            let data_url = format!("data:text/html;charset=utf-8,{html}");
+            let tab_info = engine.create_tab("default", &data_url).unwrap();
+            let tid = tab_info.id;
+
+            for _ in 0..200 {
+                engine.pump_events();
+                if let Some(tab) = engine.tabs.get(&tid) {
+                    let st = tab.state.borrow();
+                    if !st.is_loading && st.load_state == LoadState::Finished {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            engine
+                .set_viewport(&tid, ViewportSpec { width: 800, height: 600, mobile: false, scale: 1.0 })
+                .unwrap();
+            for _ in 0..20 {
+                engine.pump_events();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let first = engine.ensure_frame_captured(&tid).unwrap();
+            assert_eq!((first.width, first.height), (800, 600));
+
+            // Resize to 600x800 (identical pixel count/area on solid-white page).
+            engine
+                .set_viewport(&tid, ViewportSpec { width: 600, height: 800, mobile: false, scale: 1.0 })
+                .unwrap();
+            for _ in 0..20 {
+                engine.pump_events();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let second = engine.ensure_frame_captured(&tid).unwrap();
+            assert_eq!((second.width, second.height), (600, 800));
+            assert!(second.frame_seq > first.frame_seq, "expected frame_seq to advance: {} -> {}", first.frame_seq, second.frame_seq);
+            let shm_bytes = std::fs::read(&second.shm_path).unwrap();
+            let hdr_w = u32::from_le_bytes(shm_bytes[0..4].try_into().unwrap());
+            let hdr_h = u32::from_le_bytes(shm_bytes[4..8].try_into().unwrap());
+            assert_eq!((hdr_w, hdr_h), (600, 800));
         });
     }
 }
