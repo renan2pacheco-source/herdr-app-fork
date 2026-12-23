@@ -4602,6 +4602,17 @@ impl AppWindow {
                     self.open_overlay(id, spec, window, cx);
                 }
             }
+            "mobile.pair" => {
+                let Some(f) = self.view_mod("mobile-pair") else { return self.fail("no mod folder \"mobile-pair\"") };
+                let mut spec = mod_overlay(&f.dir);
+                spec["mod"] = json!("mobile-pair");
+                let id = "mod-mobile-pair".to_owned();
+                if self.overlays.iter().any(|o| o.id == id) {
+                    self.close_overlay(&id, window, cx);
+                } else {
+                    self.open_overlay(id, spec, window, cx);
+                }
+            }
             "overlay.close" => {
                 let id = Self::owned(a, "id").or_else(|| self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.id.clone()));
                 if let Some(id) = id {

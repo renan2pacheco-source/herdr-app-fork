@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Pair Mobile",
+      "command": "mobile.pair",
+      "words": "phone qr tailscale wss bridge"
+    }
+  ]
+}

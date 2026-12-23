@@ -103,6 +103,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("simulator.bind", &[req("target"), opt("space"), opt("connect")], "Bind an Android device or AVD target to a space and optionally connect."),
     cmd("simulator.unbind", &[opt("space")], "Clear the bound Android device or AVD target for a space."),
     cmd("simulator.reconnect", &[opt("space")], "Reconnect the simulator stream for a space."),
+    cmd("mobile.pair", &[], "Open the Mobile Pairing panel (disabled by default until mobile_bridge opt-in and a private transport endpoint are configured)."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),

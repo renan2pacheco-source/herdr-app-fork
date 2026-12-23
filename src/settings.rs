@@ -415,6 +415,9 @@ pub struct Person {
     pub pane_scrollbars: bool,
     /// Minimum terminal text contrast ratio; 1 leaves program colors unchanged.
     pub minimum_contrast: f32,
+    /// Opt-in Desktop->Mobile bridge settings (disabled by default).
+    #[serde(skip_serializing_if = "MobileBridge::is_default")]
+    pub mobile_bridge: MobileBridge,
     /// macOS Option sends Alt shortcuts, or follows the keyboard layout.
     #[serde(skip_serializing_if = "OptionAsAlt::is_auto")]
     pub option_as_alt: OptionAsAlt,
@@ -429,6 +432,47 @@ pub struct Person {
     pub colors: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub layouts: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MobileBridge {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_endpoint: Option<String>,
+}
+
+impl Default for MobileBridge {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "loopback".into(),
+            private_endpoint: None,
+        }
+    }
+}
+
+impl MobileBridge {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self, out: &mut Vec<String>) {
+        if !matches!(self.mode.as_str(), "loopback" | "private_wss") {
+            out.push(format!("mobile_bridge.mode {:?} must be loopback or private_wss", self.mode));
+            return;
+        }
+        if self.enabled && self.mode == "private_wss" {
+            let Some(ep) = self.private_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                out.push("mobile_bridge.private_endpoint is required when mode is private_wss".into());
+                return;
+            };
+            if !ep.starts_with("wss://") || ep.contains('@') || ep.contains("0.0.0.0") || ep.contains("[::]") {
+                out.push(format!("mobile_bridge.private_endpoint {ep:?} must be a non-wildcard wss:// endpoint without credentials"));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -505,6 +549,7 @@ impl Default for Person {
             copy_on_select: true,
             pane_scrollbars: true,
             minimum_contrast: 1.0,
+            mobile_bridge: MobileBridge::default(),
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
             updates: UpdateMode::Auto,
@@ -556,6 +601,7 @@ pub struct Settings {
     pub clipboard_write: bool,
     pub copy_on_select: bool,
     pub minimum_contrast: f32,
+    pub mobile_bridge: MobileBridge,
     pub option_as_alt: OptionAsAlt,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
@@ -622,6 +668,7 @@ impl Default for Settings {
             clipboard_write: true,
             copy_on_select: true,
             minimum_contrast: 1.0,
+            mobile_bridge: MobileBridge::default(),
             option_as_alt: OptionAsAlt::Auto,
             wsl: crate::wsl::active().map(str::to_owned),
             sounds: Sounds::default(),
@@ -669,6 +716,7 @@ impl Settings {
             clipboard_write: person.clipboard_write,
             copy_on_select: person.copy_on_select,
             minimum_contrast: person.minimum_contrast,
+            mobile_bridge: person.mobile_bridge.clone(),
             option_as_alt: person.option_as_alt,
             wsl: d.wsl,
         }
@@ -718,6 +766,7 @@ impl Settings {
         if !(1.0..=21.0).contains(&self.minimum_contrast) {
             out.push(format!("minimum_contrast {} is outside 1..21", self.minimum_contrast));
         }
+        self.mobile_bridge.validate(&mut out);
         for (key, weight) in [("font_weight", self.font_weight), ("font_weight_bold", self.font_weight_bold)] {
             if !(100..=900).contains(&weight) {
                 out.push(format!("{key} {weight} is outside 100..900"));
@@ -1402,5 +1451,24 @@ mod tests {
         let choices = super::parse_connection_choices(settings).unwrap();
         assert_eq!(choices.wsl.as_deref(), Some("Ubuntu"));
         assert_eq!(choices.core.as_deref(), Some("/opt/herdr/hc"));
+    }
+
+    #[test]
+    fn mobile_bridge_defaults_off_and_validates_private_wss() {
+        let default = parse_person("{}").unwrap();
+        assert!(!default.mobile_bridge.enabled);
+        assert_eq!(default.mobile_bridge.mode, "loopback");
+        assert_eq!(serde_json::to_value(&default).unwrap().get("mobile_bridge"), None);
+
+        let validate = |json_str: &str| {
+            let p = parse_person(json_str).unwrap();
+            let mut errs = Vec::new();
+            Settings::compose(&p, &crate::layout::Look::default(), true).mobile_bridge.validate(&mut errs);
+            errs
+        };
+        assert!(!validate(r#"{"mobile_bridge":{"enabled":true,"mode":"private_wss"}}"#).is_empty());
+        assert!(!validate(r#"{"mobile_bridge":{"enabled":true,"mode":"private_wss","private_endpoint":"ws://100.64.0.1:8443"}}"#).is_empty());
+        assert!(!validate(r#"{"mobile_bridge":{"enabled":true,"mode":"private_wss","private_endpoint":"wss://0.0.0.0:8443"}}"#).is_empty());
+        assert!(validate(r#"{"mobile_bridge":{"enabled":true,"mode":"private_wss","private_endpoint":"wss://my-box.ts.net:8443"}}"#).is_empty());
     }
 }

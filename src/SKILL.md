@@ -95,6 +95,7 @@ names fail and list valid names. Target IDs (`id`, `pane`, `space`, `target`,
 the current-target default can apply. Null keeps its omitted-argument meaning.
 For the side panel and Android simulator, prefer `panel.open`, `panel.close`,
 `panel.select`, `simulator.bind`, `simulator.unbind`, and `simulator.reconnect`.
+For Desktop→Mobile pairing, `mobile.pair` opens the Mobile Pairing overlay (disabled by default until `mobile_bridge` opt-in is configured).
 Use `commands` to confirm the command's exact shape:
 
 ```sh

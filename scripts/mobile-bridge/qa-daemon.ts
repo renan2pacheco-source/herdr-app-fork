@@ -1,6 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startMobileBridge } from "./bridge.ts";
+import { createHcReadOnlyAdapter } from "./hc-adapter.ts";
 
 const stateDir = process.argv[2];
 if (!stateDir) {
@@ -13,6 +14,14 @@ const qrPath = join(stateDir, "qr.svg");
 const metaPath = join(stateDir, "meta.json");
 const pidPath = join(stateDir, "bridge.pid");
 
+const runHcReadOnly = process.env.HERDR_HC_BIN
+  ? createHcReadOnlyAdapter(process.env.HERDR_HC_BIN)
+  : async (args: string[]) => ({
+      qaSynthetic: true,
+      cmd: args[0],
+      spaces: [{ id: "qa-synthetic-space", name: "QA Loopback (Synthetic)" }],
+    });
+
 const bridge = await startMobileBridge(
   {
     enabled: true,
@@ -22,11 +31,7 @@ const bridge = await startMobileBridge(
   {
     qrSvgPath: qrPath,
     ttlMs: 5 * 60_000,
-    runHcReadOnly: async (args) => ({
-      qaSynthetic: true,
-      cmd: args[0],
-      spaces: [{ id: "qa-synthetic-space", name: "QA Loopback (Synthetic)" }],
-    }),
+    runHcReadOnly,
   },
 );
 

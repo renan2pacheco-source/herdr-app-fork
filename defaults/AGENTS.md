@@ -1051,6 +1051,7 @@ What's about the user, never a look:
   key act as Alt; the other types characters. Changes apply immediately, including layout
   switches. Linux and Windows are unchanged.
 - `minimum_contrast`: terminal text contrast ratio, `1` (default) leaves
+- `mobile_bridge`: opt-in Desktop→Mobile pairing bridge settings (`enabled: false` by default, `mode: "loopback" | "private_wss"`, optional `private_endpoint` `wss://...`). Use `mobile.pair` to open the Mobile Pairing panel.
   program colors unchanged. Set it to `1.6` to enable the previous readability
   adjustment, or another number from `1` to `21`. Text below that ratio is
   replaced with near-white or near-black, whichever contrasts more with its
