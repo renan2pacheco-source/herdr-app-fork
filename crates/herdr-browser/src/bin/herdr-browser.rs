@@ -1609,13 +1609,7 @@ fn dispatch_rpc(
             anyhow::ensure!(store.profile_exists(profile)?, "profile not found: {profile}");
             let url = p.get("url").and_then(|v| v.as_str()).unwrap_or("https://www.google.com");
             let tab = engine.create_tab(profile, url)?;
-            let ext_error = match store.list_extensions(profile) {
-                Ok(exts) => engine.apply_extensions(&tab.id, &exts).err().map(|e| format!("{e:#}")),
-                Err(e) => Some(format!("{e:#}")),
-            };
-            if let Some(err) = &ext_error {
-                eprintln!("herdr-browser: apply_extensions failed: {err}");
-            }
+            let ext_error = apply_tab_extensions(engine, store, &tab.id, profile);
             engine.pump_events();
             flush_history(engine, store);
             let mut val = serde_json::to_value(tab)?;
@@ -2224,21 +2218,13 @@ fn dispatch_rpc(
         "extensions.upsert" => {
             let ext: UserExtension = serde_json::from_value(p.clone())?;
             store.upsert_extension(&ext)?;
+            clear_reported_missing_extension(&ext.id);
             let mut ext_error: Option<String> = None;
-            match store.list_extensions(&ext.profile_id) {
-                Ok(exts) => {
-                    for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == ext.profile_id) {
-                        if ext_error.is_none() {
-                            if let Err(e) = engine.apply_extensions(&tab.id, &exts) {
-                                eprintln!("herdr-browser: apply_extensions failed: {e:#}");
-                                ext_error = Some(format!("{e:#}"));
-                            }
-                        }
+            for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == ext.profile_id) {
+                if let Some(err) = apply_tab_extensions(engine, store, &tab.id, &ext.profile_id) {
+                    if ext_error.is_none() {
+                        ext_error = Some(err);
                     }
-                }
-                Err(e) => {
-                    eprintln!("herdr-browser: list_extensions failed: {e:#}");
-                    ext_error = Some(format!("{e:#}"));
                 }
             }
             Ok(json!({ "ok": true, "extensions_error": ext_error }))
@@ -2248,21 +2234,13 @@ fn dispatch_rpc(
             let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             let profile = p.get("profile_id").and_then(|v| v.as_str()).unwrap_or("default");
             store.set_extension_enabled(id, enabled)?;
+            clear_reported_missing_extension(id);
             let mut ext_error: Option<String> = None;
-            match store.list_extensions(profile) {
-                Ok(exts) => {
-                    for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == profile) {
-                        if ext_error.is_none() {
-                            if let Err(e) = engine.apply_extensions(&tab.id, &exts) {
-                                eprintln!("herdr-browser: apply_extensions failed: {e:#}");
-                                ext_error = Some(format!("{e:#}"));
-                            }
-                        }
+            for tab in engine.list_tabs().into_iter().filter(|t| t.profile_id == profile) {
+                if let Some(err) = apply_tab_extensions(engine, store, &tab.id, profile) {
+                    if ext_error.is_none() {
+                        ext_error = Some(err);
                     }
-                }
-                Err(e) => {
-                    eprintln!("herdr-browser: list_extensions failed: {e:#}");
-                    ext_error = Some(format!("{e:#}"));
                 }
             }
             Ok(json!({ "ok": true, "extensions_error": ext_error }))
@@ -2563,5 +2541,119 @@ mod tests {
             normalize_url("rust webkit"),
             "https://www.google.com/search?q=rust+webkit"
         );
+    }
+
+    #[test]
+    fn missing_extension_diagnostic_reports_once_until_reset() {
+        let mut reported = std::collections::HashSet::new();
+        let exts = vec![herdr_browser::storage::UserExtension {
+            id: "testext".into(),
+            profile_id: "default".into(),
+            name: "Test".into(),
+            version: "1.0".into(),
+            description: String::new(),
+            enabled: true,
+            script_path: "/tmp/nonexistent-testext-12345.js".into(),
+            run_at: "document_start".into(),
+            matches: vec!["https://*/*".into()],
+        }];
+        let (filtered1, pre1) = filter_unreported_extensions(&exts, &reported);
+        assert_eq!(filtered1.len(), 1);
+        assert!(pre1.is_none());
+        let first = record_extension_warnings(
+            vec![("testext".into(), "extension 'testext' skipped".into())],
+            &mut reported,
+        );
+        assert!(first.is_some());
+
+        // Subsequent tab skips already-reported missing extension without re-reading or spamming.
+        let (filtered2, _) = filter_unreported_extensions(&exts, &reported);
+        assert!(filtered2.is_empty());
+
+        // Resetting on upsert/toggle allows reporting again.
+        reported.remove("testext");
+        let (filtered3, _) = filter_unreported_extensions(&exts, &reported);
+        assert_eq!(filtered3.len(), 1);
+    }
+}
+
+fn reported_missing_extensions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static REPORTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    REPORTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn clear_reported_missing_extension(id: &str) {
+    if let Ok(mut set) = reported_missing_extensions().lock() {
+        set.remove(id);
+    }
+}
+
+fn filter_unreported_extensions(
+    exts: &[UserExtension],
+    reported: &std::collections::HashSet<String>,
+) -> (Vec<UserExtension>, Option<String>) {
+    let mut filtered = Vec::with_capacity(exts.len());
+    for ext in exts {
+        if ext.enabled && reported.contains(&ext.id) && !std::path::Path::new(&ext.script_path).is_file() {
+            continue;
+        }
+        filtered.push(ext.clone());
+    }
+    (filtered, None)
+}
+
+fn record_extension_warnings(
+    warnings: Vec<(String, String)>,
+    reported: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    let mut fresh = Vec::new();
+    for (id, diag) in warnings {
+        if reported.insert(id) {
+            fresh.push(diag);
+        }
+    }
+    if fresh.is_empty() {
+        None
+    } else {
+        Some(fresh.join("; "))
+    }
+}
+
+fn apply_tab_extensions(
+    engine: &WebKitEngine,
+    store: &BrowserStore,
+    tab_id: &str,
+    profile: &str,
+) -> Option<String> {
+    let exts = match store.list_extensions(profile) {
+        Ok(exts) => exts,
+        Err(e) => {
+            let err = format!("{e:#}");
+            eprintln!("herdr-browser: list_extensions failed: {err}");
+            return Some(err);
+        }
+    };
+    let filtered = {
+        let reported = reported_missing_extensions().lock().ok()?;
+        filter_unreported_extensions(&exts, &reported).0
+    };
+    match engine.apply_extensions_with_warnings(tab_id, &filtered) {
+        Ok(warnings) => {
+            let diag = if let Ok(mut reported) = reported_missing_extensions().lock() {
+                record_extension_warnings(warnings, &mut reported)
+            } else {
+                None
+            };
+            if let Some(err) = &diag {
+                eprintln!("herdr-browser: {err}");
+            }
+            diag
+        }
+        Err(e) => {
+            let err = format!("{e:#}");
+            eprintln!("herdr-browser: apply_extensions failed: {err}");
+            Some(err)
+        }
     }
 }

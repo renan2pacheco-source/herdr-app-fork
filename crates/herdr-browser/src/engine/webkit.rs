@@ -705,30 +705,52 @@ impl WebKitEngine {
     }
 
     pub fn apply_extensions(&self, tab_id: &str, exts: &[UserExtension]) -> Result<()> {
+        let _ = self.apply_extensions_with_warnings(tab_id, exts)?;
+        Ok(())
+    }
+
+    /// Injects enabled extensions into `tab_id`, skipping any whose script file is
+    /// missing or unreadable so one orphaned entry never blocks other extensions
+    /// or breaks tab creation. Returns `(extension_id, diagnostic)` for skipped items.
+    pub fn apply_extensions_with_warnings(
+        &self,
+        tab_id: &str,
+        exts: &[UserExtension],
+    ) -> Result<Vec<(String, String)>> {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         tab.ucm.remove_all_scripts();
         Self::install_builtin_scripts(&tab.ucm);
+        let mut warnings = Vec::new();
         for ext in exts.iter().filter(|e| e.enabled) {
-            let source = std::fs::read_to_string(&ext.script_path)
-                .with_context(|| format!("reading extension script {}", ext.script_path))?;
-            {
-                let time = if ext.run_at == "document_start" {
-                    UserScriptInjectionTime::Start
-                } else {
-                    UserScriptInjectionTime::End
-                };
-                let allow: Vec<&str> = ext.matches.iter().map(String::as_str).collect();
-                let script = UserScript::new(
-                    &source,
-                    UserContentInjectedFrames::TopFrame,
-                    time,
-                    &allow,
-                    &[],
-                );
-                tab.ucm.add_script(&script);
-            }
+            let source = match std::fs::read_to_string(&ext.script_path) {
+                Ok(src) => src,
+                Err(err) => {
+                    warnings.push((
+                        ext.id.clone(),
+                        format!(
+                            "extension '{}' skipped: missing or unreadable script {} ({err})",
+                            ext.id, ext.script_path
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let time = if ext.run_at == "document_start" {
+                UserScriptInjectionTime::Start
+            } else {
+                UserScriptInjectionTime::End
+            };
+            let allow: Vec<&str> = ext.matches.iter().map(String::as_str).collect();
+            let script = UserScript::new(
+                &source,
+                UserContentInjectedFrames::TopFrame,
+                time,
+                &allow,
+                &[],
+            );
+            tab.ucm.add_script(&script);
         }
-        Ok(())
+        Ok(warnings)
     }
 
     pub fn capture_frames(&mut self) {
@@ -3204,6 +3226,50 @@ mod tests {
             let hdr_w = u32::from_le_bytes(shm_bytes[0..4].try_into().unwrap());
             let hdr_h = u32::from_le_bytes(shm_bytes[4..8].try_into().unwrap());
             assert_eq!((hdr_w, hdr_h), (600, 800));
+        });
+    }
+
+    #[test]
+    fn apply_extensions_skips_missing_script_without_blocking_valid_extensions() {
+        run_on_gtk_thread(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+                return;
+            };
+            let valid_script = tmp.path().join("valid.js");
+            std::fs::write(&valid_script, "window.__herdrExtOk = true;").unwrap();
+            let missing_script = tmp.path().join("deleted-testext.js");
+
+            let exts = vec![
+                UserExtension {
+                    id: "testext".into(),
+                    profile_id: "default".into(),
+                    name: "Alpha Missing".into(),
+                    version: "1.0".into(),
+                    description: String::new(),
+                    enabled: true,
+                    script_path: missing_script.to_string_lossy().into_owned(),
+                    run_at: "document_start".into(),
+                    matches: vec!["https://*/*".into()],
+                },
+                UserExtension {
+                    id: "validext".into(),
+                    profile_id: "default".into(),
+                    name: "Beta Valid".into(),
+                    version: "1.0".into(),
+                    description: String::new(),
+                    enabled: true,
+                    script_path: valid_script.to_string_lossy().into_owned(),
+                    run_at: "document_start".into(),
+                    matches: vec!["https://*/*".into()],
+                },
+            ];
+
+            let tab = engine.create_tab("default", "about:blank").unwrap();
+            let warnings = engine.apply_extensions_with_warnings(&tab.id, &exts).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].0, "testext");
+            assert!(warnings[0].1.contains("deleted-testext.js"));
         });
     }
 }
