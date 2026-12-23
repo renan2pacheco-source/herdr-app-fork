@@ -1,0 +1,5 @@
+{
+  "name": "mobile-qr-qa",
+  "title": "Mobile QR (QA Loopback)",
+  "description": "Disposable QA-only loopback QR pairing preview (127.0.0.1 only, synthetic data)"
+}
