@@ -2410,36 +2410,6 @@ fn read_shm_frame_bytes(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, bytes[8..].to_vec()))
 }
 
-fn consumer_leases() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static LEASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    LEASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn acquire_consumer_lease() -> String {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = format!(
-        "consumer-{}",
-        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    if let Ok(mut set) = consumer_leases().lock() {
-        set.insert(id.clone());
-    }
-    id
-}
-
-fn renew_consumer_lease(id: &str) -> bool {
-    consumer_leases()
-        .lock()
-        .is_ok_and(|set| set.contains(id))
-}
-
-fn release_consumer_lease(id: &str) -> bool {
-    consumer_leases()
-        .lock()
-        .is_ok_and(|mut set| set.remove(id))
-}
-
 fn print_agent_help() {
     println!("{}", agent_help_text());
 }
@@ -2469,16 +2439,6 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn consumer_lease_lifecycle_acquire_renew_release() {
-        let id = acquire_consumer_lease();
-        assert!(id.starts_with("consumer-"));
-        assert!(renew_consumer_lease(&id));
-        assert!(release_consumer_lease(&id));
-        assert!(!renew_consumer_lease(&id));
-        assert!(!release_consumer_lease(&id));
-    }
 
     #[test]
     fn read_shm_frame_bytes_reads_ring_and_legacy_formats() {
