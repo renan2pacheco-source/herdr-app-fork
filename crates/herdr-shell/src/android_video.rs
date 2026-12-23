@@ -211,7 +211,23 @@ fn resolve_adb_executable(
     crate::process::resolve_executable("adb", path)
 }
 
+fn adb_prefix_args(endpoint: &AdbEndpoint, serial: &str) -> Vec<String> {
+    let mut args = match endpoint {
+        AdbEndpoint::Local => Vec::new(),
+        AdbEndpoint::RemoteTcp { host, port } => {
+            vec!["-H".to_owned(), host.clone(), "-P".to_owned(), port.to_string()]
+        }
+    };
+    args.push("-s".to_owned());
+    args.push(serial.to_owned());
+    args
+}
+
 fn scrcpy_server_arguments(scid: u32) -> Vec<String> {
+    scrcpy_server_arguments_for(scid, false)
+}
+
+fn scrcpy_server_arguments_for(scid: u32, tunnel_forward: bool) -> Vec<String> {
     [
         SCRCPY_SERVER_VERSION.to_owned(),
         format!("scid={:08x}", scid & 0x7fff_ffff),
@@ -219,7 +235,7 @@ fn scrcpy_server_arguments(scid: u32) -> Vec<String> {
         "audio=false".to_owned(),
         "control=true".to_owned(),
         "cleanup=true".to_owned(),
-        "tunnel_forward=false".to_owned(),
+        format!("tunnel_forward={tunnel_forward}"),
         "video_codec=h264".to_owned(),
         "max_size=1280".to_owned(),
         "video_bit_rate=8000000".to_owned(),
@@ -228,49 +244,77 @@ fn scrcpy_server_arguments(scid: u32) -> Vec<String> {
 }
 
 fn adb_push_arguments(serial: &str, local_path: &str) -> Vec<String> {
-    [
-        "-s".to_owned(),
-        serial.to_owned(),
+    adb_push_arguments_for(&AdbEndpoint::Local, serial, local_path)
+}
+
+fn adb_push_arguments_for(endpoint: &AdbEndpoint, serial: &str, local_path: &str) -> Vec<String> {
+    let mut args = adb_prefix_args(endpoint, serial);
+    args.extend([
         "push".to_owned(),
         local_path.to_owned(),
         SCRCPY_SERVER_DEVICE_PATH.to_owned(),
-    ]
-    .into()
+    ]);
+    args
 }
 
 fn adb_reverse_arguments(serial: &str, scid: u32, port: u16) -> Vec<String> {
-    [
-        "-s".to_owned(),
-        serial.to_owned(),
+    adb_reverse_arguments_for(&AdbEndpoint::Local, serial, scid, port)
+}
+
+fn adb_reverse_arguments_for(endpoint: &AdbEndpoint, serial: &str, scid: u32, port: u16) -> Vec<String> {
+    let mut args = adb_prefix_args(endpoint, serial);
+    args.extend([
         "reverse".to_owned(),
         format!("localabstract:scrcpy_{:08x}", scid & 0x7fff_ffff),
         format!("tcp:{port}"),
-    ]
-    .into()
+    ]);
+    args
 }
 
 fn adb_remove_reverse_arguments(serial: &str, scid: u32) -> Vec<String> {
-    [
-        "-s".to_owned(),
-        serial.to_owned(),
+    adb_remove_reverse_arguments_for(&AdbEndpoint::Local, serial, scid)
+}
+
+fn adb_remove_reverse_arguments_for(endpoint: &AdbEndpoint, serial: &str, scid: u32) -> Vec<String> {
+    let mut args = adb_prefix_args(endpoint, serial);
+    args.extend([
         "reverse".to_owned(),
         "--remove".to_owned(),
         format!("localabstract:scrcpy_{:08x}", scid & 0x7fff_ffff),
-    ]
-    .into()
+    ]);
+    args
+}
+
+fn adb_forward_arguments_for(endpoint: &AdbEndpoint, serial: &str, scid: u32, port: u16) -> Vec<String> {
+    let mut args = adb_prefix_args(endpoint, serial);
+    args.extend([
+        "forward".to_owned(),
+        format!("tcp:{port}"),
+        format!("localabstract:scrcpy_{:08x}", scid & 0x7fff_ffff),
+    ]);
+    args
+}
+
+fn adb_remove_forward_arguments_for(endpoint: &AdbEndpoint, serial: &str, port: u16) -> Vec<String> {
+    let mut args = adb_prefix_args(endpoint, serial);
+    args.extend(["forward".to_owned(), "--remove".to_owned(), format!("tcp:{port}")]);
+    args
 }
 
 fn adb_server_arguments(serial: &str, scid: u32) -> Vec<String> {
-    let mut arguments = vec![
-        "-s".to_owned(),
-        serial.to_owned(),
+    adb_server_arguments_for(&AdbEndpoint::Local, serial, scid, false)
+}
+
+fn adb_server_arguments_for(endpoint: &AdbEndpoint, serial: &str, scid: u32, tunnel_forward: bool) -> Vec<String> {
+    let mut arguments = adb_prefix_args(endpoint, serial);
+    arguments.extend([
         "shell".to_owned(),
         format!("CLASSPATH={SCRCPY_SERVER_DEVICE_PATH}"),
         "app_process".to_owned(),
         "/".to_owned(),
         "com.genymobile.scrcpy.Server".to_owned(),
-    ];
-    arguments.extend(scrcpy_server_arguments(scid));
+    ]);
+    arguments.extend(scrcpy_server_arguments_for(scid, tunnel_forward));
     arguments
 }
 
@@ -439,9 +483,78 @@ pub(crate) struct ScrcpySessionRegistry {
 #[derive(Clone)]
 pub(crate) struct ScrcpySession(Arc<ScrcpySessionShared>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdbEndpoint {
+    Local,
+    RemoteTcp { host: String, port: u16 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedDeviceTarget {
+    pub(crate) key: String,
+    pub(crate) endpoint: AdbEndpoint,
+    pub(crate) serial: String,
+}
+
+fn valid_adb_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+pub(crate) fn parse_device_target(raw: &str) -> Result<ParsedDeviceTarget, &'static str> {
+    if let Some(serial) = raw.strip_prefix("local:") {
+        if !valid_adb_serial(serial) {
+            return Err("invalid Android device serial");
+        }
+        return Ok(ParsedDeviceTarget {
+            key: format!("local:{serial}"),
+            endpoint: AdbEndpoint::Local,
+            serial: serial.to_owned(),
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("remote:") {
+        let parts: Vec<&str> = rest.splitn(3, ':').collect();
+        let (host, port, serial) = match parts.as_slice() {
+            [host, port_str, serial] if port_str.chars().all(|c| c.is_ascii_digit()) => {
+                let port = port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or("invalid remote ADB port")?;
+                (*host, port, *serial)
+            }
+            [host, serial] => (*host, 5037u16, *serial),
+            _ => return Err("invalid remote Android device target"),
+        };
+        if !valid_adb_host(host) || !valid_adb_serial(serial) {
+            return Err("invalid remote Android device target");
+        }
+        return Ok(ParsedDeviceTarget {
+            key: format!("remote:{host}:{port}:{serial}"),
+            endpoint: AdbEndpoint::RemoteTcp {
+                host: host.to_owned(),
+                port,
+            },
+            serial: serial.to_owned(),
+        });
+    }
+    if !valid_adb_serial(raw) {
+        return Err("invalid Android device serial");
+    }
+    Ok(ParsedDeviceTarget {
+        key: format!("local:{raw}"),
+        endpoint: AdbEndpoint::Local,
+        serial: raw.to_owned(),
+    })
+}
+
 struct ScrcpySessionShared {
     id: u64,
     serial: String,
+    endpoint: AdbEndpoint,
     stopping: AtomicBool,
     owners: AtomicUsize,
     adb_cancellation: crate::process::Cancellation,
@@ -465,15 +578,13 @@ struct ScrcpySessionState {
 }
 
 impl ScrcpySessionRegistry {
-    /// Reserve one live session per exact ADB serial. `started` is false when
+    /// Reserve one live session per exact (endpoint, serial) target. `started` is false when
     /// an active owner already exists and is reused.
-    pub(crate) fn reserve(&self, serial: &str) -> Result<(ScrcpySession, bool), &'static str> {
-        if !valid_adb_serial(serial) {
-            return Err("invalid Android device serial");
-        }
+    pub(crate) fn reserve(&self, target: &str) -> Result<(ScrcpySession, bool), &'static str> {
+        let parsed = parse_device_target(target)?;
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, session| session.strong_count() > 0);
-        if let Some(session) = sessions.get(serial).and_then(Weak::upgrade) {
+        if let Some(session) = sessions.get(&parsed.key).and_then(Weak::upgrade) {
             let active = matches!(
                 session.state.lock().unwrap().status,
                 ScrcpySessionStatus::Starting | ScrcpySessionStatus::Ready
@@ -484,7 +595,8 @@ impl ScrcpySessionRegistry {
         }
         let session = Arc::new(ScrcpySessionShared {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
-            serial: serial.to_owned(),
+            serial: parsed.serial,
+            endpoint: parsed.endpoint,
             stopping: AtomicBool::new(false),
             owners: AtomicUsize::new(0),
             adb_cancellation: crate::process::Cancellation::new(),
@@ -508,7 +620,7 @@ impl ScrcpySessionRegistry {
             }),
             changed: Condvar::new(),
         });
-        sessions.insert(serial.to_owned(), Arc::downgrade(&session));
+        sessions.insert(parsed.key, Arc::downgrade(&session));
         let mut by_id = self.by_id.lock().unwrap();
         by_id.retain(|_, s| s.strong_count() > 0);
         by_id.insert(session.id, Arc::downgrade(&session));
@@ -944,6 +1056,8 @@ fn run_scrcpy_session_inner(session: &ScrcpySession) -> Result<(), String> {
         }
     }
 
+    let endpoint = session.0.endpoint.clone();
+    let tunnel_forward = matches!(endpoint, AdbEndpoint::RemoteTcp { .. });
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| "opening the local scrcpy socket failed".to_owned())?;
     listener
@@ -957,37 +1071,95 @@ fn run_scrcpy_session_inner(session: &ScrcpySession) -> Result<(), String> {
     let artifact = materialize_scrcpy_server(session.id())?;
     run_adb(
         &adb,
-        &adb_push_arguments(&session.0.serial, artifact.path_string()?),
+        &adb_push_arguments_for(&endpoint, &session.0.serial, artifact.path_string()?),
         session.0.adb_cancellation.clone(),
     )?;
     drop(artifact);
+    if tunnel_forward {
+        drop(listener);
+        run_adb(
+            &adb,
+            &adb_forward_arguments_for(&endpoint, &session.0.serial, scid, port),
+            session.0.adb_cancellation.clone(),
+        )?;
+        if session.0.stopping.load(Ordering::Acquire) {
+            let _ = run_adb(
+                &adb,
+                &adb_remove_forward_arguments_for(&endpoint, &session.0.serial, port),
+                crate::process::Cancellation::new(),
+            );
+            return Ok(());
+        }
+        let mut cmd = Command::new(&adb);
+        cmd.args(adb_server_arguments_for(&endpoint, &session.0.serial, scid, true))
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for key in ["PATH", "HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut server = match cmd.spawn() {
+            Ok(server) => server,
+            Err(_) => {
+                let _ = run_adb(
+                    &adb,
+                    &adb_remove_forward_arguments_for(&endpoint, &session.0.serial, port),
+                    crate::process::Cancellation::new(),
+                );
+                return Err("launching scrcpy on the selected device failed".to_owned());
+            }
+        };
+        let result = serve_scrcpy_stream_with(
+            session,
+            ScrcpyTransport::Forward(port),
+            &mut server,
+            &worker,
+            &frames,
+        );
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = run_adb(
+            &adb,
+            &adb_remove_forward_arguments_for(&endpoint, &session.0.serial, port),
+            crate::process::Cancellation::new(),
+        );
+        return result;
+    }
+
     run_adb(
         &adb,
-        &adb_reverse_arguments(&session.0.serial, scid, port),
+        &adb_reverse_arguments_for(&endpoint, &session.0.serial, scid, port),
         session.0.adb_cancellation.clone(),
     )?;
     if session.0.stopping.load(Ordering::Acquire) {
         let _ = run_adb(
             &adb,
-            &adb_remove_reverse_arguments(&session.0.serial, scid),
+            &adb_remove_reverse_arguments_for(&endpoint, &session.0.serial, scid),
             crate::process::Cancellation::new(),
         );
         return Ok(());
     }
 
-    let mut server = match Command::new(&adb)
-        .args(adb_server_arguments(&session.0.serial, scid))
+    let mut cmd = Command::new(&adb);
+    cmd.args(adb_server_arguments_for(&endpoint, &session.0.serial, scid, false))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    for key in ["PATH", "HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut server = match cmd.spawn() {
         Ok(server) => server,
         Err(_) => {
             let _ = run_adb(
                 &adb,
-                &adb_remove_reverse_arguments(&session.0.serial, scid),
+                &adb_remove_reverse_arguments_for(&endpoint, &session.0.serial, scid),
                 crate::process::Cancellation::new(),
             );
             return Err("launching scrcpy on the selected device failed".to_owned());
@@ -998,7 +1170,7 @@ fn run_scrcpy_session_inner(session: &ScrcpySession) -> Result<(), String> {
     let _ = server.wait();
     let _ = run_adb(
         &adb,
-        &adb_remove_reverse_arguments(&session.0.serial, scid),
+        &adb_remove_reverse_arguments_for(&endpoint, &session.0.serial, scid),
         crate::process::Cancellation::new(),
     );
     result
@@ -1037,6 +1209,30 @@ fn materialize_scrcpy_server(session_id: u64) -> Result<TempServerArtifact, Stri
     Ok(TempServerArtifact(path))
 }
 
+fn classify_adb_error(stderr: &str, stdout: &str) -> String {
+    let raw = if !stderr.trim().is_empty() { stderr } else { stdout };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("unauthorized") {
+        return "ADB device is unauthorized (accept USB/ADB debugging prompt)".to_owned();
+    }
+    if lower.contains("offline") {
+        return "ADB device is offline".to_owned();
+    }
+    if lower.contains("not found") {
+        return "ADB device was not found".to_owned();
+    }
+    if lower.contains("cannot bind") || lower.contains("address already in use") {
+        return "ADB port forward failed (address already in use)".to_owned();
+    }
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("ADB operation failed for the selected serial");
+    let capped: String = line.chars().take(160).collect();
+    format!("ADB error: {capped}")
+}
+
 fn run_adb(
     adb: &PathBuf,
     arguments: &[String],
@@ -1054,7 +1250,60 @@ fn run_adb(
     if output.code == 0 {
         Ok(())
     } else {
-        Err("ADB operation failed for the selected serial".to_owned())
+        Err(classify_adb_error(&output.stderr, &output.stdout))
+    }
+}
+
+enum ScrcpyTransport<'a> {
+    Reverse(&'a TcpListener),
+    Forward(u16),
+}
+
+fn open_scrcpy_socket(
+    transport: &ScrcpyTransport<'_>,
+    session: &ScrcpySession,
+    server: &mut Child,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    match transport {
+        ScrcpyTransport::Reverse(listener) => accept_scrcpy_socket(listener, session, server, deadline),
+        ScrcpyTransport::Forward(port) => connect_scrcpy_forward_socket(*port, session, server, deadline),
+    }
+}
+
+fn connect_scrcpy_forward_socket(
+    port: u16,
+    session: &ScrcpySession,
+    server: &mut Child,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    loop {
+        if session.0.stopping.load(Ordering::Acquire) {
+            return Err("session stopped during scrcpy startup".to_owned());
+        }
+        if server
+            .try_wait()
+            .map_err(|_| "checking scrcpy startup failed".to_owned())?
+            .is_some()
+        {
+            return Err("scrcpy server exited before connecting".to_owned());
+        }
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .map_err(|_| "configuring scrcpy socket reads failed".to_owned())?;
+            stream
+                .set_nodelay(true)
+                .map_err(|_| "configuring scrcpy socket latency failed".to_owned())?;
+            stream
+                .set_write_timeout(Some(Duration::from_millis(250)))
+                .map_err(|_| "configuring scrcpy control writes failed".to_owned())?;
+            return Ok(stream);
+        }
+        if Instant::now() >= deadline {
+            return Err("scrcpy forward connection timed out".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1143,8 +1392,18 @@ fn serve_scrcpy_stream(
     worker: &DecoderWorker,
     frames: &NewestFrameReceiver,
 ) -> Result<(), String> {
+    serve_scrcpy_stream_with(session, ScrcpyTransport::Reverse(listener), server, worker, frames)
+}
+
+fn serve_scrcpy_stream_with(
+    session: &ScrcpySession,
+    transport: ScrcpyTransport<'_>,
+    server: &mut Child,
+    worker: &DecoderWorker,
+    frames: &NewestFrameReceiver,
+) -> Result<(), String> {
     let startup_deadline = Instant::now() + Duration::from_secs(15);
-    let mut video = accept_scrcpy_socket(listener, session, server, startup_deadline)?;
+    let mut video = open_scrcpy_socket(&transport, session, server, startup_deadline)?;
     let mut device_name = [0; 64];
     read_scrcpy_exact(
         &mut video,
@@ -1159,7 +1418,7 @@ fn serve_scrcpy_stream(
         .map_err(|_| "scrcpy server sent invalid H.264 metadata".to_owned())?;
     session.set_metadata(metadata);
 
-    let control = accept_scrcpy_socket(listener, session, server, startup_deadline)?;
+    let control = open_scrcpy_socket(&transport, session, server, startup_deadline)?;
     *session.0.control.lock().unwrap() = Some(control);
 
     let mut parser = ScrcpyPacketParser::default();
@@ -2146,6 +2405,86 @@ mod tests {
             ]
         );
         assert_eq!(server[7], "2.4");
+    }
+
+    #[test]
+    fn parse_device_target_separates_local_and_remote_endpoints() {
+        let bare = parse_device_target("emulator-5554").unwrap();
+        assert_eq!(bare.key, "local:emulator-5554");
+        assert_eq!(bare.endpoint, AdbEndpoint::Local);
+        assert_eq!(bare.serial, "emulator-5554");
+
+        let explicit_local = parse_device_target("local:emulator-5554").unwrap();
+        assert_eq!(explicit_local, bare);
+
+        let remote = parse_device_target("remote:10.0.0.2:5555:emulator-5554").unwrap();
+        assert_eq!(remote.key, "remote:10.0.0.2:5555:emulator-5554");
+        assert_eq!(
+            remote.endpoint,
+            AdbEndpoint::RemoteTcp {
+                host: "10.0.0.2".to_owned(),
+                port: 5555,
+            }
+        );
+        assert_eq!(remote.serial, "emulator-5554");
+
+        let default_port = parse_device_target("remote:vps-host:emulator-5554").unwrap();
+        assert_eq!(
+            default_port.endpoint,
+            AdbEndpoint::RemoteTcp {
+                host: "vps-host".to_owned(),
+                port: 5037,
+            }
+        );
+        assert!(parse_device_target("remote:vps:0:emulator-5554").is_err());
+    }
+
+    #[test]
+    fn scrcpy_sessions_isolate_local_and_remote_with_same_serial() {
+        let sessions = ScrcpySessionRegistry::default();
+        let (local, started_local) = sessions.reserve("local:emulator-5554").unwrap();
+        let (remote, started_remote) = sessions.reserve("remote:10.0.0.2:5037:emulator-5554").unwrap();
+        assert!(started_local);
+        assert!(started_remote);
+        assert_ne!(local.id(), remote.id());
+        let (reused_local, restarted) = sessions.reserve("emulator-5554").unwrap();
+        assert!(!restarted);
+        assert_eq!(reused_local.id(), local.id());
+    }
+
+    #[test]
+    fn classify_adb_error_preserves_sanitized_cause() {
+        assert!(classify_adb_error("error: device offline\n", "").contains("offline"));
+        assert!(classify_adb_error("error: device unauthorized.", "").contains("unauthorized"));
+        assert!(classify_adb_error("adb: device 'emulator-5554' not found", "").contains("not found"));
+        assert!(classify_adb_error("adb: error: cannot bind listener: Address already in use", "").contains("forward"));
+        assert_eq!(classify_adb_error("custom failure line\nsecond line", ""), "ADB error: custom failure line");
+    }
+
+    #[test]
+    fn remote_endpoint_uses_adb_host_port_and_tunnel_forward() {
+        let endpoint = AdbEndpoint::RemoteTcp {
+            host: "10.0.0.2".to_owned(),
+            port: 5037,
+        };
+        let forward = adb_forward_arguments_for(&endpoint, "emulator-5554", 1234, 27183);
+        assert_eq!(
+            forward,
+            [
+                "-H",
+                "10.0.0.2",
+                "-P",
+                "5037",
+                "-s",
+                "emulator-5554",
+                "forward",
+                "tcp:27183",
+                "localabstract:scrcpy_000004d2"
+            ]
+        );
+        let server = adb_server_arguments_for(&endpoint, "emulator-5554", 1234, true);
+        assert!(server.contains(&"tunnel_forward=true".to_owned()));
+        assert_eq!(&server[..6], ["-H", "10.0.0.2", "-P", "5037", "-s", "emulator-5554"]);
     }
 
     #[test]
