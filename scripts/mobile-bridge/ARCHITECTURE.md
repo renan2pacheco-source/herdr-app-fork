@@ -19,3 +19,15 @@
    - Connect the dedicated bridge process to `hc connect` over the local Unix socket using a strict capability-checked RPC adapter (start read-only: `ls`, `get`, `read`; require explicit user opt-in/scope for `send` or `mailbox`).
 4. **Desktop UI Lifecycle:**
    - Desktop renders the QR SVG only after the bridge confirms a bound reachable endpoint and active invite TTL, and automatically clears the QR on expiry, consumption, or bridge stop.
+
+## Exact Commands for Future Physical Phone Test (When Authorized)
+1. Start private TLS proxy (example with Tailscale, not run automatically):
+   - `tailscale serve --bg --https=8443 http://127.0.0.1:48990`
+2. Enable opt-in in `~/.config/herdr-app/settings.json`:
+   - `{"mobile_bridge":{"enabled":true,"mode":"private_wss","private_endpoint":"wss://<your-tailnet-host>.ts.net:8443"}}`
+3. Start the bridge daemon and issue an on-demand one-time QR:
+   - `bun run scripts/mobile-bridge/launcher.ts start --local-port 48990`
+   - `bun run scripts/mobile-bridge/launcher.ts pair`
+4. Open the Desktop overlay (`herdr-app do mobile.pair`), scan with the phone on the same tailnet, and revoke/stop when done:
+   - `bun run scripts/mobile-bridge/launcher.ts revoke --device <deviceId>`
+   - `bun run scripts/mobile-bridge/launcher.ts stop`

@@ -1,7 +1,16 @@
 {
   "name": "herdr-mobile-bridge",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "herdr-mobile-bridge": "./launcher.ts"
+  },
+  "scripts": {
+    "test": "bun test bridge.test.ts hc-adapter.test.ts launcher.test.ts",
+    "start": "bun run ./launcher.ts start",
+    "status": "bun run ./launcher.ts status"
+  },
   "dependencies": {
     "qrcode": "1.5.4",
     "tweetnacl": "1.0.3",

@@ -8,6 +8,7 @@ import { E2EEChannel } from "./vendor-protocol/e2ee-channel.mjs";
 import {
   DEFAULT_MOBILE_BRIDGE_CONFIG,
   validateBridgeConfig,
+  validatePrivateWssEndpoint,
   type MobileBridgeConfig,
 } from "./config.ts";
 
@@ -36,6 +37,8 @@ export interface LoopbackBridgeOptions {
   config?: MobileBridgeConfig;
   stateDir?: string;
   qrSvgPath?: string;
+  listenPort?: number;
+  issueOnStart?: boolean;
   now?: () => number;
   ttlMs?: number;
   runHcReadOnly: (args: string[]) => Promise<unknown>;
@@ -43,11 +46,13 @@ export interface LoopbackBridgeOptions {
 
 export interface LoopbackMobileBridge {
   endpoint: string;
+  advertisedEndpoint: string;
   publicKeyB64: string;
   oneTimeToken: string;
   expiresAt: number;
   pairingUrl: string;
   qrSvg: string;
+  hasActiveInvite: () => boolean;
   issueInvite: (ttlMs?: number) => Promise<{ oneTimeToken: string; expiresAt: number; pairingUrl: string; qrSvg: string }>;
   expireOrCleanupQrIfNeeded: () => boolean;
   listDevices: () => string[];
@@ -157,11 +162,18 @@ export async function startLoopbackMobileBridge(
   const persisted = loadOrInitState(stateDir);
   const publicKeyB64 = Buffer.from(persisted.keyPair.publicKey).toString("base64");
 
-  let currentInvite: { token: string; expiresAt: number; consumed: boolean } = {
-    token: randomBytes(24).toString("hex"),
-    expiresAt: now() + defaultTtlMs,
-    consumed: false,
-  };
+  const issueOnStart = opts.issueOnStart ?? true;
+  let currentInvite: { token: string; expiresAt: number; consumed: boolean } = issueOnStart
+    ? {
+        token: randomBytes(24).toString("hex"),
+        expiresAt: now() + defaultTtlMs,
+        consumed: false,
+      }
+    : {
+        token: "",
+        expiresAt: 0,
+        consumed: true,
+      };
 
   const inviteSockets = new Set<WebSocket>();
   const deviceSockets = new Map<string, Set<WebSocket>>();
@@ -181,7 +193,7 @@ export async function startLoopbackMobileBridge(
     return false;
   };
 
-  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  const server = new WebSocketServer({ host: "127.0.0.1", port: opts.listenPort ?? 0 });
 
   server.on("connection", (ws: WebSocket) => {
     allSockets.add(ws);
@@ -422,12 +434,16 @@ export async function startLoopbackMobileBridge(
     throw new Error("failed to bind loopback bridge port");
   }
   const endpoint = `ws://127.0.0.1:${port}`;
+  const advertisedEndpoint =
+    cfg.mode === "private_wss" && cfg.privateEndpoint
+      ? validatePrivateWssEndpoint(cfg.privateEndpoint)
+      : endpoint;
 
   const buildOfferUrl = (token: string) =>
     `orca://pair?code=${toBase64UrlNoPad(
       JSON.stringify({
         v: 2,
-        endpoint,
+        endpoint: advertisedEndpoint,
         deviceToken: token,
         publicKeyB64,
         scope: "mobile",
@@ -443,16 +459,20 @@ export async function startLoopbackMobileBridge(
     return svg;
   };
 
-  const pairingUrl = buildOfferUrl(currentInvite.token);
-  const qrSvg = await writeQrIfConfigured(pairingUrl);
+  const pairingUrl = issueOnStart ? buildOfferUrl(currentInvite.token) : "";
+  const qrSvg = issueOnStart ? await writeQrIfConfigured(pairingUrl) : "";
 
   return {
     endpoint,
+    advertisedEndpoint,
     publicKeyB64,
     oneTimeToken: currentInvite.token,
     expiresAt: currentInvite.expiresAt,
     pairingUrl,
     qrSvg,
+    hasActiveInvite() {
+      return !currentInvite.consumed && currentInvite.token.length > 0 && now() <= currentInvite.expiresAt;
+    },
     async issueInvite(ttlMs?: number) {
       for (const s of [...inviteSockets]) {
         inviteSockets.delete(s);
