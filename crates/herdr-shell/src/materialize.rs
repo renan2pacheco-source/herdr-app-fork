@@ -4527,11 +4527,137 @@ fn selection_value(source: &str, selection: &TextViewSelection) -> crate::HostVa
     Object(fields)
 }
 
+const SHM_RING_MAGIC: &[u8; 8] = b"HRING01\0";
+const SHM_RING_HEADER_BYTES: usize = 64;
+
+#[cfg(unix)]
+struct ShmRingMapping {
+    ptr: *const u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for ShmRingMapping {}
+
+#[cfg(unix)]
+impl Drop for ShmRingMapping {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl ShmRingMapping {
+    fn open(path: &str, file_len: usize) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        if file_len < SHM_RING_HEADER_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        let map = Self {
+            ptr: ptr as *const u8,
+            len: file_len,
+        };
+        let magic = unsafe { std::slice::from_raw_parts(map.ptr, 8) };
+        if magic != SHM_RING_MAGIC {
+            return None;
+        }
+        let slot_cap = map.slot_capacity()?;
+        let needed = SHM_RING_HEADER_BYTES.checked_add(slot_cap.checked_mul(2)?)?;
+        if needed > map.len {
+            return None;
+        }
+        Some(map)
+    }
+
+    fn seq(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let ptr = unsafe { self.ptr.add(8) as *const AtomicU64 };
+        unsafe { (*ptr).load(Ordering::Acquire) }
+    }
+
+    fn active_slot(&self) -> usize {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let ptr = unsafe { self.ptr.add(16) as *const AtomicU32 };
+        (unsafe { (*ptr).load(Ordering::Acquire) } & 1) as usize
+    }
+
+    fn slot_capacity(&self) -> Option<usize> {
+        let bytes = unsafe { std::slice::from_raw_parts(self.ptr.add(20), 4) };
+        let cap = u32::from_le_bytes(bytes.try_into().ok()?) as usize;
+        (cap > 0).then_some(cap)
+    }
+
+    fn slot_dims(&self, slot: usize) -> Option<(u32, u32)> {
+        let off = if slot == 0 { 24 } else { 32 };
+        let wb = unsafe { std::slice::from_raw_parts(self.ptr.add(off), 4) };
+        let hb = unsafe { std::slice::from_raw_parts(self.ptr.add(off + 4), 4) };
+        Some((
+            u32::from_le_bytes(wb.try_into().ok()?),
+            u32::from_le_bytes(hb.try_into().ok()?),
+        ))
+    }
+
+    fn read_frame(&self, max_bytes: usize) -> Option<(u64, u32, u32, Vec<u8>)> {
+        let slot_cap = self.slot_capacity()?;
+        for _ in 0..2 {
+            let seq1 = self.seq();
+            if seq1 == 0 {
+                return None;
+            }
+            let slot = self.active_slot();
+            let (width, height) = self.slot_dims(slot)?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let expected = usize::try_from(width)
+                .ok()?
+                .checked_mul(usize::try_from(height).ok()?)?
+                .checked_mul(4)?;
+            if expected > slot_cap || expected > max_bytes {
+                return None;
+            }
+            let offset = SHM_RING_HEADER_BYTES.checked_add(slot.checked_mul(slot_cap)?)?;
+            if offset.checked_add(expected)? > self.len {
+                return None;
+            }
+            let src = unsafe { std::slice::from_raw_parts(self.ptr.add(offset), expected) };
+            let mut pixels = Vec::with_capacity(expected);
+            pixels.extend_from_slice(src);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            if self.seq() == seq1 {
+                return Some((seq1, width, height, pixels));
+            }
+        }
+        None
+    }
+}
+
 struct ShmCacheEntry {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    ring: Option<ShmRingMapping>,
+    ring_seq: u64,
     image: Arc<gpui::RenderImage>,
 }
 
@@ -4553,6 +4679,7 @@ fn read_shm_render_image_inner(
     pixel_read_succeeded: &mut bool,
 ) -> Option<Arc<gpui::RenderImage>> {
     const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_RING_FILE_BYTES: usize = 64 * 1024 * 1024 + SHM_RING_HEADER_BYTES;
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<(
             std::collections::HashMap<String, ShmCacheEntry>,
@@ -4562,7 +4689,7 @@ fn read_shm_render_image_inner(
 
     let meta = std::fs::metadata(path).ok()?;
     let len = meta.len();
-    if len < 8 || len > MAX_SHM_BYTES as u64 {
+    if len < 8 || len > MAX_RING_FILE_BYTES as u64 {
         return None;
     }
     let modified = meta.modified().ok();
@@ -4575,27 +4702,88 @@ fn read_shm_render_image_inner(
             std::collections::VecDeque::new(),
         ))
     });
+    #[cfg(unix)]
+    let mut updated_ring_frame: Option<(u64, u32, u32, Vec<u8>)> = None;
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.0.get(path)
         && entry.len == len
-        && entry.modified == modified
     {
         #[cfg(unix)]
         if entry.ino == ino {
-            *cache_hit = true;
-            return Some(Arc::clone(&entry.image));
+            if let Some(ring) = entry.ring.as_ref() {
+                if ring.seq() == entry.ring_seq && entry.ring_seq > 0 {
+                    *cache_hit = true;
+                    return Some(Arc::clone(&entry.image));
+                }
+                updated_ring_frame = ring.read_frame(MAX_SHM_BYTES);
+            } else if entry.modified == modified {
+                *cache_hit = true;
+                return Some(Arc::clone(&entry.image));
+            }
         }
         #[cfg(not(unix))]
-        {
+        if entry.modified == modified {
             *cache_hit = true;
             return Some(Arc::clone(&entry.image));
         }
+    }
+
+    #[cfg(unix)]
+    if let Some((seq, width, height, pixels)) = updated_ring_frame {
+        *pixel_read_succeeded = true;
+        let image = crate::android_video::bgra_vec_to_render_image(width, height, pixels)?;
+        if let Ok(mut guard) = cache.lock()
+            && let Some(entry) = guard.0.get_mut(path)
+            && entry.ino == ino
+        {
+            entry.ring_seq = seq;
+            entry.modified = modified;
+            entry.image = Arc::clone(&image);
+        }
+        return Some(image);
+    }
+
+    #[cfg(unix)]
+    if let Some(ring) = ShmRingMapping::open(path, len as usize) {
+        if let Some((seq, width, height, pixels)) = ring.read_frame(MAX_SHM_BYTES) {
+            *pixel_read_succeeded = true;
+            let image = crate::android_video::bgra_vec_to_render_image(width, height, pixels)?;
+            if let Ok(mut guard) = cache.lock() {
+                let is_new = !guard.0.contains_key(path);
+                guard.0.insert(
+                    path.to_owned(),
+                    ShmCacheEntry {
+                        len,
+                        modified,
+                        ino,
+                        ring: Some(ring),
+                        ring_seq: seq,
+                        image: Arc::clone(&image),
+                    },
+                );
+                if is_new {
+                    guard.1.push_back(path.to_owned());
+                    while guard.0.len() > 4 {
+                        let Some(old) = guard.1.pop_front() else { break };
+                        guard.0.remove(&old);
+                    }
+                }
+            }
+            return Some(image);
+        }
+    }
+
+    if len > MAX_SHM_BYTES as u64 {
+        return None;
     }
 
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header).ok()?;
+    if &header == SHM_RING_MAGIC {
+        return None;
+    }
     let width = u32::from_le_bytes(header[0..4].try_into().ok()?);
     let height = u32::from_le_bytes(header[4..8].try_into().ok()?);
     if width == 0 || height == 0 {
@@ -4611,7 +4799,7 @@ fn read_shm_render_image_inner(
     let mut pixels = vec![0u8; expected];
     file.read_exact(&mut pixels).ok()?;
     *pixel_read_succeeded = true;
-    let image = crate::android_video::bgra_to_render_image(width, height, &pixels)?;
+    let image = crate::android_video::bgra_vec_to_render_image(width, height, pixels)?;
     if let Ok(mut guard) = cache.lock() {
         let is_new = !guard.0.contains_key(path);
         guard.0.insert(
@@ -4621,6 +4809,9 @@ fn read_shm_render_image_inner(
                 modified,
                 #[cfg(unix)]
                 ino,
+                #[cfg(unix)]
+                ring: None,
+                ring_seq: 0,
                 image: Arc::clone(&image),
             },
         );
@@ -4633,4 +4824,48 @@ fn read_shm_render_image_inner(
         }
     }
     Some(image)
+}
+
+#[cfg(all(test, unix))]
+mod shm_ring_tests {
+    use super::*;
+
+    #[test]
+    fn read_shm_render_image_supports_ring_and_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Ring buffer format: initial load -> cache hit -> seq update -> new image.
+        let ring_path = dir.path().join("tab-ring.bgra");
+        let mut ring = vec![0u8; SHM_RING_HEADER_BYTES + 64 * 2];
+        ring[0..8].copy_from_slice(SHM_RING_MAGIC);
+        ring[8..16].copy_from_slice(&1u64.to_le_bytes());
+        ring[16..20].copy_from_slice(&0u32.to_le_bytes());
+        ring[20..24].copy_from_slice(&64u32.to_le_bytes());
+        ring[24..28].copy_from_slice(&2u32.to_le_bytes());
+        ring[28..32].copy_from_slice(&2u32.to_le_bytes());
+        ring[SHM_RING_HEADER_BYTES..SHM_RING_HEADER_BYTES + 16].fill(0xaa);
+        std::fs::write(&ring_path, &ring).unwrap();
+
+        let p = ring_path.to_str().unwrap();
+        let (mut hit, mut copied) = (false, false);
+        assert!(read_shm_render_image_inner(p, &mut hit, &mut copied).is_some());
+        assert!(!hit && copied);
+
+        let (mut hit, mut copied) = (false, false);
+        assert!(read_shm_render_image_inner(p, &mut hit, &mut copied).is_some());
+        assert!(hit && !copied);
+
+        // 2) Legacy [w, h, bgra] fallback format.
+        let legacy_path = dir.path().join("tab-legacy.bgra");
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&2u32.to_le_bytes());
+        legacy.extend_from_slice(&2u32.to_le_bytes());
+        legacy.extend_from_slice(&[0x55u8; 16]);
+        std::fs::write(&legacy_path, &legacy).unwrap();
+
+        let lp = legacy_path.to_str().unwrap();
+        let (mut hit, mut copied) = (false, false);
+        assert!(read_shm_render_image_inner(lp, &mut hit, &mut copied).is_some());
+        assert!(!hit && copied);
+    }
 }

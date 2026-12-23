@@ -389,6 +389,11 @@ enum Cmd {
         #[arg(long)]
         domain: Option<String>,
     },
+    /// Manage consumer leases
+    Consumer {
+        action: String,
+        consumer_id: Option<String>,
+    },
     /// Manage UserScript extensions
     Extensions {
         action: String,
@@ -773,6 +778,20 @@ fn main() -> Result<()> {
                     send_rpc("cookies.import", json!({ "tab_id": tab, "netscape": raw, "domain": domain }))?
                 }
                 _ => bail!("cookies action must be sources, firefox, or netscape"),
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Consumer { action, consumer_id } => {
+            let res = match action.as_str() {
+                "acquire" => send_rpc("consumer.acquire", json!({}))?,
+                "renew" => send_rpc("consumer.renew", json!({
+                    "consumer_id": consumer_id.context("consumer_id required")?
+                }))?,
+                "release" => send_rpc("consumer.release", json!({
+                    "consumer_id": consumer_id.context("consumer_id required")?
+                }))?,
+                _ => bail!("consumer action must be acquire, renew, or release"),
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -1211,7 +1230,7 @@ fn rpc_is_active(method: &str, params: &serde_json::Value) -> bool {
     }
     !matches!(
         method,
-        "tab.list" | "page.poll_events" | "settings.get" | "profile.list"
+        "tab.list" | "page.poll_events" | "settings.get" | "profile.list" | "consumer.renew"
     )
 }
 
@@ -1373,6 +1392,7 @@ fn run_daemon() -> Result<()> {
     install_signal_handlers();
     let mut pending: Vec<(UnixStream, String)> = Vec::new();
     let mut pending_waits: Vec<PendingWait> = Vec::new();
+    let mut keepalive_clients: Vec<UnixStream> = Vec::new();
     let mut shutdown = false;
 
     let settings = store.get_settings().unwrap_or_default();
@@ -1428,10 +1448,26 @@ fn run_daemon() -> Result<()> {
         let mut handled = false;
         let mut active_rpc = false;
         let mut input_rpc = false;
-        while let Ok((mut stream, _)) = listener.accept() {
+
+        // First drain ready requests on existing keep-alive client connections.
+        let mut ready_streams: Vec<UnixStream> = Vec::new();
+        let mut retained_clients: Vec<UnixStream> = Vec::new();
+        for stream in keepalive_clients.drain(..) {
+            if stream_has_readable_data(&stream) {
+                ready_streams.push(stream);
+            } else {
+                retained_clients.push(stream);
+            }
+        }
+        keepalive_clients = retained_clients;
+        while let Ok((stream, _)) = listener.accept() {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
                 continue;
             }
+            ready_streams.push(stream);
+        }
+
+        for mut stream in ready_streams {
             if let Some(line) = read_request_line(&stream, &mut engine, &store) {
                 handled = true;
                 if line.len() > herdr_browser::ipc::MAX_RPC_BYTES {
@@ -1477,6 +1513,9 @@ fn run_daemon() -> Result<()> {
                     shutdown = true;
                     break;
                 }
+                if keepalive_clients.len() < 16 {
+                    keepalive_clients.push(stream);
+                }
             }
         }
         if active_rpc {
@@ -1507,7 +1546,7 @@ fn run_daemon() -> Result<()> {
                 next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
             }
         }
-        wait_for_rpc_or_timeout(&listener, capture_poll_sleep(Instant::now(), next_capture_deadline));
+        wait_for_rpc_or_timeout(&listener, &keepalive_clients, capture_poll_sleep(Instant::now(), next_capture_deadline));
     }
     let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
     Ok(())
@@ -1540,16 +1579,34 @@ impl CaptureSchedule {
     }
 }
 
-fn wait_for_rpc_or_timeout(listener: &UnixListener, timeout: Duration) {
+fn stream_has_readable_data(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut pfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
+        fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 }
+}
+
+fn wait_for_rpc_or_timeout(listener: &UnixListener, clients: &[UnixStream], timeout: Duration) {
+    use std::os::fd::AsRawFd;
+    let mut pfds = Vec::with_capacity(1 + clients.len());
+    pfds.push(libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    for client in clients {
+        pfds.push(libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
     unsafe {
-        let _ = libc::poll(&mut pfd, 1, ms);
+        let _ = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms);
     }
 }
 
@@ -1629,10 +1686,27 @@ fn dispatch_rpc(
             let reset = p.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(engine.capture_stage_report(reset))?)
         }
+        "consumer.acquire" => Ok(json!({ "consumer_id": acquire_consumer_lease() })),
+        "consumer.renew" => {
+            let id = p.get("consumer_id").and_then(|v| v.as_str()).context("consumer_id required")?;
+            Ok(json!({ "renewed": renew_consumer_lease(id) }))
+        }
+        "consumer.release" => {
+            let id = p.get("consumer_id").and_then(|v| v.as_str()).context("consumer_id required")?;
+            Ok(json!({ "released": release_consumer_lease(id) }))
+        }
         "tab.activate" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             let tab = engine.activate_tab(tab_id)?;
             Ok(serde_json::to_value(tab)?)
+        }
+        "tab.focus" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
+            let focused = p.get("focused").and_then(|v| v.as_bool()).unwrap_or(true);
+            if focused {
+                let _ = engine.activate_tab(tab_id)?;
+            }
+            Ok(json!({ "ok": true, "tab_id": tab_id, "focused": focused }))
         }
         "tab.close" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
@@ -2081,25 +2155,8 @@ fn dispatch_rpc(
             if tab.frame_seq == 0 || !std::path::Path::new(&tab.shm_path).exists() {
                 tab = engine.ensure_frame_captured(&tab_id)?;
             }
-            let bytes = std::fs::read(&tab.shm_path).context("no frame captured yet")?;
-            anyhow::ensure!(bytes.len() >= 8, "invalid frame buffer");
-            let w = u32::from_le_bytes(bytes[0..4].try_into()?);
-            let h = u32::from_le_bytes(bytes[4..8].try_into()?);
-            let expected_len = 8usize
-                .checked_add(
-                    (w as usize)
-                        .checked_mul(h as usize)
-                        .and_then(|n| n.checked_mul(4))
-                        .context("frame size overflow")?,
-                )
-                .context("frame size overflow")?;
-            anyhow::ensure!(
-                bytes.len() == expected_len,
-                "invalid frame buffer length {} (expected {})",
-                bytes.len(),
-                expected_len
-            );
-            let mut bgra = bytes[8..].to_vec();
+            let (w, h, mut bgra) = read_shm_frame_bytes(std::path::Path::new(&tab.shm_path))?;
+            let orig_bgra = bgra.clone();
             if let Some(strokes) = p.get("strokes").and_then(|v| v.as_array()) {
                 if !strokes.is_empty() {
                     match gtk::cairo::ImageSurface::create_for_data(
@@ -2154,7 +2211,7 @@ fn dispatch_rpc(
                             }
                         }
                         Err(_) => {
-                            bgra = bytes[8..].to_vec();
+                            bgra = orig_bgra;
                         }
                     }
                 }
@@ -2290,6 +2347,77 @@ fn dispatch_rpc(
     }
 }
 
+fn read_shm_frame_bytes(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path).context("no frame captured yet")?;
+    anyhow::ensure!(bytes.len() >= 8, "invalid frame buffer");
+    if &bytes[0..8] == b"HRING01\0" {
+        anyhow::ensure!(bytes.len() >= 64, "invalid shm ring header");
+        let slot = (u32::from_le_bytes(bytes[16..20].try_into()?) & 1) as usize;
+        let slot_cap = u32::from_le_bytes(bytes[20..24].try_into()?) as usize;
+        let dim_off = if slot == 0 { 24 } else { 32 };
+        let w = u32::from_le_bytes(bytes[dim_off..dim_off + 4].try_into()?);
+        let h = u32::from_le_bytes(bytes[dim_off + 4..dim_off + 8].try_into()?);
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("frame size overflow")?;
+        anyhow::ensure!(expected <= slot_cap, "ring frame exceeds slot capacity");
+        let offset = 64usize
+            .checked_add(slot.checked_mul(slot_cap).context("ring offset overflow")?)
+            .context("ring offset overflow")?;
+        let end = offset.checked_add(expected).context("ring end overflow")?;
+        anyhow::ensure!(end <= bytes.len(), "ring frame truncated");
+        return Ok((w, h, bytes[offset..end].to_vec()));
+    }
+    let w = u32::from_le_bytes(bytes[0..4].try_into()?);
+    let h = u32::from_le_bytes(bytes[4..8].try_into()?);
+    let expected_len = 8usize
+        .checked_add(
+            (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .context("frame size overflow")?,
+        )
+        .context("frame size overflow")?;
+    anyhow::ensure!(
+        bytes.len() == expected_len,
+        "invalid frame buffer length {} (expected {})",
+        bytes.len(),
+        expected_len
+    );
+    Ok((w, h, bytes[8..].to_vec()))
+}
+
+fn consumer_leases() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LEASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LEASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn acquire_consumer_lease() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!(
+        "consumer-{}",
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    if let Ok(mut set) = consumer_leases().lock() {
+        set.insert(id.clone());
+    }
+    id
+}
+
+fn renew_consumer_lease(id: &str) -> bool {
+    consumer_leases()
+        .lock()
+        .is_ok_and(|set| set.contains(id))
+}
+
+fn release_consumer_lease(id: &str) -> bool {
+    consumer_leases()
+        .lock()
+        .is_ok_and(|mut set| set.remove(id))
+}
+
 fn print_agent_help() {
     println!("{}", agent_help_text());
 }
@@ -2321,6 +2449,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consumer_lease_lifecycle_acquire_renew_release() {
+        let id = acquire_consumer_lease();
+        assert!(id.starts_with("consumer-"));
+        assert!(renew_consumer_lease(&id));
+        assert!(release_consumer_lease(&id));
+        assert!(!renew_consumer_lease(&id));
+        assert!(!release_consumer_lease(&id));
+    }
+
+    #[test]
+    fn read_shm_frame_bytes_reads_ring_and_legacy_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.bgra");
+        let mut legacy_bytes = Vec::new();
+        legacy_bytes.extend_from_slice(&2u32.to_le_bytes());
+        legacy_bytes.extend_from_slice(&1u32.to_le_bytes());
+        legacy_bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        std::fs::write(&legacy, &legacy_bytes).unwrap();
+        assert_eq!(read_shm_frame_bytes(&legacy).unwrap(), (2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+
+        let ring = dir.path().join("ring.bgra");
+        let mut ring_bytes = vec![0u8; 64 + 64 * 2];
+        ring_bytes[0..8].copy_from_slice(b"HRING01\0");
+        ring_bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
+        ring_bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+        ring_bytes[20..24].copy_from_slice(&64u32.to_le_bytes());
+        ring_bytes[32..36].copy_from_slice(&2u32.to_le_bytes());
+        ring_bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+        ring_bytes[64 + 64..64 + 64 + 8].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        std::fs::write(&ring, &ring_bytes).unwrap();
+        assert_eq!(read_shm_frame_bytes(&ring).unwrap(), (2, 1, vec![9, 8, 7, 6, 5, 4, 3, 2]));
+    }
+
+    #[test]
     fn wait_for_rpc_or_timeout_wakes_immediately_on_connection() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("wake.sock");
@@ -2334,7 +2496,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        wait_for_rpc_or_timeout(&listener, Duration::from_millis(200));
+        wait_for_rpc_or_timeout(&listener, &[], Duration::from_millis(200));
         let elapsed = started.elapsed();
         client.join().unwrap();
         assert!(elapsed < Duration::from_millis(100), "poll did not wake on RPC: {elapsed:?}");
