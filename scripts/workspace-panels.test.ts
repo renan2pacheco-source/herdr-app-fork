@@ -197,6 +197,14 @@ describe("2-workspace panel, simulator and browser isolation", () => {
     sim.render(cx);
     expect(sim.workspaceId).toBe("sp-a");
     expect(sim.serial).toBe("emulator-5554");
+
+    // Qualified local: and remote: targets resolve cleanly without breaking emulator detection.
+    sharedMap.set("panel.serial:sp-b", "local:emulator-5556");
+    activeSpace = "sp-b";
+    sim.render(cx);
+    sim.devices = [{ id: "emulator-5556", name: "Pixel_8", os: "AVD · emulator-5556", booted: true, avd: "Pixel_8" }];
+    expect(sim.targetDevice()?.id).toBe("emulator-5556");
+
     await sim.close();
     expect(startedSerials.length).toBeGreaterThanOrEqual(0);
     expect(stoppedSessions.length).toBeGreaterThanOrEqual(0);

@@ -14,6 +14,20 @@ function serialKey(spaceId = activeSpaceId()) {
   return `panel.serial:${spaceId}`;
 }
 
+function isRemoteTarget(target) {
+  return typeof target === "string" && target.startsWith("remote:");
+}
+
+function bareSerial(target) {
+  const s = String(target || "").trim();
+  if (s.startsWith("local:")) return s.slice(6);
+  if (s.startsWith("remote:")) {
+    const parts = s.slice(7).split(":");
+    return parts.length >= 2 ? parts.slice(parts.length >= 3 && /^\d+$/.test(parts[1]) ? 2 : 1).join(":") : s;
+  }
+  return s;
+}
+
 const ANDROID_KEY = {
   HOME: 3,
   BACK: 4,
@@ -267,7 +281,8 @@ export default class HerdrSim extends View {
   }
 
   targetDevice() {
-    return this.devices.find((d) => d.id === this.serial) ?? null;
+    const bare = bareSerial(this.serial);
+    return this.devices.find((d) => d.id === this.serial || (!isRemoteTarget(this.serial) && d.id === bare)) ?? null;
   }
 
   pickDevice(device, cx) {
@@ -393,13 +408,14 @@ export default class HerdrSim extends View {
   }
 
   shutdownAvd(cx) {
-    const serial = this.serial.trim();
-    if (!serial || !serial.startsWith("emulator-") || this.stopping.has(serial)) return;
+    const target = this.serial.trim();
+    const serial = bareSerial(target);
+    if (!serial || isRemoteTarget(target) || !serial.startsWith("emulator-") || this.stopping.has(target)) return;
     const workspaceId = this.workspaceId;
     const selectionGeneration = ++this.selectionGeneration;
     const avdName = this.targetDevice()?.avd ?? null;
     this.stop(cx);
-    this.stopping.add(serial);
+    this.stopping.add(target);
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -410,20 +426,20 @@ export default class HerdrSim extends View {
         if (res.code !== 0) {
           throw new Error(res.stderr || res.stdout || `exit ${res.code}`);
         }
-        this.stopping.delete(serial);
+        this.stopping.delete(target);
         if (this.closed || workspaceId !== this.workspaceId
           || selectionGeneration !== this.selectionGeneration) return;
         this.devices = await this.fetchDevices();
         if (this.closed || workspaceId !== this.workspaceId
           || selectionGeneration !== this.selectionGeneration) return;
-        if (this.serial === serial) {
+        if (this.serial === target) {
           const next = (avdName && this.devices.find((d) => !d.booted && d.avd === avdName))
             || this.devices.find((d) => d.id === serial);
           this.serial = next ? next.id : "";
           setShared(this.spaceKey, this.serial);
         }
       } catch (e) {
-        this.stopping.delete(serial);
+        this.stopping.delete(target);
         if (this.closed || workspaceId !== this.workspaceId
           || selectionGeneration !== this.selectionGeneration) return;
         this.error = `Falha ao desligar AVD: ${String(e)}`;
@@ -625,7 +641,7 @@ export default class HerdrSim extends View {
     const dev = this.targetDevice();
     const isBooting = this.booting.has(this.serial);
     const isStopping = this.stopping.has(this.serial);
-    const isEmulator = this.serial.startsWith("emulator-");
+    const isEmulator = !isRemoteTarget(this.serial) && bareSerial(this.serial).startsWith("emulator-");
     const canBoot = Boolean(dev && !dev.booted && dev.avd && !isBooting && !isStopping);
     return h_flex().h(HEADER).flex_none().items_center().justify_end().gap(2)
       .child(this.toolBtn(t, "sim-back", "chevron-left", "Voltar (Back)", ready, (cx) => this.sendKey(ANDROID_KEY.BACK, cx)))
