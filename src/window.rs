@@ -609,6 +609,17 @@ pub struct AppWindow {
     _visibility: Option<Subscription>,
 }
 
+fn effective_look(
+    look: &crate::layout::Look,
+    picked_theme: Option<&crate::layout::ThemeChoice>,
+) -> crate::layout::Look {
+    let mut effective = look.clone();
+    if picked_theme.is_some() {
+        effective.colors = None;
+    }
+    effective
+}
+
 impl AppWindow {
     pub fn new(core: Arc<Core>, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let file_events = crate::files::watch(&mods::app_dir(), #[cfg(test)] cx.background_executor().clone());
@@ -1183,7 +1194,8 @@ impl AppWindow {
         if settings::load_home_fonts(cx) {
             mods::note_fonts(cx);
         }
-        let s = settings::Settings::compose(&self.person, &self.shown_chrome().look, self.system_dark);
+        let look = effective_look(&self.shown_chrome().look, self.picked_theme.as_ref());
+        let s = settings::Settings::compose(&self.person, &look, self.system_dark);
         let problems = s.problems();
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
@@ -7445,6 +7457,49 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn effective_look_keeps_layout_colors_until_explicit_theme_pick() {
+        use std::collections::BTreeMap;
+
+        use crate::layout::{Look, ThemeChoice};
+        use crate::settings::{Appearance, Person, Settings};
+
+        let mut layout_colors = BTreeMap::new();
+        layout_colors.insert("chrome".to_owned(), "#000000".to_owned());
+        layout_colors.insert("accent".to_owned(), "#6366f1".to_owned());
+
+        let base_look = Look {
+            colors: Some(layout_colors.clone()),
+            ..Default::default()
+        };
+        let person = Person {
+            appearance: Appearance::System,
+            theme: Some(ThemeChoice::Pair {
+                light: "paper".to_owned(),
+                dark: "graphite".to_owned(),
+            }),
+            ..Default::default()
+        };
+
+        // Default: static layout colors stay active; person pair follows system_dark.
+        let default_dark = Settings::compose(&person, &super::effective_look(&base_look, None), true);
+        assert_eq!(default_dark.theme, "graphite");
+        assert_eq!(default_dark.colors.get("chrome").map(String::as_str), Some("#000000"));
+
+        let default_light = Settings::compose(&person, &super::effective_look(&base_look, None), false);
+        assert_eq!(default_light.theme, "paper");
+        assert_eq!(default_light.colors.get("chrome").map(String::as_str), Some("#000000"));
+
+        // Explicit pick: layout colors are cleared so the chosen palette takes over.
+        let picked = ThemeChoice::One("paper".to_owned());
+        let mut picked_look = base_look.clone();
+        picked_look.theme = Some(picked.clone());
+        let explicit = Settings::compose(&person, &super::effective_look(&picked_look, Some(&picked)), true);
+        assert_eq!(explicit.theme, "paper");
+        assert!(!explicit.dark || explicit.theme == "paper");
+        assert!(explicit.colors.is_empty());
+    }
 
     #[test]
     fn resume_space_agent_maps_known_agents_only() {
