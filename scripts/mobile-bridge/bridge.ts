@@ -1,13 +1,41 @@
-import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
 import nacl from "tweetnacl";
 import { WebSocketServer, type WebSocket } from "ws";
 import QRCode from "qrcode";
 import { E2EEChannel } from "./vendor-protocol/e2ee-channel.mjs";
+import {
+  DEFAULT_MOBILE_BRIDGE_CONFIG,
+  validateBridgeConfig,
+  type MobileBridgeConfig,
+} from "./config.ts";
 
+export { DEFAULT_MOBILE_BRIDGE_CONFIG, validateBridgeConfig, validatePrivateWssEndpoint } from "./config.ts";
 export const PAIRING_TICKET_EXCHANGE_CAPABILITY = "pairing.ticket-exchange.v1";
 export const EXCHANGE_PAIRING_TICKET_METHOD = "pairing.exchangeTicket";
 
+const TERMINAL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_/-]{0,63}$/;
+
+export interface PersistedDeviceRecord {
+  deviceId: string;
+  tokenHash: string;
+  scope: "mobile";
+  createdAt: number;
+}
+
+interface PersistedBridgeState {
+  version: 1;
+  runtimeId: string;
+  publicKeyB64: string;
+  secretKeyB64: string;
+  devices: PersistedDeviceRecord[];
+}
+
 export interface LoopbackBridgeOptions {
+  config?: MobileBridgeConfig;
+  stateDir?: string;
+  qrSvgPath?: string;
   now?: () => number;
   ttlMs?: number;
   runHcReadOnly: (args: string[]) => Promise<unknown>;
@@ -20,10 +48,15 @@ export interface LoopbackMobileBridge {
   expiresAt: number;
   pairingUrl: string;
   qrSvg: string;
-  issueInvite: (ttlMs?: number) => { oneTimeToken: string; expiresAt: number; pairingUrl: string };
+  issueInvite: (ttlMs?: number) => Promise<{ oneTimeToken: string; expiresAt: number; pairingUrl: string; qrSvg: string }>;
+  expireOrCleanupQrIfNeeded: () => boolean;
   listDevices: () => string[];
   revokeDevice: (deviceId: string) => boolean;
   close: () => Promise<void>;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function toBase64UrlNoPad(input: string): string {
@@ -43,26 +76,110 @@ function addSocketToMap(map: Map<string, Set<WebSocket>>, key: string, ws: WebSo
   set.add(ws);
 }
 
+function loadOrInitState(stateDir: string | undefined): {
+  runtimeId: string;
+  keyPair: nacl.BoxKeyPair;
+  devices: Map<string, PersistedDeviceRecord>;
+  save: () => void;
+} {
+  const devices = new Map<string, PersistedDeviceRecord>();
+  const statePath = stateDir ? join(stateDir, "mobile-bridge-state.json") : null;
+
+  if (statePath && existsSync(statePath)) {
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as PersistedBridgeState;
+    if (raw.version === 1 && raw.publicKeyB64 && raw.secretKeyB64 && raw.runtimeId) {
+      const publicKey = Uint8Array.from(Buffer.from(raw.publicKeyB64, "base64"));
+      const secretKey = Uint8Array.from(Buffer.from(raw.secretKeyB64, "base64"));
+      for (const dev of raw.devices ?? []) {
+        devices.set(dev.tokenHash, dev);
+      }
+      const save = () => {
+        if (!stateDir || !statePath) return;
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        const payload: PersistedBridgeState = {
+          version: 1,
+          runtimeId: raw.runtimeId,
+          publicKeyB64: raw.publicKeyB64,
+          secretKeyB64: raw.secretKeyB64,
+          devices: [...devices.values()],
+        };
+        writeFileSync(statePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+        chmodSync(statePath, 0o600);
+      };
+      return { runtimeId: raw.runtimeId, keyPair: { publicKey, secretKey }, devices, save };
+    }
+  }
+
+  const keyPair = nacl.box.keyPair();
+  const runtimeId = `herdr-loopback-${randomBytes(6).toString("hex")}`;
+  const publicKeyB64 = Buffer.from(keyPair.publicKey).toString("base64");
+  const secretKeyB64 = Buffer.from(keyPair.secretKey).toString("base64");
+
+  const save = () => {
+    if (!stateDir || !statePath) return;
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const payload: PersistedBridgeState = {
+      version: 1,
+      runtimeId,
+      publicKeyB64,
+      secretKeyB64,
+      devices: [...devices.values()],
+    };
+    writeFileSync(statePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    chmodSync(statePath, 0o600);
+  };
+
+  save();
+  return { runtimeId, keyPair, devices, save };
+}
+
+export async function startMobileBridge(
+  config: MobileBridgeConfig,
+  opts: Omit<LoopbackBridgeOptions, "config">,
+): Promise<LoopbackMobileBridge> {
+  validateBridgeConfig(config);
+  return startLoopbackMobileBridge({
+    ...opts,
+    config,
+    stateDir: opts.stateDir ?? config.stateDir,
+  });
+}
+
 export async function startLoopbackMobileBridge(
   opts: LoopbackBridgeOptions,
 ): Promise<LoopbackMobileBridge> {
+  const cfg = opts.config ?? { enabled: true, mode: "loopback", stateDir: opts.stateDir };
+  validateBridgeConfig(cfg);
+
   const now = opts.now ?? (() => Date.now());
   const defaultTtlMs = Math.min(Math.max(opts.ttlMs ?? 5 * 60_000, 1_000), 10 * 60_000);
-  const keyPair = nacl.box.keyPair();
-  const publicKeyB64 = Buffer.from(keyPair.publicKey).toString("base64");
-  const runtimeId = `herdr-loopback-${randomBytes(6).toString("hex")}`;
+  const stateDir = opts.stateDir ?? cfg.stateDir;
+  const persisted = loadOrInitState(stateDir);
+  const publicKeyB64 = Buffer.from(persisted.keyPair.publicKey).toString("base64");
 
-  // Active one-time invite (only one unconsumed invite at a time per bridge).
   let currentInvite: { token: string; expiresAt: number; consumed: boolean } = {
     token: randomBytes(24).toString("hex"),
     expiresAt: now() + defaultTtlMs,
     consumed: false,
   };
 
-  const deviceTokens = new Map<string, string>();
   const inviteSockets = new Set<WebSocket>();
   const deviceSockets = new Map<string, Set<WebSocket>>();
   const allSockets = new Set<WebSocket>();
+
+  const clearQrFile = () => {
+    if (opts.qrSvgPath) {
+      rmSync(opts.qrSvgPath, { force: true });
+    }
+  };
+
+  const expireOrCleanupQrIfNeeded = () => {
+    if (currentInvite.consumed || now() > currentInvite.expiresAt) {
+      clearQrFile();
+      return true;
+    }
+    return false;
+  };
 
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
 
@@ -80,16 +197,16 @@ export async function startLoopbackMobileBridge(
     });
 
     const channel = new E2EEChannel(ws, {
-      serverSecretKey: keyPair.secretKey,
+      serverSecretKey: persisted.keyPair.secretKey,
       resolveAuthenticatedDevice: (candidate: string) => {
-        const deviceId = deviceTokens.get(candidate);
-        if (deviceId) {
-          activeDeviceId = deviceId;
-          addSocketToMap(deviceSockets, deviceId, ws);
+        const rec = persisted.devices.get(sha256Hex(candidate));
+        if (rec) {
+          activeDeviceId = rec.deviceId;
+          addSocketToMap(deviceSockets, rec.deviceId, ws);
           return {
-            deviceId,
-            scope: "mobile",
-            clientId: candidate,
+            deviceId: rec.deviceId,
+            scope: rec.scope,
+            clientId: rec.deviceId,
             callerFingerprint: "loopback-device",
             credentialRevision: 1,
             deviceToken: candidate,
@@ -105,11 +222,14 @@ export async function startLoopbackMobileBridge(
           return {
             deviceId: "pending-pairing",
             scope: "mobile",
-            clientId: candidate,
+            clientId: "pending-pairing",
             callerFingerprint: "loopback-invite",
             credentialRevision: 0,
             deviceToken: candidate,
           };
+        }
+        if (now() > currentInvite.expiresAt) {
+          clearQrFile();
         }
         return null;
       },
@@ -134,12 +254,12 @@ export async function startLoopbackMobileBridge(
             id,
             ok: true,
             result: {
-              runtimeId,
+              runtimeId: persisted.runtimeId,
               deviceScope: "mobile",
-              qaLoopbackOnly: true,
+              qaLoopbackOnly: cfg.mode === "loopback",
               capabilities: [PAIRING_TICKET_EXCHANGE_CAPABILITY],
             },
-            _meta: { runtimeId },
+            _meta: { runtimeId: persisted.runtimeId },
           }),
         );
         return;
@@ -158,6 +278,7 @@ export async function startLoopbackMobileBridge(
           return;
         }
         if (currentInvite.consumed || authedViaInviteToken !== currentInvite.token) {
+          clearQrFile();
           reply(
             JSON.stringify({
               id,
@@ -169,6 +290,7 @@ export async function startLoopbackMobileBridge(
           return;
         }
         if (now() > currentInvite.expiresAt) {
+          clearQrFile();
           reply(
             JSON.stringify({
               id,
@@ -180,11 +302,12 @@ export async function startLoopbackMobileBridge(
           ws.close(4003, "pairing_invite_expired");
           return;
         }
+        const nextHash = sha256Hex(nextToken);
         if (
           nextToken.length < 16 ||
           nextToken.length > 256 ||
           nextToken === currentInvite.token ||
-          deviceTokens.has(nextToken)
+          persisted.devices.has(nextHash)
         ) {
           reply(
             JSON.stringify({
@@ -197,14 +320,22 @@ export async function startLoopbackMobileBridge(
         }
 
         currentInvite.consumed = true;
+        clearQrFile();
+
         const deviceId = `mobile-${randomBytes(6).toString("hex")}`;
-        deviceTokens.set(nextToken, deviceId);
+        persisted.devices.set(nextHash, {
+          deviceId,
+          tokenHash: nextHash,
+          scope: "mobile",
+          createdAt: now(),
+        });
+        persisted.save();
+
         activeDeviceId = deviceId;
         authedViaInviteToken = null;
         inviteSockets.delete(ws);
         addSocketToMap(deviceSockets, deviceId, ws);
 
-        // Invalidate all other sockets still authenticated with the consumed invite.
         for (const other of [...inviteSockets]) {
           inviteSockets.delete(other);
           other.close(4003, "pairing_invite_consumed");
@@ -215,14 +346,13 @@ export async function startLoopbackMobileBridge(
             id,
             ok: true,
             result: { variant: "ticket-exchanged", deviceId },
-            _meta: { runtimeId },
+            _meta: { runtimeId: persisted.runtimeId },
           }),
         );
         return;
       }
 
-      if (method === "herdr.ls") {
-        // Invite-only connections must complete ticket exchange before reading workspace data.
+      if (method === "herdr.ls" || method === "herdr.get") {
         if (!activeDeviceId) {
           reply(
             JSON.stringify({
@@ -237,8 +367,24 @@ export async function startLoopbackMobileBridge(
           return;
         }
         try {
-          const result = await opts.runHcReadOnly(["ls", "--json"]);
-          reply(JSON.stringify({ id, ok: true, result, _meta: { runtimeId } }));
+          let result: unknown;
+          if (method === "herdr.ls") {
+            result = await opts.runHcReadOnly(["ls", "--json"]);
+          } else {
+            const terminal = typeof req.params?.terminal === "string" ? req.params.terminal : "";
+            if (!TERMINAL_ID_RE.test(terminal)) {
+              reply(
+                JSON.stringify({
+                  id,
+                  ok: false,
+                  error: { code: "invalid_params", message: "invalid terminal identifier" },
+                }),
+              );
+              return;
+            }
+            result = await opts.runHcReadOnly(["get", "--json", terminal]);
+          }
+          reply(JSON.stringify({ id, ok: true, result, _meta: { runtimeId: persisted.runtimeId } }));
         } catch (err) {
           reply(
             JSON.stringify({
@@ -288,8 +434,17 @@ export async function startLoopbackMobileBridge(
       }),
     )}`;
 
+  const writeQrIfConfigured = async (url: string) => {
+    const svg = await QRCode.toString(url, { type: "svg", margin: 1 });
+    if (opts.qrSvgPath) {
+      writeFileSync(opts.qrSvgPath, svg, { mode: 0o600 });
+      chmodSync(opts.qrSvgPath, 0o600);
+    }
+    return svg;
+  };
+
   const pairingUrl = buildOfferUrl(currentInvite.token);
-  const qrSvg = await QRCode.toString(pairingUrl, { type: "svg", margin: 1 });
+  const qrSvg = await writeQrIfConfigured(pairingUrl);
 
   return {
     endpoint,
@@ -298,7 +453,7 @@ export async function startLoopbackMobileBridge(
     expiresAt: currentInvite.expiresAt,
     pairingUrl,
     qrSvg,
-    issueInvite(ttlMs?: number) {
+    async issueInvite(ttlMs?: number) {
       for (const s of [...inviteSockets]) {
         inviteSockets.delete(s);
         s.close(4003, "pairing_invite_superseded");
@@ -309,22 +464,29 @@ export async function startLoopbackMobileBridge(
         expiresAt: now() + nextTtl,
         consumed: false,
       };
+      const nextUrl = buildOfferUrl(currentInvite.token);
+      const nextSvg = await writeQrIfConfigured(nextUrl);
       return {
         oneTimeToken: currentInvite.token,
         expiresAt: currentInvite.expiresAt,
-        pairingUrl: buildOfferUrl(currentInvite.token),
+        pairingUrl: nextUrl,
+        qrSvg: nextSvg,
       };
     },
+    expireOrCleanupQrIfNeeded,
     listDevices() {
-      return [...deviceTokens.values()];
+      return [...persisted.devices.values()].map((d) => d.deviceId);
     },
     revokeDevice(deviceId: string) {
       let removed = false;
-      for (const [tok, id] of [...deviceTokens.entries()]) {
-        if (id === deviceId) {
-          deviceTokens.delete(tok);
+      for (const [hash, rec] of [...persisted.devices.entries()]) {
+        if (rec.deviceId === deviceId) {
+          persisted.devices.delete(hash);
           removed = true;
         }
+      }
+      if (removed) {
+        persisted.save();
       }
       const sockets = deviceSockets.get(deviceId);
       if (sockets) {
@@ -336,6 +498,7 @@ export async function startLoopbackMobileBridge(
       return removed;
     },
     async close() {
+      clearQrFile();
       for (const ws of [...allSockets]) ws.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

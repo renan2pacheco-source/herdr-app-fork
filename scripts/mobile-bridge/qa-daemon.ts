@@ -1,6 +1,6 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { startLoopbackMobileBridge } from "./bridge.ts";
+import { startMobileBridge } from "./bridge.ts";
 
 const stateDir = process.argv[2];
 if (!stateDir) {
@@ -13,17 +13,23 @@ const qrPath = join(stateDir, "qr.svg");
 const metaPath = join(stateDir, "meta.json");
 const pidPath = join(stateDir, "bridge.pid");
 
-const bridge = await startLoopbackMobileBridge({
-  ttlMs: 5 * 60_000,
-  runHcReadOnly: async () => ({
-    qaSynthetic: true,
-    spaces: [{ id: "qa-synthetic-space", name: "QA Loopback (Synthetic)" }],
-  }),
-});
+const bridge = await startMobileBridge(
+  {
+    enabled: true,
+    mode: "loopback",
+    stateDir,
+  },
+  {
+    qrSvgPath: qrPath,
+    ttlMs: 5 * 60_000,
+    runHcReadOnly: async (args) => ({
+      qaSynthetic: true,
+      cmd: args[0],
+      spaces: [{ id: "qa-synthetic-space", name: "QA Loopback (Synthetic)" }],
+    }),
+  },
+);
 
-// Write QR SVG with 0600 permissions; never log pairingUrl or token to stdout/stderr.
-writeFileSync(qrPath, bridge.qrSvg, { mode: 0o600 });
-chmodSync(qrPath, 0o600);
 writeFileSync(
   metaPath,
   JSON.stringify({
@@ -36,7 +42,12 @@ writeFileSync(
 );
 writeFileSync(pidPath, String(process.pid), { mode: 0o600 });
 
+const timer = setInterval(() => {
+  bridge.expireOrCleanupQrIfNeeded();
+}, 5_000);
+
 const shutdown = async () => {
+  clearInterval(timer);
   await bridge.close();
   rmSync(qrPath, { force: true });
   rmSync(metaPath, { force: true });
@@ -46,4 +57,3 @@ const shutdown = async () => {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
-setInterval(() => {}, 60_000);
