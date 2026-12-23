@@ -25,7 +25,7 @@ use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,6 +33,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HEADER_HEIGHT: f32 = 30.0;
 const HANDLE: f32 = 6.0;
+const REQUEST_CACHE_CAP: usize = 256;
+
+#[derive(Clone)]
+struct CachedControlReply {
+    request_id: String,
+    fingerprint: String,
+    reply: Value,
+}
 
 // The three native buttons plus their trailing breathing room (also used by the tabs mod).
 const TRAFFIC_LIGHT_WIDTH: f32 = 64.0;
@@ -558,6 +566,11 @@ pub struct AppWindow {
     born: RefCell<HashMap<String, Instant>>,
     /// Connection epoch: ignore replies from an old connection.
     core_generation: u64,
+    core_reconnecting: bool,
+    core_reconnect_failures: u32,
+    core_last_error: Option<String>,
+    ui_generation: u64,
+    request_cache: VecDeque<CachedControlReply>,
     checking_closed: bool,
     checking_adoptions: HashSet<String>,
     documents_watching: bool,
@@ -684,6 +697,11 @@ impl AppWindow {
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
             core_generation: 0,
+            core_reconnecting: false,
+            core_reconnect_failures: 0,
+            core_last_error: None,
+            ui_generation: 1,
+            request_cache: VecDeque::new(),
             checking_closed: false,
             checking_adoptions: HashSet::new(),
             documents_watching: false,
@@ -930,10 +948,20 @@ impl AppWindow {
             // Cores restart (upgrades, crashes) and their programs survive: keep
             // the panes, reconnect, reattach the same terminals.
             loop {
-                let Ok(core) = this.update(cx, |this, _| this.core.clone()) else { break };
+                let Ok(core) = this.update(cx, |this, _| {
+                    this.core_reconnecting = false;
+                    this.core.clone()
+                }) else { break };
                 core.closed().await;
                 tracing::warn!("lost the core; reconnecting");
                 crate::telemetry::count("core_lost");
+                if this.update(cx, |this, cx| {
+                    this.core_reconnecting = true;
+                    this.core_reconnect_failures = 0;
+                    this.core_last_error = Some("lost the core".into());
+                    this.ui_generation = this.ui_generation.saturating_add(1);
+                    cx.notify();
+                }).is_err() { break; }
                 let mut failures = 0u32;
                 let notice = crate::wsl::active().map(|_| mods::new_overlay_id());
                 let fresh = loop {
@@ -946,10 +974,17 @@ impl AppWindow {
                         }).is_err() { return; }
                     }
                     cx.background_executor().timer(delay).await;
-                    if let Ok(core) = cx.background_executor().spawn(async { Core::connect() }).await {
-                        break core;
+                    match cx.background_executor().spawn(async { Core::connect() }).await {
+                        Ok(core) => break core,
+                        Err(err) => {
+                            failures = failures.saturating_add(1);
+                            let err_msg = format!("{err:#}");
+                            if this.update(cx, |this, _| {
+                                this.core_reconnect_failures = failures;
+                                this.core_last_error = Some(err_msg);
+                            }).is_err() { return; }
+                        }
                     }
-                    failures = failures.saturating_add(1);
                 };
                 if this.update_in(cx, |this, window, cx| {
                     if let Some(id) = &notice { this.close_overlay(id, window, cx); }
@@ -1040,6 +1075,10 @@ impl AppWindow {
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
+        self.core_reconnecting = false;
+        self.core_reconnect_failures = 0;
+        self.core_last_error = None;
+        self.ui_generation = self.ui_generation.saturating_add(1);
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
             slot.available = false;
@@ -3907,6 +3946,7 @@ impl AppWindow {
         { return json!({"error":error}); }
         self.reply = None;
         self.dispatch(name, &args, person, window, cx);
+        self.ui_generation = self.ui_generation.saturating_add(1);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -4538,6 +4578,88 @@ impl AppWindow {
                 }
                 return;
             }
+            // ---- panels & simulator
+            "panel.open" | "panel.close" | "panel.select" => {
+                let space_id = match Self::owned(a, "space") {
+                    Some(id) => {
+                        if self.model.space(&id).is_none() {
+                            return self.fail(format!("no space {id:?}"));
+                        }
+                        Some(id)
+                    }
+                    None => self.model.active.clone(),
+                };
+                if name == "panel.close" {
+                    if let Some(sid) = &space_id {
+                        mods::set_shared(format!("panel.choice:{sid}"), Value::Null);
+                    }
+                    if let Some(n) = self.chrome_mut().find_mut("panel") {
+                        n.hidden = true;
+                    }
+                    let _ = self.motion.hide_node("panel", 0.0);
+                    cx.notify();
+                    self.answer(Ok(json!({ "ok": true, "space": space_id, "visible": false })));
+                    return;
+                }
+                let child = Self::arg(a, "child").unwrap_or_default();
+                if !self.chrome_mut().select("panel-body", child) {
+                    return self.fail(format!("no stack \"panel-body\" with a child {child:?}"));
+                }
+                if let Some(sid) = &space_id {
+                    mods::set_shared(format!("panel.choice:{sid}"), json!(child));
+                    if a.get("focus").and_then(Value::as_bool) != Some(false) && self.model.active.as_deref() != Some(sid.as_str()) {
+                        self.model.active = Some(sid.clone());
+                    }
+                }
+                if name == "panel.open" {
+                    if self.option_binds("panel", "hidden") {
+                        return self.fail("\"panel\" visibility is set by a layout option in Settings → Look");
+                    }
+                    if let Some(n) = self.chrome_mut().find_mut("panel") {
+                        n.hidden = false;
+                    }
+                    self.motion.show_node("panel");
+                }
+                cx.notify();
+                self.answer(Ok(json!({ "ok": true, "space": space_id, "child": child, "visible": name == "panel.open" })));
+                return;
+            }
+            "simulator.bind" | "simulator.unbind" | "simulator.reconnect" => {
+                let space_id = match Self::owned(a, "space") {
+                    Some(id) => {
+                        if self.model.space(&id).is_none() {
+                            return self.fail(format!("no space {id:?}"));
+                        }
+                        id
+                    }
+                    None => match self.model.active.clone() {
+                        Some(id) => id,
+                        None => return self.fail("no active space"),
+                    },
+                };
+                match name {
+                    "simulator.bind" => {
+                        let Some(target) = Self::arg(a, "target") else { return self.fail("simulator.bind needs target") };
+                        mods::set_shared(format!("panel.serial:{space_id}"), json!(target));
+                        let reconnected = if a.get("connect").and_then(Value::as_bool) != Some(false) {
+                            mods::send_command("herdr-sim", "reconnect")
+                        } else {
+                            false
+                        };
+                        self.answer(Ok(json!({ "ok": true, "space": space_id, "target": target, "notified_mod": reconnected })));
+                    }
+                    "simulator.unbind" => {
+                        mods::set_shared(format!("panel.serial:{space_id}"), json!(""));
+                        let disconnected = mods::send_command("herdr-sim", "disconnect");
+                        self.answer(Ok(json!({ "ok": true, "space": space_id, "target": Value::Null, "notified_mod": disconnected })));
+                    }
+                    _ => {
+                        let reconnected = mods::send_command("herdr-sim", "reconnect");
+                        self.answer(Ok(json!({ "ok": true, "space": space_id, "notified_mod": reconnected })));
+                    }
+                }
+                return;
+            }
             // ---- the app
             "app.welcome" => {
                 self.open_welcome(window, cx);
@@ -5107,7 +5229,51 @@ impl AppWindow {
     fn control(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) -> Value {
         if let Some(name) = cmd.get("do").and_then(Value::as_str) {
             let args = cmd.get("args").cloned().unwrap_or(Value::Null);
-            return self.run_as(name, args, false, window, cx);
+            if cmd.get("strict_target").and_then(Value::as_bool) == Some(true)
+                && let Err(err) = validate_strict_target(name, &args)
+            {
+                return err;
+            }
+            let request_id = cmd
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let fingerprint = request_id.as_ref().map(|_| request_fingerprint(name, &args));
+            if let (Some(id), Some(fp)) = (&request_id, &fingerprint)
+                && let Some(cached) = self.request_cache.iter().find(|entry| &entry.request_id == id)
+            {
+                if &cached.fingerprint != fp {
+                    return json!({
+                        "ok": false,
+                        "error": format!("request_id {id:?} already used with different arguments"),
+                        "code": "conflict",
+                        "retryable": false,
+                        "request_id": id,
+                    });
+                }
+                let mut replayed = cached.reply.clone();
+                if let Some(obj) = replayed.as_object_mut() {
+                    obj.insert("replayed".into(), Value::Bool(true));
+                    obj.insert("request_id".into(), Value::String(id.clone()));
+                }
+                return replayed;
+            }
+            let reply = classify_control_reply(self.run_as(name, args, false, window, cx));
+            if let (Some(id), Some(fp)) = (request_id, fingerprint)
+                && reply.get("code").and_then(Value::as_str) != Some("runtime_unavailable")
+            {
+                if self.request_cache.len() >= REQUEST_CACHE_CAP {
+                    self.request_cache.pop_front();
+                }
+                self.request_cache.push_back(CachedControlReply {
+                    request_id: id,
+                    fingerprint: fp,
+                    reply: reply.clone(),
+                });
+            }
+            return reply;
         }
         if cmd.get("commands").is_some() {
             return crate::commands::listing();
@@ -5131,7 +5297,24 @@ impl AppWindow {
                 .chain(self.link_errors.iter().map(|(id, err)| format!("mod {id}: link.js: {err}")))
                 .chain(self.documents.iter().filter_map(|(m, s)| s.error.as_ref().map(|e| format!("layout {}: {e}", if m.is_empty() { "local" } else { m }))))
                 .collect();
+            let machines: Vec<Value> = self.documents.iter().map(|(m, slot)| {
+                json!({
+                    "machine": if m.is_empty() { "local" } else { m.as_str() },
+                    "layout": slot.layout(),
+                    "connected": slot.connected,
+                    "blocked": slot.blocked,
+                    "error": slot.error,
+                })
+            }).collect();
+            let shown = self.shown_chrome();
+            let panel_node = shown.find("panel");
+            let panel_body = shown.find("panel-body");
+            let panel_active = panel_body.and_then(|n| match &n.kind {
+                Kind::Stack { active, .. } => active.clone(),
+                _ => None,
+            });
             return json!({
+                "ok": true,
                 "zoom": round(settings::zoom()),
                 "font_size": round(settings::font_size()),
                 "ui_font_size": round(settings::ui_font_size()),
@@ -5139,6 +5322,20 @@ impl AppWindow {
                 "tab": self.model.active_tab().map(|c| c.id.clone()),
                 "focused_pane": self.focused_pane,
                 "layout": self.layout_name,
+                "ui_generation": self.ui_generation,
+                "core": {
+                    "connected": !self.core_reconnecting,
+                    "reconnecting": self.core_reconnecting,
+                    "failures": self.core_reconnect_failures,
+                    "generation": self.core_generation,
+                    "version": self.core.hello.get("version").cloned().unwrap_or(Value::Null),
+                    "error": self.core_last_error,
+                },
+                "machines": machines,
+                "panel": {
+                    "visible": panel_node.is_some_and(|n| !n.hidden),
+                    "active": panel_active,
+                },
                 "agent": self.shown_agent(),
                 "floats": self.float_status(),
                 "overlays": self.overlays.iter().map(|o| match &o.layout {
@@ -5148,10 +5345,10 @@ impl AppWindow {
                 "errors": errors,
             });
         }
-        json!({ "error": "expected { do }, { ls }, { commands } or { status }" })
+        json!({ "ok": false, "error": "expected { do }, { ls }, { commands } or { status }", "code": "invalid_args", "retryable": false })
     }
 
-    /// Spaces, their tabs and terminals, for `herdr-app ls`. Sub-agents are listed
+    /// Spaces, their tabs, panes and terminals, for `herdr-app ls`. Sub-agents are listed
     /// under the terminal that started them.
     fn world(&self) -> Value {
         let m = &self.model;
@@ -5184,7 +5381,34 @@ impl AppWindow {
                     .iter()
                     .map(|c| {
                         let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                        let panes: Vec<Value> = c.root.panes().iter().map(|n| {
+                            let focused = c.focused.as_deref() == Some(n.id.as_str());
+                            let zoomed = c.zoomed.as_deref() == Some(n.id.as_str());
+                            match n.content() {
+                                Some(Content::Terminal { terminal: addr }) => json!({
+                                    "id": n.id,
+                                    "kind": "terminal",
+                                    "terminal": addr,
+                                    "focused": focused,
+                                    "zoomed": zoomed,
+                                }),
+                                Some(Content::Mod { name, props }) => json!({
+                                    "id": n.id,
+                                    "kind": "mod",
+                                    "mod": name,
+                                    "props": props,
+                                    "focused": focused,
+                                    "zoomed": zoomed,
+                                }),
+                                _ => json!({
+                                    "id": n.id,
+                                    "kind": "other",
+                                    "focused": focused,
+                                    "zoomed": zoomed,
+                                }),
+                            }
+                        }).collect();
+                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms, "panes": panes })
                     })
                     .collect();
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
@@ -6636,6 +6860,84 @@ fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["float"] = json!(id);
     (floats::slot(id), Instance { name: name.to_owned(), props })
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json_string(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(canonical_json_string).collect();
+            format!("[{}]", parts.join(","))
+        }
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+fn request_fingerprint(name: &str, args: &Value) -> String {
+    format!("{name}:{}", canonical_json_string(args))
+}
+
+fn validate_strict_target(name: &str, args: &Value) -> Result<(), Value> {
+    let has_str = |key: &str| args.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let has_u64 = |key: &str| args.get(key).and_then(Value::as_u64).is_some();
+    let missing_desc = match name {
+        "space.close" | "space.sleep" | "space.wake" | "space.rename" => (!has_str("id")).then_some("id"),
+        "space.select" => (!(has_str("id") || has_u64("index"))).then_some("id or index"),
+        "tab.new" | "file.open" | "file.diff" | "file.open_changed"
+        | "panel.open" | "panel.close" | "panel.select"
+        | "simulator.bind" | "simulator.unbind" | "simulator.reconnect" => (!has_str("space")).then_some("space"),
+        "tab.close" | "tab.rename" | "tab.move" | "tab.settle" | "tab.unsettle" => (!has_str("id")).then_some("id"),
+        "tab.select" => (!(has_str("id") || has_u64("index"))).then_some("id or index"),
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.rename" | "pane.resize" | "pane.swap" => (!has_str("pane")).then_some("pane"),
+        "pane.focus" => (!(has_str("pane") || has_str("terminal"))).then_some("pane or terminal"),
+        "terminal.scroll" | "terminal.send_key" | "terminal.select_all" | "terminal.select"
+        | "terminal.adjust_selection" | "terminal.clear_selection" | "terminal.right_click" => (!has_str("terminal")).then_some("terminal"),
+        _ => None,
+    };
+    if let Some(expected) = missing_desc {
+        return Err(json!({
+            "ok": false,
+            "error": format!("{name}: --strict-target requires explicit {expected}"),
+            "code": "invalid_args",
+            "retryable": false,
+        }));
+    }
+    Ok(())
+}
+
+fn classify_control_reply(mut reply: Value) -> Value {
+    if let Some(err) = reply.get("error").and_then(Value::as_str).map(str::to_owned) {
+        let lower = err.to_ascii_lowercase();
+        let (code, retryable) = if lower.contains("not available") || lower.contains("connecting") || lower.contains("lost the core") {
+            ("runtime_unavailable", true)
+        } else if lower.contains("no space") || lower.contains("no tab") || lower.contains("no pane") || lower.contains("no such") || lower.contains("no stack") || lower.contains("no node") || lower.contains("no mod") || lower.contains("unknown command") {
+            ("target_not_found", false)
+        } else if lower.contains("needs ") || lower.contains("unknown argument") || lower.contains("must be") || lower.contains("direction is") || lower.contains("strict-target") {
+            ("invalid_args", false)
+        } else if lower.contains("conflict") || lower.contains("already") {
+            ("conflict", false)
+        } else {
+            ("command_failed", false)
+        };
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(false));
+            obj.entry("code").or_insert_with(|| json!(code));
+            obj.entry("retryable").or_insert_with(|| json!(retryable));
+        }
+        return reply;
+    }
+    if let Some(obj) = reply.as_object_mut() {
+        obj.entry("ok").or_insert_with(|| Value::Bool(true));
+    }
+    reply
 }
 
 /// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).
@@ -11063,5 +11365,37 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    #[test]
+    fn strict_target_and_error_classification_enforce_explicit_targets() {
+        let err = super::validate_strict_target("tab.new", &serde_json::json!({ "name": "api" })).unwrap_err();
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["code"], "invalid_args");
+        assert_eq!(err["retryable"], false);
+        assert!(super::validate_strict_target("tab.new", &serde_json::json!({ "space": "sp1" })).is_ok());
+        assert!(super::validate_strict_target("pane.split", &serde_json::json!({ "direction": "right" })).is_err());
+        assert!(super::validate_strict_target("pane.split", &serde_json::json!({ "pane": "p1", "direction": "right" })).is_ok());
+
+        let unavailable = super::classify_control_reply(serde_json::json!({ "error": "lost the core" }));
+        assert_eq!(unavailable["ok"], false);
+        assert_eq!(unavailable["code"], "runtime_unavailable");
+        assert_eq!(unavailable["retryable"], true);
+
+        let missing = super::classify_control_reply(serde_json::json!({ "error": "no space \"sp9\"" }));
+        assert_eq!(missing["code"], "target_not_found");
+        assert_eq!(missing["retryable"], false);
+
+        let ok = super::classify_control_reply(serde_json::json!({ "space": "sp1" }));
+        assert_eq!(ok["ok"], true);
+    }
+
+    #[test]
+    fn request_fingerprint_is_key_order_independent() {
+        let a = super::request_fingerprint("space.new", &serde_json::json!({ "name": "api", "folder": "/tmp" }));
+        let b = super::request_fingerprint("space.new", &serde_json::json!({ "folder": "/tmp", "name": "api" }));
+        let c = super::request_fingerprint("space.new", &serde_json::json!({ "folder": "/other", "name": "api" }));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

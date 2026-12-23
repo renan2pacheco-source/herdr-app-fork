@@ -9,8 +9,9 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 ## Inspect before acting
 
 ```sh
-herdr-app ls          # spaces > tabs > terminals, including pane IDs
-herdr-app status      # current layout, focus, overlays, UI zoom and file/mod errors
+herdr-app ls          # spaces > tabs > panes & terminals
+herdr-app status      # current layout, focus, core/machine health, panel, overlays, UI zoom and file/mod errors
+herdr-app wait --until ready --timeout-ms 10000
 herdr-app commands    # available commands, arguments and descriptions
 ```
 
@@ -87,9 +88,13 @@ still fails.
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
 `do` accepts `--key value` arguments (JSON for arrays/objects) or one JSON
-object. Unknown argument names fail and list valid names. Target IDs (`id`,
-`pane`, `space`, `target`, `terminal`) must be strings; other non-null types fail before
+object, plus `--request-id <id>` (idempotent replay), `--strict-target` (fail
+if an explicit target ID is omitted), and `--timeout-ms <ms>`. Unknown argument
+names fail and list valid names. Target IDs (`id`, `pane`, `space`, `target`,
+`terminal`, `child`, `stack`) must be strings; other non-null types fail before
 the current-target default can apply. Null keeps its omitted-argument meaning.
+For the side panel and Android simulator, prefer `panel.open`, `panel.close`,
+`panel.select`, `simulator.bind`, `simulator.unbind`, and `simulator.reconnect`.
 Use `commands` to confirm the command's exact shape:
 
 ```sh

@@ -96,6 +96,13 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.reset", &[opt("name")], "Reset a shipped layout and its clicks (the old file is kept aside)."),
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
+    // Panels and simulator.
+    cmd("panel.open", &[req("child"), opt("space"), opt("focus")], "Show the side panel on a space (default: active) and select its child (files, changes, browser, herdr-sim)."),
+    cmd("panel.close", &[opt("space")], "Hide the side panel on a space (default: active)."),
+    cmd("panel.select", &[req("child"), opt("space")], "Select a child in the side panel stack without changing visibility."),
+    cmd("simulator.bind", &[req("target"), opt("space"), opt("connect")], "Bind an Android device or AVD target to a space and optionally connect."),
+    cmd("simulator.unbind", &[opt("space")], "Clear the bound Android device or AVD target for a space."),
+    cmd("simulator.reconnect", &[opt("space")], "Reconnect the simulator stream for a space."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),
     cmd("app.welcome", &[], "Show the welcome again."),
@@ -149,7 +156,7 @@ pub fn validate_args(c: &Command, args: &Value) -> Result<(), String> {
                 return Err(format!("{}: unknown argument(s): {}; valid arguments: {valid}", c.name, unknown.join(", ")));
             }
             for (key, value) in args {
-                if matches!(key.as_str(), "id" | "pane" | "space" | "terminal" | "target") && !value.is_string() && !value.is_null() {
+                if matches!(key.as_str(), "id" | "pane" | "space" | "terminal" | "target" | "child" | "stack") && !value.is_string() && !value.is_null() {
                     return Err(format!("{}: argument {key} must be a string (or null to omit it)", c.name));
                 }
             }

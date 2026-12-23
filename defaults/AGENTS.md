@@ -893,6 +893,7 @@ The main ones:
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
+- Panels and simulator: `panel.open {child, space?, focus?}` (show the side panel on `space` and select `child`: `files`, `changes`, `browser`, `herdr-sim`), `panel.close {space?}`, `panel.select {child, space?}`, `simulator.bind {target, space?, connect?}`, `simulator.unbind {space?}`, `simulator.reconnect {space?}`.
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `look`, `agents`, `machines`, `integrations`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
@@ -927,14 +928,16 @@ From a shell:
 
 ```sh
 herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "look at the login bug"
+herdr-app do tab.new --request-id req-1 --strict-target --space sp1 --name "fix login"
 herdr-app do pane.split:right
-herdr-app ls          # spaces, their tabs and terminals (sub-agents under their parent)
-herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors from files and mods
+herdr-app ls          # spaces, their tabs, panes and terminals (sub-agents under their parent)
+herdr-app status      # what's on screen: layout, focus, core/machine health, panel, overlays, zoom, errors
+herdr-app wait --until ready --timeout-ms 10000
 herdr-app commands    # every command and its arguments
 ```
 
-`herdr-app do` prints what the command made (`{ "space", "tab",
-"terminal" }`, `{ "pane", "terminal" }`) or `{ "error": "..." }` and exits 1.
+`herdr-app do` prints what the command made (`{ "ok": true, "space", "tab",
+"terminal" }`, `{ "ok": true, "pane", "terminal" }`) or `{ "ok": false, "error": "...", "code": "...", "retryable": false }` and exits 1.
 
 ## The person: `settings.json`
 
