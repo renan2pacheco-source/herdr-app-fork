@@ -11,14 +11,46 @@ function isPrivateWss(ep) {
   return typeof ep === "string" && ep.startsWith("wss://") && !ep.includes("@") && !ep.includes("0.0.0.0") && !ep.includes("[::]");
 }
 
-function readLoopbackMeta() {
+function normalizeEndpoint(ep) {
+  return typeof ep === "string" ? ep.trim().replace(/\/+$/, "") : "";
+}
+
+function readBridgeMeta(mode, privateEndpoint) {
   try {
-    const out = exec("sh", ["-c", 'dir="${HERDR_MOBILE_BRIDGE_STATE_DIR:-}"; if [ -n "$dir" ] && [ -f "$dir/meta.json" ]; then cat "$dir/meta.json"; fi']);
-    const raw = (out && out.stdout) || "";
-    if (!raw.trim()) return null;
+    const out = exec("sh", [
+      "-c",
+      'dir="${HERDR_MOBILE_BRIDGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-mobile-bridge}"; if [ -n "$dir" ] && [ -f "$dir/meta.json" ]; then printf "%s\n" "$dir"; cat "$dir/meta.json"; fi',
+    ]);
+    const stdout = (out && out.stdout) || "";
+    const nl = stdout.indexOf("\n");
+    if (nl <= 0) return null;
+    const stateDir = stdout.slice(0, nl).trim().replace(/\/+$/, "");
+    const raw = stdout.slice(nl + 1).trim();
+    if (!stateDir || !raw) return null;
     const meta = JSON.parse(raw);
-    if (!meta || meta.qaLoopbackOnly !== true || typeof meta.endpoint !== "string") return null;
-    if (!meta.endpoint.startsWith("ws://127.0.0.1:")) return null;
+    if (!meta || meta.running !== true || meta.mode !== mode) return null;
+    if (mode === "loopback") {
+      if (meta.qaLoopbackOnly !== true || typeof meta.endpoint !== "string" || !meta.endpoint.startsWith("ws://127.0.0.1:")) {
+        return null;
+      }
+    } else if (mode === "private_wss") {
+      if (meta.qaLoopbackOnly !== false || !isPrivateWss(meta.advertisedEndpoint)) return null;
+      if (normalizeEndpoint(meta.advertisedEndpoint) !== normalizeEndpoint(privateEndpoint)) return null;
+    } else {
+      return null;
+    }
+    if (meta.hasActiveInvite === true) {
+      if (typeof meta.inviteExpiresAt !== "number" || Date.now() > meta.inviteExpiresAt) {
+        return { ...meta, hasActiveInvite: false, qrPath: null };
+      }
+      if (
+        typeof meta.qrPath !== "string" ||
+        !meta.qrPath.startsWith(`${stateDir}/`) ||
+        meta.qrPath.includes("..")
+      ) {
+        return { ...meta, hasActiveInvite: false, qrPath: null };
+      }
+    }
     return meta;
   } catch {
     return null;
@@ -33,7 +65,7 @@ export default class MobilePair extends View {
     const enabled = cfg.enabled === true;
     const mode = cfg.mode || "loopback";
     const endpointOk = mode === "loopback" || isPrivateWss(cfg.private_endpoint);
-    const meta = enabled && mode === "loopback" ? readLoopbackMeta() : null;
+    const meta = enabled && endpointOk ? readBridgeMeta(mode, cfg.private_endpoint) : null;
 
     const header = h_flex()
       .items_center()
@@ -108,11 +140,30 @@ export default class MobilePair extends View {
       return card;
     }
 
-    if (meta && meta.qrPath) {
+    if (meta && meta.hasActiveInvite && meta.qrPath) {
+      const ttlSec = Math.max(0, Math.ceil((meta.inviteExpiresAt - Date.now()) / 1000));
       card
-        .child(div().text_size(11).text_color(t.dim).child("QA LOOPBACK ONLY (127.0.0.1) — synthetic session, not a paired phone."))
+        .child(
+          div()
+            .text_size(11)
+            .text_color(t.dim)
+            .child(
+              mode === "loopback"
+                ? `QA LOOPBACK ONLY (127.0.0.1) — synthetic session, expires in ${ttlSec}s.`
+                : `Private WSS (${meta.advertisedEndpoint}) — one-time QR expires in ${ttlSec}s.`,
+            ),
+        )
         .child(div().p(8).rounded(6).bg("#ffffff").child(svg(meta.qrPath).w(180).h(180)))
-        .child(div().text_size(11).text_color(t.foreground).child(`Endpoint: ${meta.endpoint}`));
+        .child(div().text_size(11).text_color(t.foreground).child(`Devices paired: ${meta.devicesCount || 0}`));
+    } else if (meta) {
+      card.child(
+        div()
+          .text_size(12)
+          .text_color(t.dim)
+          .child(
+            `Bridge running (${mode === "private_wss" ? meta.advertisedEndpoint : meta.endpoint}). No active invite — run 'herdr-mobile-bridge pair' to issue a one-time QR. Paired devices: ${meta.devicesCount || 0}.`,
+          ),
+      );
     } else {
       card.child(
         div()
@@ -120,8 +171,8 @@ export default class MobilePair extends View {
           .text_color(t.dim)
           .child(
             mode === "private_wss"
-              ? `Private WSS endpoint validated (${cfg.private_endpoint}). Start your TLS/Tailscale bridge to issue a one-time QR.`
-              : "QA Loopback mode enabled. Start the loopback bridge daemon to render a disposable QR.",
+              ? `Private WSS endpoint validated (${cfg.private_endpoint}). Start herdr-mobile-bridge and run 'pair' to issue a one-time QR.`
+              : "QA Loopback mode enabled. Start the loopback bridge daemon and run 'pair' to render a disposable QR.",
           ),
       );
     }

@@ -217,12 +217,22 @@ exit 2
     expect(statSync(join(stateDir, "qr.svg")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(stateDir, "qr.svg"), "utf8")).toContain("<svg");
 
-    // Verify official client connects over TLS (fake proxy -> loopback daemon) using status.get.
-    // (Use a fresh bridge instance test? No: test TLS proxy forwarding to the running daemon!)
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-    // Verify TLS proxy forwards to the daemon's E2EE endpoint by probing with an unauthenticated token
-    // (E2EEChannel rejects with 4001/close after completing TLS + E2EE hello/auth over wss://127.0.0.1:tlsPort).
+    // Verify second start on active stateDir is rejected without removing control.sock, qr.svg, or duplicating identity.
     const stateJson = JSON.parse(readFileSync(join(stateDir, "mobile-bridge-state.json"), "utf8"));
+    const secondStart = Bun.spawnSync(
+      ["bun", "run", join(import.meta.dir, "launcher.ts"), "start", "--state-dir", stateDir, "--settings", settingsPath],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(secondStart.exitCode).toBe(1);
+    expect(new TextDecoder().decode(secondStart.stderr)).toContain("already_running");
+    expect(existsSync(sockPath)).toBe(true);
+    expect(existsSync(join(stateDir, "qr.svg"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(stateDir, "mobile-bridge-state.json"), "utf8")).publicKeyB64).toBe(
+      stateJson.publicKeyB64,
+    );
+
+    // Verify official client connects over TLS (fake proxy -> loopback daemon) using status.get.
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
     const offerCheck = PairingOfferSchema.safeParse({
       v: 2,
       endpoint: `wss://100.64.0.10:${tlsPort}`,
@@ -258,5 +268,22 @@ exit 2
     expect(existsSync(metaPath)).toBe(false);
     expect(existsSync(sockPath)).toBe(false);
     expect(existsSync(join(stateDir, "bridge.pid"))).toBe(false);
+
+    // Restart after clean stop preserves the single host identity.
+    const daemon2 = Bun.spawn(
+      ["bun", "run", join(import.meta.dir, "launcher.ts"), "start", "--state-dir", stateDir, "--settings", settingsPath],
+      { env: { ...process.env, HERDR_HC_BIN: fakeHc }, stdout: "pipe", stderr: "pipe" },
+    );
+    spawnedDaemons.push(daemon2);
+    for (let i = 0; i < 40; i++) {
+      if (existsSync(metaPath) && existsSync(sockPath)) break;
+      await Bun.sleep(50);
+    }
+    expect(existsSync(sockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(join(stateDir, "mobile-bridge-state.json"), "utf8")).publicKeyB64).toBe(
+      stateJson.publicKeyB64,
+    );
+    Bun.spawnSync(["bun", "run", join(import.meta.dir, "launcher.ts"), "stop", "--state-dir", stateDir]);
+    await daemon2.exited;
   });
 });

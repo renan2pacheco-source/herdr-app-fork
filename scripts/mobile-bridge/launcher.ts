@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -71,14 +71,66 @@ function sendControl(sockPath: string, payload: Record<string, unknown>): Promis
   });
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureSingleInstance(stateDir: string, sockPath: string, pidPath: string): Promise<string> {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(stateDir, 0o700);
+
+  if (existsSync(sockPath)) {
+    const alive = await sendControl(sockPath, { cmd: "status" })
+      .then((res) => res?.running === true)
+      .catch(() => false);
+    if (alive) {
+      throw new Error("already_running: mobile bridge daemon is already active in this state directory");
+    }
+  }
+  if (existsSync(pidPath)) {
+    const pid = Number(readFileSync(pidPath, "utf8").trim());
+    if (isPidAlive(pid)) {
+      throw new Error("already_running: mobile bridge pid is still alive");
+    }
+  }
+
+  const lockPath = join(stateDir, "daemon.lock");
+  let lockFd: number;
+  try {
+    lockFd = openSync(lockPath, "wx", 0o600);
+  } catch (err: any) {
+    if (err?.code === "EEXIST") {
+      // Check if lock holder pid is still alive.
+      const holderPid = Number(readFileSync(lockPath, "utf8").trim());
+      if (isPidAlive(holderPid)) {
+        throw new Error("already_running: concurrent bridge start in progress");
+      }
+      rmSync(lockPath, { force: true });
+      lockFd = openSync(lockPath, "wx", 0o600);
+    } else {
+      throw err;
+    }
+  }
+  writeFileSync(lockFd, String(process.pid));
+  closeSync(lockFd);
+  chmodSync(lockPath, 0o600);
+  return lockPath;
+}
+
 async function runDaemon(stateDir: string, config: MobileBridgeConfig, localPort: number) {
   validateBridgeConfig(config);
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const qrPath = join(stateDir, "qr.svg");
   const metaPath = join(stateDir, "meta.json");
   const pidPath = join(stateDir, "bridge.pid");
   const sockPath = join(stateDir, "control.sock");
 
+  const lockPath = await ensureSingleInstance(stateDir, sockPath, pidPath);
   rmSync(sockPath, { force: true });
   rmSync(qrPath, { force: true });
 
@@ -124,6 +176,7 @@ async function runDaemon(stateDir: string, config: MobileBridgeConfig, localPort
     rmSync(metaPath, { force: true });
     rmSync(pidPath, { force: true });
     rmSync(sockPath, { force: true });
+    rmSync(lockPath, { force: true });
     process.exit(0);
   };
 
