@@ -108,18 +108,6 @@ fn is_dark(a: gpui::WindowAppearance) -> bool {
 /// A layout's theme after picking `name`: it takes the half of its own
 /// lightness; the other half stays (a single theme of the other lightness
 /// becomes that half).
-fn with_theme(was: Option<crate::layout::ThemeChoice>, name: String) -> crate::layout::ThemeChoice {
-    use crate::layout::ThemeChoice::{One, Pair};
-    let light = settings::theme_is_light(&name);
-    let (l, d) = match was {
-        Some(Pair { light, dark }) => (light, dark),
-        Some(One(x)) if settings::theme_is_light(&x) == light => return One(name),
-        Some(One(x)) => (x.clone(), x),
-        None => (settings::DEFAULT_LIGHT.into(), settings::DEFAULT_DARK.into()),
-    };
-    if light { Pair { light: name, dark: d } } else { Pair { light: l, dark: name } }
-}
-
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
@@ -1207,6 +1195,7 @@ impl AppWindow {
             self.sync_terminal_padding(cx);
             mods::apply_theme(cx);
             self.refresh_mods(cx);
+            cx.notify();
             window.refresh();
         }
     }
@@ -4782,13 +4771,9 @@ impl AppWindow {
                 if !settings::theme_exists(&name) {
                     return self.fail(format!("no theme {name:?}"));
                 }
-                // A layout is a look: the theme goes on the shown layout's root,
-                // as its light or its dark half (the other half stays).
-                let current = crate::layout::ThemeChoice::Pair {
-                    light: settings::get().theme_light.clone(),
-                    dark: settings::get().theme_dark.clone(),
-                };
-                self.chrome_mut().look.theme = Some(with_theme(Some(current), name));
+                // Explicit `app.theme` selects the requested theme directly so
+                // switching between dark and light themes takes effect at once.
+                self.chrome_mut().look.theme = Some(crate::layout::ThemeChoice::One(name));
                 self.picked_theme = self.chrome.look.theme.clone();
                 self.save();
                 self.apply_look(window, cx);
