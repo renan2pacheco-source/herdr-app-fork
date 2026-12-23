@@ -102,6 +102,7 @@ export default class Tabs extends View {
     if (checking() || this.panels[space] === value) return;
     this.panels[space] = value;
     localStorage.setItem("panels", JSON.stringify(this.panels));
+    if (typeof setShared === "function") setShared(`panel.choice:${space}`, value ?? null);
   }
 
   showPanel(value, cx) {
@@ -181,12 +182,14 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
-    const stored = this.panels[space.id];
+    const sharedChoice = typeof shared === "function" ? shared(`panel.choice:${space.id}`) : undefined;
+    const stored = sharedChoice !== undefined ? sharedChoice : this.panels[space.id];
+    const allowed = new Set([...enabled, "browser", "herdr-sim"]);
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      const want = enabled.includes(stored) ? stored : null;
+      const want = typeof stored === "string" && allowed.has(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
         return;
@@ -196,7 +199,7 @@ export default class Tabs extends View {
     this.pending = null;
     // Keep choices for panels available in a different composition. Render never
     // persists: learn the shown panel in-session only; choosePanel writes it.
-    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
+    if (now !== null || typeof stored !== "string" || allowed.has(stored)) {
       this.panels[space.id] = now;
     }
   }
@@ -367,6 +370,8 @@ export default class Tabs extends View {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
     const browserPane = onSheet.find(p => p.mod === "herdr-browser");
+    const hasSideBrowser = Boolean(panel && body?.children?.some(c => c.id === "browser"));
+    const browserPanelOn = Boolean(panel && !panel.hidden && body?.active === "browser");
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -415,10 +420,11 @@ export default class Tabs extends View {
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .child(h_flex().id("herdr-browser").size(28).flex_none().items_center().justify_center().rounded(7)
           .accessibility_label("Browser").tooltip("Browser")
-          .when(Boolean(browserPane), el => el.bg(t.selected)).text_color(browserPane ? t.foreground : t.muted)
+          .when(Boolean(browserPane) || browserPanelOn, el => el.bg(t.selected)).text_color(browserPane || browserPanelOn ? t.foreground : t.muted)
           .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-          .on_click(() => {
+          .on_click((_e, cx) => {
             if (browserPane) run("pane.close", { pane: browserPane.pane });
+            else if (hasSideBrowser) this.choosePanel(space, browserPanelOn ? null : "browser", cx);
             else if (selected) run("pane.split", { direction: "right", mod: "herdr-browser" });
             else run("tab.new", { name: "Browser", mod: "herdr-browser", focus: true });
           })

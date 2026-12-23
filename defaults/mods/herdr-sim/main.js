@@ -1,6 +1,6 @@
 import { View, div, svg, videoSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
-import { appHome, checking, exec, props, readTextFile, setShared, shared, spaces, theme, writeTextFile } from "herdr";
+import { appHome, checking, exec, nextCommand, props, readTextFile, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { start as startVideo } from "android/video";
 
 const HEADER = 40;
@@ -83,6 +83,7 @@ function fitOrcaPhoneFrame(paneWidth, paneHeight, aspectRatio) {
 
 export default class HerdrSim extends View {
   init(_props, cx) {
+    this.workspaceBound = Boolean(props()?.pane || props()?.serial);
     this.workspaceId = activeSpaceId();
     this.spaceKey = serialKey(this.workspaceId);
     this.serial = props()?.serial ?? shared(this.spaceKey) ?? "";
@@ -111,8 +112,9 @@ export default class HerdrSim extends View {
     this.textInput.on("submit", (_e, cx) => this.sendTypedText(cx));
 
     if (checking()) return;
+    this.listenCommands(cx);
     this.refreshDevices(true, cx);
-    // Retry explicit bindings; workspace switches never change this copy's device.
+    // Retry explicit bindings; workspace switches update panel copies reactively.
     this.retry = cx.timer.every(3000, (timerCx) => {
       if (this.closed || this.picking) return;
       if (this.status === "disconnected" && this.serial && !this.serial.startsWith("avd:")) {
@@ -121,6 +123,45 @@ export default class HerdrSim extends View {
         this.refreshDevices(true, timerCx);
       }
     });
+  }
+
+  listenCommands(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand().catch(() => null);
+        if (!cmd || this.closed) break;
+        if (cmd === "reconnect") {
+          const bound = shared(this.spaceKey) ?? "";
+          if (bound !== this.serial) {
+            this.stop(cx);
+            this.serial = bound;
+          }
+          if (this.serial && !this.serial.startsWith("avd:")) {
+            this.start(cx);
+          } else {
+            this.refreshDevices(true, cx);
+          }
+        } else if (cmd === "disconnect") {
+          this.stop(cx);
+          this.serial = "";
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  syncWorkspace(cx) {
+    if (this.workspaceBound || this.closed) return;
+    const nextSpaceId = activeSpaceId();
+    if (nextSpaceId === this.workspaceId) return;
+    this.picking = false;
+    this.selectionGeneration++;
+    this.deviceRefreshGeneration++;
+    this.stop(cx);
+    this.workspaceId = nextSpaceId;
+    this.spaceKey = serialKey(nextSpaceId);
+    this.serial = shared(this.spaceKey) ?? "";
+    this.refreshDevices(true, cx);
   }
 
   async runAndroidCli(args, options) {
@@ -624,7 +665,8 @@ export default class HerdrSim extends View {
     }
   }
 
-  render() {
+  render(cx) {
+    this.syncWorkspace(cx);
     const t = theme();
     const ready = this.status === "ready" && Boolean(this.session);
     const note = this.note();
