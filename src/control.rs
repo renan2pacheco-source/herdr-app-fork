@@ -258,7 +258,7 @@ fn parse_client(args: &[String]) -> Result<ClientAction, String> {
         [verb, rest @ ..] if verb == "wait" => Ok(ClientAction::Wait(parse_wait(rest)?)),
         [verb, message] if verb == "feedback" => Ok(ClientAction::Send(json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }))),
         [verb, command, rest @ ..] if verb == "do" => Ok(ClientAction::Send(parse_do(command, rest)?)),
-        _ => Err("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app wait --until <cond> | herdr-app shot [file.png] | herdr-app do <command> [--request-id <id>] [--strict-target] [--arg value ... | json]".into()),
+        _ => Err("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app wait --until <cond> [--space <id>] [--machine <name>] [--timeout-ms <ms>] | herdr-app shot [file.png] | herdr-app feedback <text> | herdr-app do <command> [--request-id <id>] [--strict-target] [--timeout-ms <ms>] [--arg value ... | json]".into()),
     }
 }
 
@@ -277,7 +277,8 @@ fn wait_condition_met(status: &Value, opts: &WaitOptions) -> bool {
         }
         "ready" => {
             let space_ok = opts.space.as_deref().is_none_or(|s| status.get("space").and_then(Value::as_str) == Some(s));
-            core_connected && space_ok && status.get("errors").and_then(Value::as_array).is_none_or(Vec::is_empty)
+            let machine_ok = opts.machine.is_none() || machine_ready;
+            core_connected && space_ok && machine_ok && status.get("errors").and_then(Value::as_array).is_none_or(Vec::is_empty)
         }
         _ => false,
     }
@@ -553,5 +554,18 @@ mod tests {
             "errors": []
         }), &opts));
         assert!(parse_client(&to_vec(&["wait", "--until", "invalid"])).is_err());
+        let ClientAction::Wait(ready_machine) = parse_client(&to_vec(&[
+            "wait", "--until", "ready", "--machine", "vps"
+        ])).unwrap() else { panic!("expected Wait") };
+        assert!(!wait_condition_met(&json!({
+            "core": { "connected": true },
+            "machines": [{ "machine": "vps", "layout": "loading" }],
+            "errors": []
+        }), &ready_machine));
+        assert!(wait_condition_met(&json!({
+            "core": { "connected": true },
+            "machines": [{ "machine": "vps", "layout": "ready" }],
+            "errors": []
+        }), &ready_machine));
     }
 }

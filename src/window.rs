@@ -5446,7 +5446,7 @@ impl AppWindow {
                         json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms, "panes": panes })
                     })
                     .collect();
-                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
+                json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "sleep": p.sleep_state().and_then(|s| s.get("state").cloned()), "tabs": tabs })
             })
             .collect();
         json!({ "spaces": spaces, "recent": m.recent })
@@ -6935,6 +6935,7 @@ fn validate_strict_target(name: &str, args: &Value) -> Result<(), Value> {
         "pane.focus" => (!(has_str("pane") || has_str("terminal"))).then_some("pane or terminal"),
         "terminal.scroll" | "terminal.send_key" | "terminal.select_all" | "terminal.select"
         | "terminal.adjust_selection" | "terminal.clear_selection" | "terminal.right_click" => (!has_str("terminal")).then_some("terminal"),
+        "terminal.show" => (!has_str("pane")).then_some("pane"),
         _ => None,
     };
     if let Some(expected) = missing_desc {
@@ -6953,7 +6954,7 @@ fn classify_control_reply(mut reply: Value) -> Value {
         let lower = err.to_ascii_lowercase();
         let (code, retryable) = if lower.contains("not available") || lower.contains("connecting") || lower.contains("lost the core") {
             ("runtime_unavailable", true)
-        } else if lower.contains("no space") || lower.contains("no tab") || lower.contains("no pane") || lower.contains("no such") || lower.contains("no stack") || lower.contains("no node") || lower.contains("no mod") || lower.contains("unknown command") {
+        } else if lower.contains("no space") || lower.contains("no tab") || lower.contains("no pane") || lower.contains("no such") || lower.contains("no stack") || lower.contains("no node") || lower.contains("no mod") || lower.contains("unknown command") || lower.contains("not found") {
             ("target_not_found", false)
         } else if lower.contains("needs ") || lower.contains("unknown argument") || lower.contains("must be") || lower.contains("direction is") || lower.contains("strict-target") {
             ("invalid_args", false)
@@ -11411,6 +11412,8 @@ export default class Probe extends View { render() { return div().child("probe")
         assert!(super::validate_strict_target("tab.new", &serde_json::json!({ "space": "sp1" })).is_ok());
         assert!(super::validate_strict_target("pane.split", &serde_json::json!({ "direction": "right" })).is_err());
         assert!(super::validate_strict_target("pane.split", &serde_json::json!({ "pane": "p1", "direction": "right" })).is_ok());
+        assert!(super::validate_strict_target("terminal.show", &serde_json::json!({ "terminal": "t1" })).is_err());
+        assert!(super::validate_strict_target("terminal.show", &serde_json::json!({ "pane": "p1" })).is_ok());
 
         let unavailable = super::classify_control_reply(serde_json::json!({ "error": "lost the core" }));
         assert_eq!(unavailable["ok"], false);
@@ -11420,6 +11423,9 @@ export default class Probe extends View { render() { return div().child("probe")
         let missing = super::classify_control_reply(serde_json::json!({ "error": "no space \"sp9\"" }));
         assert_eq!(missing["code"], "target_not_found");
         assert_eq!(missing["retryable"], false);
+
+        let missing_ws = super::classify_control_reply(serde_json::json!({ "error": "workspace not found" }));
+        assert_eq!(missing_ws["code"], "target_not_found");
 
         let ok = super::classify_control_reply(serde_json::json!({ "space": "sp1" }));
         assert_eq!(ok["ok"], true);

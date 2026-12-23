@@ -693,9 +693,9 @@ impl Model {
         if a.word == word {
             return false;
         }
-        let was_busy = matches!(a.word.as_deref(), Some("working" | "blocked"));
+        let was_busy = matches!(a.word.as_deref(), Some("working" | "blocked" | "error"));
         match word.as_deref() {
-            Some("working" | "blocked") => a.seen = true,
+            Some("working" | "blocked" | "error") => a.seen = true,
             // A finish you didn't watch is "done" until you look at it.
             Some(_) if was_busy => a.seen = looking,
             _ => {}
@@ -1411,6 +1411,13 @@ mod tests {
         assert_eq!(m.status("t1"), Some("idle"));
         m.set_word("t1", Some("blocked".into()), None, true);
         assert_eq!(m.rollup(&m.all_addresses()), Some("blocked"));
+        // Error is also a busy/attention state; finishing unwatched becomes done.
+        m.set_word("t1", Some("error".into()), None, true);
+        assert_eq!(m.status("t1"), Some("blocked"));
+        m.set_word("t1", Some("idle".into()), None, false);
+        assert_eq!(m.status("t1"), Some("done"));
+        m.mark_seen(&["t1".into()]);
+        assert_eq!(m.status("t1"), Some("idle"));
     }
 
     #[test]
