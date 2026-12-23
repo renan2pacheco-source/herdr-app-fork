@@ -389,6 +389,11 @@ enum Cmd {
         #[arg(long)]
         domain: Option<String>,
     },
+    /// Manage consumer leases
+    Consumer {
+        action: String,
+        consumer_id: Option<String>,
+    },
     /// Manage UserScript extensions
     Extensions {
         action: String,
@@ -773,6 +778,20 @@ fn main() -> Result<()> {
                     send_rpc("cookies.import", json!({ "tab_id": tab, "netscape": raw, "domain": domain }))?
                 }
                 _ => bail!("cookies action must be sources, firefox, or netscape"),
+            };
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Cmd::Consumer { action, consumer_id } => {
+            let res = match action.as_str() {
+                "acquire" => send_rpc("consumer.acquire", json!({}))?,
+                "renew" => send_rpc("consumer.renew", json!({
+                    "consumer_id": consumer_id.context("consumer_id required")?
+                }))?,
+                "release" => send_rpc("consumer.release", json!({
+                    "consumer_id": consumer_id.context("consumer_id required")?
+                }))?,
+                _ => bail!("consumer action must be acquire, renew, or release"),
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -1623,10 +1642,27 @@ fn dispatch_rpc(
             let reset = p.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(engine.capture_stage_report(reset))?)
         }
+        "consumer.acquire" => Ok(json!({ "consumer_id": acquire_consumer_lease() })),
+        "consumer.renew" => {
+            let id = p.get("consumer_id").and_then(|v| v.as_str()).context("consumer_id required")?;
+            Ok(json!({ "renewed": renew_consumer_lease(id) }))
+        }
+        "consumer.release" => {
+            let id = p.get("consumer_id").and_then(|v| v.as_str()).context("consumer_id required")?;
+            Ok(json!({ "released": release_consumer_lease(id) }))
+        }
         "tab.activate" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
             let tab = engine.activate_tab(tab_id)?;
             Ok(serde_json::to_value(tab)?)
+        }
+        "tab.focus" => {
+            let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
+            let focused = p.get("focused").and_then(|v| v.as_bool()).unwrap_or(true);
+            if focused {
+                let _ = engine.activate_tab(tab_id)?;
+            }
+            Ok(json!({ "ok": true, "tab_id": tab_id, "focused": focused }))
         }
         "tab.close" => {
             let tab_id = p.get("tab_id").and_then(|v| v.as_str()).context("tab_id required")?;
@@ -2575,6 +2611,46 @@ mod tests {
         let (filtered3, _) = filter_unreported_extensions(&exts, &reported);
         assert_eq!(filtered3.len(), 1);
     }
+
+    #[test]
+    fn consumer_lease_lifecycle_acquire_renew_release() {
+        let id = acquire_consumer_lease();
+        assert!(id.starts_with("consumer-"));
+        assert!(renew_consumer_lease(&id));
+        assert!(release_consumer_lease(&id));
+        assert!(!renew_consumer_lease(&id));
+        assert!(!release_consumer_lease(&id));
+    }
+}
+
+fn consumer_leases() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static LEASES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    LEASES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn acquire_consumer_lease() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = format!(
+        "consumer-{}",
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    if let Ok(mut set) = consumer_leases().lock() {
+        set.insert(id.clone());
+    }
+    id
+}
+
+fn renew_consumer_lease(id: &str) -> bool {
+    consumer_leases()
+        .lock()
+        .is_ok_and(|set| set.contains(id))
+}
+
+fn release_consumer_lease(id: &str) -> bool {
+    consumer_leases()
+        .lock()
+        .is_ok_and(|mut set| set.remove(id))
 }
 
 fn reported_missing_extensions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
