@@ -2330,24 +2330,66 @@ fn dispatch_rpc(
 fn read_shm_frame_bytes(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>)> {
     let bytes = std::fs::read(path).context("no frame captured yet")?;
     anyhow::ensure!(bytes.len() >= 8, "invalid frame buffer");
-    if &bytes[0..8] == b"HRING01\0" {
-        anyhow::ensure!(bytes.len() >= 64, "invalid shm ring header");
-        let slot = (u32::from_le_bytes(bytes[16..20].try_into()?) & 1) as usize;
-        let slot_cap = u32::from_le_bytes(bytes[20..24].try_into()?) as usize;
-        let dim_off = if slot == 0 { 24 } else { 32 };
-        let w = u32::from_le_bytes(bytes[dim_off..dim_off + 4].try_into()?);
-        let h = u32::from_le_bytes(bytes[dim_off + 4..dim_off + 8].try_into()?);
-        let expected = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(4))
-            .context("frame size overflow")?;
-        anyhow::ensure!(expected <= slot_cap, "ring frame exceeds slot capacity");
-        let offset = 64usize
-            .checked_add(slot.checked_mul(slot_cap).context("ring offset overflow")?)
-            .context("ring offset overflow")?;
-        let end = offset.checked_add(expected).context("ring end overflow")?;
-        anyhow::ensure!(end <= bytes.len(), "ring frame truncated");
-        return Ok((w, h, bytes[offset..end].to_vec()));
+    if &bytes[0..8] == b"HRING02\0" {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let file = std::fs::File::open(path).context("open shm ring")?;
+        let file_len = usize::try_from(file.metadata()?.len()).context("ring length overflow")?;
+        anyhow::ensure!(file_len >= 96, "invalid shm ring header");
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        anyhow::ensure!(ptr != libc::MAP_FAILED && !ptr.is_null(), "mmap shm ring failed");
+        let result = (|| -> Result<(u32, u32, Vec<u8>)> {
+            let base = ptr as *const u8;
+            let slot_cap = u32::from_le_bytes(unsafe { std::slice::from_raw_parts(base.add(16), 4) }.try_into()?) as usize;
+            let slot_count = u32::from_le_bytes(unsafe { std::slice::from_raw_parts(base.add(20), 4) }.try_into()?) as usize;
+            anyhow::ensure!(slot_cap > 0 && slot_count > 0 && slot_count <= 3, "invalid ring geometry");
+            for _ in 0..3 {
+                let pub_word = unsafe { (*(base.add(8) as *const AtomicU64)).load(Ordering::Acquire) };
+                let seq = pub_word >> 2;
+                let slot = (pub_word & 3) as usize;
+                if seq == 0 || slot >= slot_count {
+                    continue;
+                }
+                let gen_ptr = unsafe { base.add(24 + slot * 8) as *const AtomicU64 };
+                let g1 = unsafe { (*gen_ptr).load(Ordering::Acquire) };
+                if g1 == 0 || (g1 & 1) != 0 {
+                    continue;
+                }
+                let dim_off = 48 + slot * 8;
+                let w = u32::from_le_bytes(unsafe { std::slice::from_raw_parts(base.add(dim_off), 4) }.try_into()?);
+                let h = u32::from_le_bytes(unsafe { std::slice::from_raw_parts(base.add(dim_off + 4), 4) }.try_into()?);
+                let expected = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .context("frame size overflow")?;
+                anyhow::ensure!(expected <= slot_cap, "ring frame exceeds slot capacity");
+                let offset = 96usize
+                    .checked_add(slot.checked_mul(slot_cap).context("ring offset overflow")?)
+                    .context("ring offset overflow")?;
+                anyhow::ensure!(offset.checked_add(expected).context("ring end overflow")? <= file_len, "ring frame truncated");
+                let mut out = Vec::with_capacity(expected);
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(offset), expected) });
+                std::sync::atomic::fence(Ordering::Acquire);
+                let g2 = unsafe { (*gen_ptr).load(Ordering::Acquire) };
+                if g1 == g2 && (g2 & 1) == 0 {
+                    return Ok((w, h, out));
+                }
+            }
+            bail!("shm ring frame changed during screenshot read")
+        })();
+        unsafe {
+            libc::munmap(ptr, file_len);
+        }
+        return result;
     }
     let w = u32::from_le_bytes(bytes[0..4].try_into()?);
     let h = u32::from_le_bytes(bytes[4..8].try_into()?);
@@ -2450,14 +2492,15 @@ mod tests {
         assert_eq!(read_shm_frame_bytes(&legacy).unwrap(), (2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
 
         let ring = dir.path().join("ring.bgra");
-        let mut ring_bytes = vec![0u8; 64 + 64 * 2];
-        ring_bytes[0..8].copy_from_slice(b"HRING01\0");
-        ring_bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
-        ring_bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
-        ring_bytes[20..24].copy_from_slice(&64u32.to_le_bytes());
-        ring_bytes[32..36].copy_from_slice(&2u32.to_le_bytes());
-        ring_bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
-        ring_bytes[64 + 64..64 + 64 + 8].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        let mut ring_bytes = vec![0u8; 96 + 64 * 3];
+        ring_bytes[0..8].copy_from_slice(b"HRING02\0");
+        ring_bytes[8..16].copy_from_slice(&((2u64 << 2) | 1).to_le_bytes());
+        ring_bytes[16..20].copy_from_slice(&64u32.to_le_bytes());
+        ring_bytes[20..24].copy_from_slice(&3u32.to_le_bytes());
+        ring_bytes[32..40].copy_from_slice(&2u64.to_le_bytes()); // slot 1 even gen = stable
+        ring_bytes[56..60].copy_from_slice(&2u32.to_le_bytes());
+        ring_bytes[60..64].copy_from_slice(&1u32.to_le_bytes());
+        ring_bytes[96 + 64..96 + 64 + 8].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
         std::fs::write(&ring, &ring_bytes).unwrap();
         assert_eq!(read_shm_frame_bytes(&ring).unwrap(), (2, 1, vec![9, 8, 7, 6, 5, 4, 3, 2]));
     }

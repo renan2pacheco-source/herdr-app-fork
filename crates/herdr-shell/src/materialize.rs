@@ -4527,13 +4527,17 @@ fn selection_value(source: &str, selection: &TextViewSelection) -> crate::HostVa
     Object(fields)
 }
 
-const SHM_RING_MAGIC: &[u8; 8] = b"HRING01\0";
-const SHM_RING_HEADER_BYTES: usize = 64;
+const SHM_RING_MAGIC: &[u8; 8] = b"HRING02\0";
+const SHM_RING_HEADER_BYTES: usize = 96;
+const SHM_RING_SLOTS: usize = 3;
 
 #[cfg(unix)]
 struct ShmRingMapping {
     ptr: *const u8,
     len: usize,
+    ino: u64,
+    slot_capacity: usize,
+    slot_count: usize,
 }
 
 #[cfg(unix)]
@@ -4552,12 +4556,18 @@ impl Drop for ShmRingMapping {
 
 #[cfg(unix)]
 impl ShmRingMapping {
-    fn open(path: &str, file_len: usize) -> Option<Self> {
+    /// Open and `fstat` the exact file descriptor before `mmap` so a concurrent
+    /// rename or truncation cannot cause a metadata/fd mismatch or SIGBUS.
+    fn open(path: &str, max_file_bytes: usize) -> Option<Self> {
         use std::os::fd::AsRawFd;
-        if file_len < SHM_RING_HEADER_BYTES {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let file_len = usize::try_from(meta.len()).ok()?;
+        if file_len < SHM_RING_HEADER_BYTES || file_len > max_file_bytes {
             return None;
         }
-        let file = std::fs::File::open(path).ok()?;
+        let ino = meta.ino();
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -4571,42 +4581,49 @@ impl ShmRingMapping {
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
         }
-        let map = Self {
+        let mut map = Self {
             ptr: ptr as *const u8,
             len: file_len,
+            ino,
+            slot_capacity: 0,
+            slot_count: 0,
         };
         let magic = unsafe { std::slice::from_raw_parts(map.ptr, 8) };
         if magic != SHM_RING_MAGIC {
             return None;
         }
-        let slot_cap = map.slot_capacity()?;
-        let needed = SHM_RING_HEADER_BYTES.checked_add(slot_cap.checked_mul(2)?)?;
+        let slot_cap = u32::from_le_bytes(
+            unsafe { std::slice::from_raw_parts(map.ptr.add(16), 4) }.try_into().ok()?,
+        ) as usize;
+        let slot_count = u32::from_le_bytes(
+            unsafe { std::slice::from_raw_parts(map.ptr.add(20), 4) }.try_into().ok()?,
+        ) as usize;
+        if slot_cap == 0 || slot_count == 0 || slot_count > SHM_RING_SLOTS {
+            return None;
+        }
+        let needed = SHM_RING_HEADER_BYTES.checked_add(slot_cap.checked_mul(slot_count)?)?;
         if needed > map.len {
             return None;
         }
+        map.slot_capacity = slot_cap;
+        map.slot_count = slot_count;
         Some(map)
     }
 
-    fn seq(&self) -> u64 {
+    fn published(&self) -> (u64, usize) {
         use std::sync::atomic::{AtomicU64, Ordering};
-        let ptr = unsafe { self.ptr.add(8) as *const AtomicU64 };
-        unsafe { (*ptr).load(Ordering::Acquire) }
+        let word = unsafe { (*(self.ptr.add(8) as *const AtomicU64)).load(Ordering::Acquire) };
+        (word >> 2, (word & 3) as usize)
     }
 
-    fn active_slot(&self) -> usize {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let ptr = unsafe { self.ptr.add(16) as *const AtomicU32 };
-        (unsafe { (*ptr).load(Ordering::Acquire) } & 1) as usize
-    }
-
-    fn slot_capacity(&self) -> Option<usize> {
-        let bytes = unsafe { std::slice::from_raw_parts(self.ptr.add(20), 4) };
-        let cap = u32::from_le_bytes(bytes.try_into().ok()?) as usize;
-        (cap > 0).then_some(cap)
+    fn slot_gen(&self, slot: usize) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let off = 24 + slot * 8;
+        unsafe { (*(self.ptr.add(off) as *const AtomicU64)).load(Ordering::Acquire) }
     }
 
     fn slot_dims(&self, slot: usize) -> Option<(u32, u32)> {
-        let off = if slot == 0 { 24 } else { 32 };
+        let off = 48 + slot * 8;
         let wb = unsafe { std::slice::from_raw_parts(self.ptr.add(off), 4) };
         let hb = unsafe { std::slice::from_raw_parts(self.ptr.add(off + 4), 4) };
         Some((
@@ -4616,25 +4633,28 @@ impl ShmRingMapping {
     }
 
     fn read_frame(&self, max_bytes: usize) -> Option<(u64, u32, u32, Vec<u8>)> {
-        let slot_cap = self.slot_capacity()?;
-        for _ in 0..2 {
-            let seq1 = self.seq();
-            if seq1 == 0 {
+        for _ in 0..3 {
+            let (seq, slot) = self.published();
+            if seq == 0 || slot >= self.slot_count {
                 return None;
             }
-            let slot = self.active_slot();
+            let g1 = self.slot_gen(slot);
+            if g1 == 0 || (g1 & 1) != 0 {
+                // Writer is actively modifying this slot; retry.
+                continue;
+            }
             let (width, height) = self.slot_dims(slot)?;
             if width == 0 || height == 0 {
-                return None;
+                continue;
             }
             let expected = usize::try_from(width)
                 .ok()?
                 .checked_mul(usize::try_from(height).ok()?)?
                 .checked_mul(4)?;
-            if expected > slot_cap || expected > max_bytes {
+            if expected > self.slot_capacity || expected > max_bytes {
                 return None;
             }
-            let offset = SHM_RING_HEADER_BYTES.checked_add(slot.checked_mul(slot_cap)?)?;
+            let offset = SHM_RING_HEADER_BYTES.checked_add(slot.checked_mul(self.slot_capacity)?)?;
             if offset.checked_add(expected)? > self.len {
                 return None;
             }
@@ -4642,8 +4662,9 @@ impl ShmRingMapping {
             let mut pixels = Vec::with_capacity(expected);
             pixels.extend_from_slice(src);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            if self.seq() == seq1 {
-                return Some((seq1, width, height, pixels));
+            let g2 = self.slot_gen(slot);
+            if g1 == g2 && (g2 & 1) == 0 {
+                return Some((seq, width, height, pixels));
             }
         }
         None
@@ -4679,7 +4700,7 @@ fn read_shm_render_image_inner(
     pixel_read_succeeded: &mut bool,
 ) -> Option<Arc<gpui::RenderImage>> {
     const MAX_SHM_BYTES: usize = 32 * 1024 * 1024;
-    const MAX_RING_FILE_BYTES: usize = 64 * 1024 * 1024 + SHM_RING_HEADER_BYTES;
+    const MAX_RING_FILE_BYTES: usize = 96 * 1024 * 1024 + SHM_RING_HEADER_BYTES;
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<(
             std::collections::HashMap<String, ShmCacheEntry>,
@@ -4704,27 +4725,40 @@ fn read_shm_render_image_inner(
     });
     #[cfg(unix)]
     let mut updated_ring_frame: Option<(u64, u32, u32, Vec<u8>)> = None;
+    #[cfg(unix)]
+    let mut last_good_image: Option<Arc<gpui::RenderImage>> = None;
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.0.get(path)
-        && entry.len == len
     {
         #[cfg(unix)]
-        if entry.ino == ino {
-            if let Some(ring) = entry.ring.as_ref() {
-                if ring.seq() == entry.ring_seq && entry.ring_seq > 0 {
+        {
+            last_good_image = Some(Arc::clone(&entry.image));
+        }
+        if entry.len == len {
+            #[cfg(unix)]
+            if entry.ino == ino {
+                if let Some(ring) = entry.ring.as_ref() {
+                    let (pub_seq, _) = ring.published();
+                    if pub_seq == entry.ring_seq && entry.ring_seq > 0 {
+                        *cache_hit = true;
+                        return Some(Arc::clone(&entry.image));
+                    }
+                    updated_ring_frame = ring.read_frame(MAX_SHM_BYTES);
+                    if updated_ring_frame.is_none() {
+                        // Writer raced all 3 retries: return last stable frame without tearing.
+                        *cache_hit = true;
+                        return Some(Arc::clone(&entry.image));
+                    }
+                } else if entry.modified == modified {
                     *cache_hit = true;
                     return Some(Arc::clone(&entry.image));
                 }
-                updated_ring_frame = ring.read_frame(MAX_SHM_BYTES);
-            } else if entry.modified == modified {
+            }
+            #[cfg(not(unix))]
+            if entry.modified == modified {
                 *cache_hit = true;
                 return Some(Arc::clone(&entry.image));
             }
-        }
-        #[cfg(not(unix))]
-        if entry.modified == modified {
-            *cache_hit = true;
-            return Some(Arc::clone(&entry.image));
         }
     }
 
@@ -4744,7 +4778,9 @@ fn read_shm_render_image_inner(
     }
 
     #[cfg(unix)]
-    if let Some(ring) = ShmRingMapping::open(path, len as usize) {
+    if let Some(ring) = ShmRingMapping::open(path, MAX_RING_FILE_BYTES) {
+        let ring_len = ring.len as u64;
+        let ring_ino = ring.ino;
         if let Some((seq, width, height, pixels)) = ring.read_frame(MAX_SHM_BYTES) {
             *pixel_read_succeeded = true;
             let image = crate::android_video::bgra_vec_to_render_image(width, height, pixels)?;
@@ -4753,9 +4789,9 @@ fn read_shm_render_image_inner(
                 guard.0.insert(
                     path.to_owned(),
                     ShmCacheEntry {
-                        len,
+                        len: ring_len,
                         modified,
-                        ino,
+                        ino: ring_ino,
                         ring: Some(ring),
                         ring_seq: seq,
                         image: Arc::clone(&image),
@@ -4771,6 +4807,12 @@ fn read_shm_render_image_inner(
             }
             return Some(image);
         }
+        // Valid ring header but transient write race on first open: keep last good frame if any.
+        if let Some(fallback) = last_good_image {
+            *cache_hit = true;
+            return Some(fallback);
+        }
+        return None;
     }
 
     if len > MAX_SHM_BYTES as u64 {
@@ -4834,15 +4876,16 @@ mod shm_ring_tests {
     fn read_shm_render_image_supports_ring_and_legacy_fallback() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1) Ring buffer format: initial load -> cache hit -> seq update -> new image.
+        // 1) Ring buffer format (HRING02): initial load -> cache hit.
         let ring_path = dir.path().join("tab-ring.bgra");
-        let mut ring = vec![0u8; SHM_RING_HEADER_BYTES + 64 * 2];
+        let mut ring = vec![0u8; SHM_RING_HEADER_BYTES + 64 * SHM_RING_SLOTS];
         ring[0..8].copy_from_slice(SHM_RING_MAGIC);
-        ring[8..16].copy_from_slice(&1u64.to_le_bytes());
-        ring[16..20].copy_from_slice(&0u32.to_le_bytes());
-        ring[20..24].copy_from_slice(&64u32.to_le_bytes());
-        ring[24..28].copy_from_slice(&2u32.to_le_bytes());
-        ring[28..32].copy_from_slice(&2u32.to_le_bytes());
+        ring[8..16].copy_from_slice(&((1u64 << 2) | 0).to_le_bytes());
+        ring[16..20].copy_from_slice(&64u32.to_le_bytes());
+        ring[20..24].copy_from_slice(&(SHM_RING_SLOTS as u32).to_le_bytes());
+        ring[24..32].copy_from_slice(&2u64.to_le_bytes()); // even gen = stable
+        ring[48..52].copy_from_slice(&2u32.to_le_bytes());
+        ring[52..56].copy_from_slice(&2u32.to_le_bytes());
         ring[SHM_RING_HEADER_BYTES..SHM_RING_HEADER_BYTES + 16].fill(0xaa);
         std::fs::write(&ring_path, &ring).unwrap();
 
@@ -4855,7 +4898,13 @@ mod shm_ring_tests {
         assert!(read_shm_render_image_inner(p, &mut hit, &mut copied).is_some());
         assert!(hit && !copied);
 
-        // 2) Legacy [w, h, bgra] fallback format.
+        // 2) Truncated ring file must fail cleanly without panicking/SIGBUS.
+        let trunc_path = dir.path().join("tab-trunc.bgra");
+        std::fs::write(&trunc_path, &ring[..40]).unwrap();
+        let (mut hit, mut copied) = (false, false);
+        assert!(read_shm_render_image_inner(trunc_path.to_str().unwrap(), &mut hit, &mut copied).is_none());
+
+        // 3) Legacy [w, h, bgra] fallback format.
         let legacy_path = dir.path().join("tab-legacy.bgra");
         let mut legacy = Vec::new();
         legacy.extend_from_slice(&2u32.to_le_bytes());
@@ -4867,5 +4916,97 @@ mod shm_ring_tests {
         let (mut hit, mut copied) = (false, false);
         assert!(read_shm_render_image_inner(lp, &mut hit, &mut copied).is_some());
         assert!(!hit && copied);
+    }
+
+    #[test]
+    fn shm_ring_concurrent_writer_reader_never_tears() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.bgra");
+        let slot_cap = 4096usize;
+        let file_len = SHM_RING_HEADER_BYTES + slot_cap * SHM_RING_SLOTS;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(file_len as u64).unwrap();
+        let wptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        } as *mut u8;
+        assert!(!wptr.is_null() && wptr != libc::MAP_FAILED as *mut u8);
+
+        unsafe {
+            let hdr = std::slice::from_raw_parts_mut(wptr, SHM_RING_HEADER_BYTES);
+            hdr.fill(0);
+            hdr[0..8].copy_from_slice(SHM_RING_MAGIC);
+            hdr[16..20].copy_from_slice(&(slot_cap as u32).to_le_bytes());
+            hdr[20..24].copy_from_slice(&(SHM_RING_SLOTS as u32).to_le_bytes());
+            hdr[48..52].copy_from_slice(&32u32.to_le_bytes());
+            hdr[52..56].copy_from_slice(&32u32.to_le_bytes());
+            std::slice::from_raw_parts_mut(wptr.add(SHM_RING_HEADER_BYTES), 32 * 32 * 4).fill(1);
+            (*(wptr.add(24) as *const AtomicU64)).store(2, Ordering::Release);
+            (*(wptr.add(8) as *const AtomicU64)).store(1u64 << 2, Ordering::Release);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = Arc::clone(&stop);
+        let path_str = path.to_str().unwrap().to_owned();
+        let reader = std::thread::spawn(move || {
+            let map = ShmRingMapping::open(&path_str, file_len).unwrap();
+            let mut ok_reads = 0usize;
+            while !stop_r.load(Ordering::Relaxed) || ok_reads < 100 {
+                if let Some((_seq, w, h, pixels)) = map.read_frame(slot_cap) {
+                    assert_eq!((w, h), (32, 32));
+                    let first = pixels[0];
+                    assert!(
+                        pixels.iter().all(|&b| b == first),
+                        "torn frame detected: mixed pixel bytes"
+                    );
+                    ok_reads += 1;
+                }
+            }
+            ok_reads
+        });
+
+        let mut active = 0usize;
+        for seq in 2u64..=600 {
+            let next = (active + 1) % SHM_RING_SLOTS;
+            let gen_off = 24 + next * 8;
+            let dim_off = 48 + next * 8;
+            let off = SHM_RING_HEADER_BYTES + next * slot_cap;
+            let fill = ((seq % 250) + 1) as u8;
+            unsafe {
+                let g = &*(wptr.add(gen_off) as *const AtomicU64);
+                let prev = g.load(Ordering::Relaxed);
+                let odd = (prev & !1u64).wrapping_add(1);
+                g.store(odd, Ordering::Release);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let dims = std::slice::from_raw_parts_mut(wptr.add(dim_off), 8);
+                dims[0..4].copy_from_slice(&32u32.to_le_bytes());
+                dims[4..8].copy_from_slice(&32u32.to_le_bytes());
+                std::slice::from_raw_parts_mut(wptr.add(off), 32 * 32 * 4).fill(fill);
+                g.store(odd.wrapping_add(1), Ordering::Release);
+                (*(wptr.add(8) as *const AtomicU64)).store((seq << 2) | (next as u64), Ordering::Release);
+            }
+            active = next;
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().unwrap();
+        assert!(reads >= 100);
+        unsafe {
+            libc::munmap(wptr as *mut libc::c_void, file_len);
+        }
     }
 }

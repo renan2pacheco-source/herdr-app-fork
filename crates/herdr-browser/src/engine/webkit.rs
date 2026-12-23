@@ -104,15 +104,20 @@ struct WebKitTab {
     publish_failed: bool,
 }
 
-const SHM_RING_MAGIC: &[u8; 8] = b"HRING01\0";
-const SHM_RING_HEADER_BYTES: usize = 64;
+const SHM_RING_MAGIC: &[u8; 8] = b"HRING02\0";
+const SHM_RING_HEADER_BYTES: usize = 96;
+const SHM_RING_SLOTS: usize = 3;
 const SNAPSHOT_STALE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn shm_ring_enabled() -> bool {
+    std::env::var("HERDR_BROWSER_SHM_RING").as_deref() == Ok("1")
+}
 
 struct ShmRingWriter {
     ptr: *mut u8,
     len: usize,
     slot_capacity: usize,
-    active_slot: u32,
+    active_slot: usize,
     seq: u64,
 }
 
@@ -129,13 +134,13 @@ impl Drop for ShmRingWriter {
 impl ShmRingWriter {
     fn create(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<Self> {
         use std::os::fd::AsRawFd;
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         let needed = bgra.len();
         let min_slot = 1280 * 800 * 4;
         let slot_capacity = needed.max(min_slot).next_multiple_of(4096);
         let file_len = SHM_RING_HEADER_BYTES
-            .checked_add(slot_capacity.checked_mul(2).context("ring size overflow")?)
+            .checked_add(slot_capacity.checked_mul(SHM_RING_SLOTS).context("ring size overflow")?)
             .context("ring size overflow")?;
         let tmp = path.with_extension("bgra.tmp");
         let file = OpenOptions::new()
@@ -170,41 +175,52 @@ impl ShmRingWriter {
             let hdr = std::slice::from_raw_parts_mut(ring.ptr, SHM_RING_HEADER_BYTES);
             hdr.fill(0);
             hdr[0..8].copy_from_slice(SHM_RING_MAGIC);
-            hdr[20..24].copy_from_slice(&(slot_capacity as u32).to_le_bytes());
-            hdr[24..28].copy_from_slice(&width.to_le_bytes());
-            hdr[28..32].copy_from_slice(&height.to_le_bytes());
+            hdr[16..20].copy_from_slice(&(slot_capacity as u32).to_le_bytes());
+            hdr[20..24].copy_from_slice(&(SHM_RING_SLOTS as u32).to_le_bytes());
+            // Slot 0 dims at offset 48, slot 0 gen at offset 24 (even = 2, stable).
+            hdr[48..52].copy_from_slice(&width.to_le_bytes());
+            hdr[52..56].copy_from_slice(&height.to_le_bytes());
             std::ptr::copy_nonoverlapping(
                 bgra.as_ptr(),
                 ring.ptr.add(SHM_RING_HEADER_BYTES),
                 needed,
             );
-            let slot_atomic = &*(ring.ptr.add(16) as *const AtomicU32);
-            slot_atomic.store(0, Ordering::Release);
-            let seq_atomic = &*(ring.ptr.add(8) as *const AtomicU64);
-            seq_atomic.store(ring.seq, Ordering::Release);
+            let gen0 = &*(ring.ptr.add(24) as *const AtomicU64);
+            gen0.store(2, Ordering::Release);
+            let published = &*(ring.ptr.add(8) as *const AtomicU64);
+            published.store((ring.seq << 2) | 0, Ordering::Release);
         }
         std::fs::rename(&tmp, path)?;
         Ok(ring)
     }
 
     fn write_frame(&mut self, width: u32, height: u32, bgra: &[u8]) -> bool {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         if bgra.len() > self.slot_capacity {
             return false;
         }
-        let next_slot = 1 - (self.active_slot & 1);
-        let offset = SHM_RING_HEADER_BYTES + (next_slot as usize) * self.slot_capacity;
-        let dim_off = if next_slot == 0 { 24 } else { 32 };
+        let next_slot = (self.active_slot + 1) % SHM_RING_SLOTS;
+        let offset = SHM_RING_HEADER_BYTES + next_slot * self.slot_capacity;
+        let gen_off = 24 + next_slot * 8;
+        let dim_off = 48 + next_slot * 8;
         unsafe {
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.ptr.add(offset), bgra.len());
+            // Seqlock begin: increment slot generation to odd before touching payload/dims.
+            let slot_gen = &*(self.ptr.add(gen_off) as *const AtomicU64);
+            let prev_gen = slot_gen.load(Ordering::Relaxed);
+            let odd_gen = (prev_gen & !1u64).wrapping_add(1);
+            slot_gen.store(odd_gen, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+
             let dims = std::slice::from_raw_parts_mut(self.ptr.add(dim_off), 8);
             dims[0..4].copy_from_slice(&width.to_le_bytes());
             dims[4..8].copy_from_slice(&height.to_le_bytes());
-            let slot_atomic = &*(self.ptr.add(16) as *const AtomicU32);
-            slot_atomic.store(next_slot, Ordering::Release);
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.ptr.add(offset), bgra.len());
+
+            // Seqlock end: publish even generation, then single-word (seq << 2 | slot).
+            slot_gen.store(odd_gen.wrapping_add(1), Ordering::Release);
             self.seq = self.seq.wrapping_add(1).max(1);
-            let seq_atomic = &*(self.ptr.add(8) as *const AtomicU64);
-            seq_atomic.store(self.seq, Ordering::Release);
+            let published = &*(self.ptr.add(8) as *const AtomicU64);
+            published.store((self.seq << 2) | (next_slot as u64 & 3), Ordering::Release);
         }
         self.active_slot = next_slot;
         true
@@ -212,6 +228,12 @@ impl ShmRingWriter {
 }
 
 fn publish_tab_frame(tab: &mut WebKitTab, width: u32, height: u32) -> Result<()> {
+    if !shm_ring_enabled() {
+        tab.shm_ring = None;
+        write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf)?;
+        tab.publish_failed = false;
+        return Ok(());
+    }
     if let Some(ring) = tab.shm_ring.as_mut() {
         if ring.write_frame(width, height, &tab.bgra_buf) {
             tab.publish_failed = false;
@@ -3371,13 +3393,18 @@ mod tests {
 
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[0..8], SHM_RING_MAGIC);
-        let slot = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-        let cap = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        assert_eq!(slot, 1);
-        let w = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
-        let h = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        let pub_word = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        assert_eq!(pub_word >> 2, 2);
+        assert_eq!(pub_word & 3, 1);
+        let cap = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let slots = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        assert_eq!(slots, SHM_RING_SLOTS);
+        let gen1 = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        assert_eq!(gen1 & 1, 0, "stable slot generation must be even");
+        let w = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
+        let h = u32::from_le_bytes(bytes[60..64].try_into().unwrap());
         assert_eq!((w, h), (8, 8));
-        assert_eq!(&bytes[64 + cap..64 + cap + frame2.len()], &frame2[..]);
+        assert_eq!(&bytes[SHM_RING_HEADER_BYTES + cap..SHM_RING_HEADER_BYTES + cap + frame2.len()], &frame2[..]);
 
         // Oversized frame returns false so caller recreates atomically.
         let oversized = vec![0x33u8; cap + 4096];
@@ -3430,8 +3457,9 @@ mod tests {
             assert!(second.frame_seq > first.frame_seq, "expected frame_seq to advance: {} -> {}", first.frame_seq, second.frame_seq);
             let shm_bytes = std::fs::read(&second.shm_path).unwrap();
             let (hdr_w, hdr_h) = if &shm_bytes[0..8] == SHM_RING_MAGIC {
-                let slot = u32::from_le_bytes(shm_bytes[16..20].try_into().unwrap()) & 1;
-                let off = if slot == 0 { 24 } else { 32 };
+                let pub_word = u64::from_le_bytes(shm_bytes[8..16].try_into().unwrap());
+                let slot = (pub_word & 3) as usize;
+                let off = 48 + slot * 8;
                 (
                     u32::from_le_bytes(shm_bytes[off..off + 4].try_into().unwrap()),
                     u32::from_le_bytes(shm_bytes[off + 4..off + 8].try_into().unwrap()),
