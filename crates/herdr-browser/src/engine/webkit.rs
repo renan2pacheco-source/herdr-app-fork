@@ -491,6 +491,14 @@ impl WebKitEngine {
         self.active_tab_id.as_deref()
     }
 
+    pub fn has_tabs(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    pub fn any_loading(&self) -> bool {
+        self.tabs.values().any(|tab| tab.state.borrow().is_loading)
+    }
+
     pub fn load_state(&self, tab_id: &str) -> Result<LoadState> {
         let tab = self.tabs.get(tab_id).context("tab not found")?;
         let state = tab.state.borrow();
@@ -1519,8 +1527,8 @@ impl BrowserEngine for WebKitEngine {
         tab.window.set_size_request(pw, ph);
         tab.window.resize(pw, ph);
         tab.window.queue_resize();
-        tab.phys_width = pw as u32;
-        tab.phys_height = ph as u32;
+        tab.phys_width = (pw * gtk_scale) as u32;
+        tab.phys_height = (ph * gtk_scale) as u32;
         tab.webview.set_zoom_level(tab.user_zoom * tab.scale / (gtk_scale as f64));
         tab.last_frame_sig = 0;
         tab.dirty.set(true);
@@ -1532,6 +1540,9 @@ impl BrowserEngine for WebKitEngine {
             } else {
                 settings.set_user_agent(None);
             }
+        }
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
         }
         Ok(())
     }
@@ -1820,7 +1831,32 @@ impl BrowserEngine for WebKitEngine {
 
     fn scroll_event(&mut self, tab_id: &str, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         self.active_tab_id = Some(tab_id.to_owned());
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return Ok(());
+        }
         let tab = self.tabs.get(tab_id).context("tab not found")?;
+        if let Some(gdk_win) = tab.webview.window() {
+            let alloc = tab.webview.allocation();
+            let aw = alloc.width().max(1) as f64;
+            let ah = alloc.height().max(1) as f64;
+            let lw = tab.logical_width.max(1) as f64;
+            let lh = tab.logical_height.max(1) as f64;
+            let ev_x = (x / lw) * aw;
+            let ev_y = (y / lh) * ah;
+            // WebKitGTK smooth scroll uses ~40 CSS px per scroll unit.
+            let step_px = 40.0;
+            dispatch_gdk_scroll(
+                &tab.webview,
+                &gdk_win,
+                ev_x,
+                ev_y,
+                dx / step_px,
+                dy / step_px,
+                tab.pressed_buttons,
+            );
+            tab.dirty.set(true);
+            return Ok(());
+        }
         let Some(js) = build_scroll_event_js(x, y, dx, dy, tab.user_zoom) else {
             return Ok(());
         };
@@ -2102,6 +2138,35 @@ fn dispatch_gdk_button(
     webview.event(&ev);
 }
 
+fn dispatch_gdk_scroll(
+    webview: &WebView,
+    gdk_win: &gdk::Window,
+    phys_x: f64,
+    phys_y: f64,
+    delta_x: f64,
+    delta_y: f64,
+    state: gdk::ModifierType,
+) {
+    let mut ev = gdk::Event::new(gdk::EventType::Scroll);
+    if let Some(scroll) = ev.downcast_mut::<gdk::EventScroll>() {
+        let raw = scroll.as_mut();
+        raw.window = ToGlibPtr::to_glib_full(gdk_win);
+        raw.time = event_timestamp_ms();
+        raw.x = phys_x;
+        raw.y = phys_y;
+        raw.x_root = phys_x;
+        raw.y_root = phys_y;
+        raw.state = state.bits();
+        raw.direction = gdk::ffi::GDK_SCROLL_SMOOTH;
+        raw.delta_x = delta_x;
+        raw.delta_y = delta_y;
+    }
+    if let Some(dev) = pointer_device(gdk_win) {
+        ev.set_device(Some(&dev));
+    }
+    webview.event(&ev);
+}
+
 fn zoom_coords(x: f64, y: f64, zoom: f64) -> Option<(f64, f64, f64)> {
     let z = if zoom.is_finite() && zoom > 0.0 {
         zoom.max(0.1)
@@ -2272,18 +2337,25 @@ fn capture_snapshot_frame(
         tab.snapshot_pending = true;
     }
 
-    // Synchronous capture API: wait briefly while dispatching GTK/GLib, never queue parallel snapshots.
-    let deadline = Instant::now() + Duration::from_millis(12);
+    // Block on GLib MainContext with a bounded timeout so we wake the microsecond
+    // WebKit's IPC delivers the snapshot instead of polling with 1ms sleeps.
     let context = gdk::glib::MainContext::default();
-    while tab.snapshot_result.borrow().is_none() && Instant::now() < deadline {
-        if context.pending() {
-            context.iteration(false);
-        } else {
-            std::thread::sleep(Duration::from_millis(1));
+    if tab.snapshot_result.borrow().is_none() {
+        let timed_out = Rc::new(Cell::new(false));
+        let timed_out_cb = Rc::clone(&timed_out);
+        let timeout_id = gdk::glib::timeout_add_local_once(Duration::from_millis(12), move || {
+            timed_out_cb.set(true);
+        });
+        while tab.snapshot_result.borrow().is_none() && !timed_out.get() {
+            context.iteration(true);
+        }
+        if !timed_out.get() {
+            timeout_id.remove();
         }
     }
     let Some(result) = tab.snapshot_result.borrow_mut().take() else {
-        return false; // Keep pending true; next capture consumes this request or falls back to Pixbuf.
+        // Keep pending true; avoid slow X11 pixbuf fallback if a frame already exists.
+        return tab.frame_seq > 0;
     };
     tab.snapshot_pending = false;
     let Ok(surface) = result else { return false };
@@ -2293,10 +2365,14 @@ fn capture_snapshot_frame(
     if image.format() != gtk::cairo::Format::ARgb32
         || image.width() <= 0
         || image.height() <= 0
-        || image.width() as u32 != tab.phys_width
-        || image.height() as u32 != tab.phys_height
     {
         return false;
+    }
+    if image.width() as u32 != tab.phys_width || image.height() as u32 != tab.phys_height {
+        // Resize still settling in WebKit; keep dirty so the next tick grabs the new size
+        // without paying the 5ms+ X11 pixbuf fallback cost.
+        tab.dirty.set(true);
+        return tab.frame_seq > 0;
     }
     image.flush();
     let width = image.width() as u32;
@@ -2311,7 +2387,7 @@ fn capture_snapshot_frame(
     }
     let hash_started = timing.then(Instant::now);
     let src: &[u8] = &data;
-    let unchanged = frame_matches(
+    let changed_row = first_changed_row(
         src,
         width as usize,
         height as usize,
@@ -2321,18 +2397,40 @@ fn capture_snapshot_frame(
     if let Some(started) = hash_started {
         samples.record_hash(metrics, started.elapsed());
     }
-    if unchanged
-        && width == tab.phys_width
-        && height == tab.phys_height
-        && tab.frame_seq > 0
-    {
+    let Some(start_row) = changed_row else {
+        if width == tab.phys_width && height == tab.phys_height && tab.frame_seq > 0 {
+            tab.dirty.set(false);
+            return true;
+        }
+        let row_bytes = width as usize * 4;
+        tab.bgra_buf.resize(row_bytes * height as usize, 0);
+        let copy_started = timing.then(Instant::now);
+        copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
+        if let Some(started) = copy_started {
+            samples.record_copy(metrics, started.elapsed());
+        }
+        let publish_started = timing.then(Instant::now);
+        let published = write_shm_frame(&tab.shm_path, width, height, &tab.bgra_buf);
+        if let Some(started) = publish_started {
+            samples.record_publish(metrics, started.elapsed());
+        }
+        if published.is_err() {
+            return false;
+        }
+        tab.last_frame_sig = 0;
+        tab.frame_seq = tab.frame_seq.wrapping_add(1);
         tab.dirty.set(false);
         return true;
-    }
+    };
     let row_bytes = width as usize * 4;
-    tab.bgra_buf.resize(row_bytes * height as usize, 0);
+    let needed = row_bytes * height as usize;
     let copy_started = timing.then(Instant::now);
-    copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
+    if tab.bgra_buf.len() != needed {
+        tab.bgra_buf.resize(needed, 0);
+        copy_cairo_rows(src, width as usize, height as usize, stride, &mut tab.bgra_buf);
+    } else {
+        copy_cairo_rows_from(src, width as usize, height as usize, stride, start_row, &mut tab.bgra_buf);
+    }
     if let Some(started) = copy_started {
         samples.record_copy(metrics, started.elapsed());
     }
@@ -2350,16 +2448,20 @@ fn capture_snapshot_frame(
     true
 }
 
-fn frame_matches(src: &[u8], width: usize, height: usize, stride: usize, previous: &[u8]) -> bool {
+fn first_changed_row(src: &[u8], width: usize, height: usize, stride: usize, previous: &[u8]) -> Option<usize> {
     let row_bytes = width * 4;
     if stride < row_bytes || src.len() < stride * height || previous.len() != row_bytes * height {
-        return false;
+        return Some(0);
     }
-    (0..height).all(|row| {
+    (0..height).find(|&row| {
         let source = &src[row * stride..row * stride + row_bytes];
         let cached = &previous[row * row_bytes..(row + 1) * row_bytes];
-        source == cached
+        source != cached
     })
+}
+
+fn frame_matches(src: &[u8], width: usize, height: usize, stride: usize, previous: &[u8]) -> bool {
+    first_changed_row(src, width, height, stride, previous).is_none()
 }
 
 fn frame_signature(src: &[u8], width: u32, height: u32) -> u64 {
@@ -2373,19 +2475,35 @@ fn frame_signature(src: &[u8], width: u32, height: u32) -> u64 {
 }
 
 fn copy_cairo_rows(src: &[u8], width: usize, height: usize, stride: usize, dst: &mut [u8]) {
+    copy_cairo_rows_from(src, width, height, stride, 0, dst);
+}
+
+fn copy_cairo_rows_from(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    start_row: usize,
+    dst: &mut [u8],
+) {
     let row_bytes = width * 4;
     let byte_len = row_bytes * height;
     debug_assert!(stride >= row_bytes);
     debug_assert!(src.len() >= stride * height);
     debug_assert!(dst.len() >= byte_len);
-
-    if stride == row_bytes {
-        dst[..byte_len].copy_from_slice(&src[..byte_len]);
+    if start_row >= height {
         return;
     }
 
-    for (y, dst_row) in dst[..byte_len].chunks_exact_mut(row_bytes).enumerate() {
+    if stride == row_bytes {
+        let offset = start_row * row_bytes;
+        dst[offset..byte_len].copy_from_slice(&src[offset..byte_len]);
+        return;
+    }
+
+    for y in start_row..height {
         let src_row = &src[y * stride..y * stride + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
         dst_row.copy_from_slice(src_row);
     }
 }
@@ -2397,10 +2515,29 @@ fn write_shm_frame(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<
         .create(true)
         .truncate(true)
         .open(&tmp)?;
-    f.write_all(&width.to_le_bytes())?;
-    f.write_all(&height.to_le_bytes())?;
-    f.write_all(bgra)?;
-    f.flush()?;
+    let mut header = [0u8; 8];
+    header[0..4].copy_from_slice(&width.to_le_bytes());
+    header[4..8].copy_from_slice(&height.to_le_bytes());
+    let mut slices = [std::io::IoSlice::new(&header), std::io::IoSlice::new(bgra)];
+    let mut remaining = &mut slices[..];
+    while !remaining.is_empty() {
+        let n = f.write_vectored(remaining)?;
+        if n == 0 {
+            bail!("short write to shm frame");
+        }
+        let mut left = n;
+        while !remaining.is_empty() && left >= remaining[0].len() {
+            left -= remaining[0].len();
+            remaining = &mut remaining[1..];
+        }
+        if !remaining.is_empty() && left > 0 {
+            let tail = &remaining[0][left..];
+            // Safe because IoSlice borrows from `header` or `bgra` which outlive the loop.
+            let slice_ptr = tail.as_ptr();
+            let slice_len = tail.len();
+            remaining[0] = std::io::IoSlice::new(unsafe { std::slice::from_raw_parts(slice_ptr, slice_len) });
+        }
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -2572,6 +2709,64 @@ mod tests {
         let tight_src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         copy_cairo_rows(&tight_src, 2, 2, 8, &mut contiguous);
         assert_eq!(contiguous, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+        let mut partial = [0u8; 16];
+        partial[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(first_changed_row(&tight_src, 2, 2, 8, &partial), Some(1));
+        copy_cairo_rows_from(&tight_src, 2, 2, 8, 1, &mut partial);
+        assert_eq!(partial, tight_src);
+        assert_eq!(first_changed_row(&tight_src, 2, 2, 8, &partial), None);
+    }
+
+    #[test]
+    fn gdk_scroll_event_scrolls_page_and_fires_trusted_wheel() {
+        run_on_gtk_thread(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let Ok(mut engine) = WebKitEngine::new(tmp.path()) else {
+            return;
+        };
+        let html = r#"<!doctype html><html><body style="margin:0;height:4000px">
+          <div id="top">top</div>
+          <script>
+            window.__wheelTrusted = false;
+            window.__wheelDeltaY = 0;
+            addEventListener('wheel', (e) => {
+              if (e.isTrusted) window.__wheelTrusted = true;
+              window.__wheelDeltaY += e.deltaY;
+            }, { passive: true });
+          </script>
+        </body></html>"#;
+        let encoded: String = html
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let tab_info = engine.create_tab("default", &format!("data:text/html;charset=utf-8,{encoded}")).unwrap();
+        let tid = tab_info.id;
+        for _ in 0..200 {
+            engine.pump_events();
+            if let Some(tab) = engine.tabs.get(&tid) {
+                let st = tab.state.borrow();
+                if !st.is_loading && st.load_state == LoadState::Finished {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        engine.scroll_event(&tid, 400.0, 300.0, 0.0, 120.0).unwrap();
+        for _ in 0..20 {
+            engine.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let res = engine
+            .eval_js(&tid, "({ y: window.scrollY, trusted: window.__wheelTrusted, dy: window.__wheelDeltaY })")
+            .unwrap();
+        assert!(res["value"]["y"].as_f64().unwrap_or(0.0) > 0.0, "expected scrollY > 0, got {res}");
+        assert_eq!(res["value"]["trusted"], serde_json::json!(true), "res={res}");
+        });
     }
 
     fn run_on_gtk_thread<F: FnOnce() + Send + 'static>(f: F) {

@@ -1427,31 +1427,13 @@ fn run_daemon() -> Result<()> {
         flush_history(&engine, &store);
         let mut handled = false;
         let mut active_rpc = false;
+        let mut input_rpc = false;
         while let Ok((mut stream, _)) = listener.accept() {
             if !herdr_browser::ipc::peer_is_same_user(&stream) {
                 continue;
             }
             if let Some(line) = read_request_line(&stream, &mut engine, &store) {
                 handled = true;
-                if let Ok(req) = serde_json::from_str::<RpcRequest>(&line) {
-                    if req.method == "page.wait" {
-                        let tab_id = resolve_tab_id(&engine, req.params.get("tab_id").and_then(|v| v.as_str()))
-                            .unwrap_or_default();
-                        let timeout_ms = req.params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
-                        pending_waits.push(PendingWait {
-                            stream,
-                            request_id: req.id,
-                            tab_id,
-                            load: req.params.get("load").and_then(|v| v.as_str()).map(str::to_owned),
-                            selector: req.params.get("selector").and_then(|v| v.as_str()).map(str::to_owned),
-                            text: req.params.get("text").and_then(|v| v.as_str()).map(str::to_owned),
-                            url_substr: req.params.get("url").and_then(|v| v.as_str()).map(str::to_owned),
-                            timeout_ms,
-                            deadline: Instant::now() + Duration::from_millis(timeout_ms),
-                        });
-                        continue;
-                    }
-                }
                 if line.len() > herdr_browser::ipc::MAX_RPC_BYTES {
                     let resp = RpcResponse {
                         id: 0,
@@ -1481,6 +1463,9 @@ fn run_daemon() -> Result<()> {
                         });
                         continue;
                     }
+                    if matches!(req.method.as_str(), "page.mouse" | "page.scroll" | "page.key" | "tab.viewport") {
+                        input_rpc = true;
+                    }
                 }
                 let (resp, active, is_shutdown) =
                     respond_to_line(&line, &mut engine, &store, &mut deltas, &listener, &mut pending);
@@ -1501,10 +1486,9 @@ fn run_daemon() -> Result<()> {
             engine.pump_events();
             flush_history(&engine, &store);
         }
-        let tabs = engine.list_tabs();
         let mut next_capture_deadline = None;
-        if !tabs.is_empty() {
-            let any_loading = tabs.iter().any(|t| t.is_loading);
+        if engine.has_tabs() {
+            let any_loading = engine.any_loading();
             if any_loading {
                 last_activity_at = Instant::now();
             }
@@ -1514,14 +1498,16 @@ fn run_daemon() -> Result<()> {
                 Duration::from_millis(50)
             };
             next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
-            if capture_schedule.is_due(Instant::now(), capture_interval) {
+            let now = Instant::now();
+            let expedite_input = input_rpc && now.duration_since(capture_schedule.last_start) >= Duration::from_millis(4);
+            if expedite_input || capture_schedule.is_due(now, capture_interval) {
                 let capture_started = Instant::now();
                 engine.capture_frames();
                 capture_schedule.record(capture_started, Instant::now(), capture_interval);
                 next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
             }
         }
-        std::thread::sleep(capture_poll_sleep(Instant::now(), next_capture_deadline));
+        wait_for_rpc_or_timeout(&listener, capture_poll_sleep(Instant::now(), next_capture_deadline));
     }
     let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
     Ok(())
@@ -1551,6 +1537,19 @@ impl CaptureSchedule {
         } else {
             started
         };
+    }
+}
+
+fn wait_for_rpc_or_timeout(listener: &UnixListener, timeout: Duration) {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    unsafe {
+        let _ = libc::poll(&mut pfd, 1, ms);
     }
 }
 
@@ -2320,6 +2319,26 @@ fn agent_help_text() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_for_rpc_or_timeout_wakes_immediately_on_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("wake.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let sock_clone = sock.clone();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = UnixStream::connect(&sock_clone);
+        });
+
+        let started = Instant::now();
+        wait_for_rpc_or_timeout(&listener, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        client.join().unwrap();
+        assert!(elapsed < Duration::from_millis(100), "poll did not wake on RPC: {elapsed:?}");
+    }
 
     #[test]
     fn capture_poll_sleep_caps_rpc_polling_and_avoids_zero_duration() {
