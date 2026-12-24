@@ -43,11 +43,14 @@ export interface AgentSessionRpcAdapter {
     callerDeviceId: string,
     method: AgentSessionReadOnlyMethod,
     params: unknown,
+    subscriptionId?: string,
   ) => Promise<{ ok: true; result: unknown } | { ok: false; error: { code: string; message: string } }>;
   pollSubscription?: (
     callerDeviceId: string,
     sessionId: string,
+    subscriptionId: string,
   ) => Promise<{ ok: true; events: unknown[] } | { ok: false; error: { code: string; message: string } }>;
+  unsubscribe?: (subscriptionId: string) => Promise<void> | void;
   onDeviceRevoked?: (deviceId: string) => Promise<void> | void;
 }
 
@@ -200,8 +203,12 @@ export async function startLoopbackMobileBridge(
   const allSockets = new Set<WebSocket>();
   const activeSubscriptions = new Map<
     string,
-    Set<{ ws: WebSocket; sessionId: string; send: (payload: string) => void }>
+    Set<{ ws: WebSocket; subscriptionId: string; sessionId: string; send: (payload: string) => void }>
   >();
+  let pollQueue: Promise<void> = Promise.resolve();
+
+  const isDeviceSocketActive = (deviceId: string, ws: WebSocket) =>
+    ws.readyState === ws.OPEN && Boolean(deviceSockets.get(deviceId)?.has(ws));
 
   const clearQrFile = () => {
     if (opts.qrSvgPath) {
@@ -221,10 +228,13 @@ export async function startLoopbackMobileBridge(
 
   server.on("connection", (ws: WebSocket) => {
     allSockets.add(ws);
+    const connectionId = randomBytes(8).toString("hex");
     let activeDeviceId: string | null = null;
     let authedViaInviteToken: string | null = null;
+    let socketClosed = false;
 
     ws.once("close", () => {
+      socketClosed = true;
       allSockets.delete(ws);
       inviteSockets.delete(ws);
       if (activeDeviceId) {
@@ -232,7 +242,10 @@ export async function startLoopbackMobileBridge(
         const subs = activeSubscriptions.get(activeDeviceId);
         if (subs) {
           for (const sub of [...subs]) {
-            if (sub.ws === ws) subs.delete(sub);
+            if (sub.ws === ws) {
+              subs.delete(sub);
+              void opts.agentSession?.unsubscribe?.(sub.subscriptionId);
+            }
           }
           if (subs.size === 0) activeSubscriptions.delete(activeDeviceId);
         }
@@ -468,19 +481,32 @@ export async function startLoopbackMobileBridge(
           );
           return;
         }
-        const res = await opts.agentSession.call(activeDeviceId, method, req.params ?? {});
+        const callerDeviceId = activeDeviceId;
+        const subscriptionId =
+          method === "agentSession.subscribe" && typeof req.params?.session_id === "string"
+            ? `${connectionId}:${req.params.session_id}`
+            : undefined;
+        const res = await opts.agentSession.call(callerDeviceId, method, req.params ?? {}, subscriptionId);
+        // Re-validate socket + active device grant after await so revoke/disconnect never emits late replies.
+        if (socketClosed || !isDeviceSocketActive(callerDeviceId, ws)) {
+          if (subscriptionId) {
+            void opts.agentSession.unsubscribe?.(subscriptionId);
+          }
+          return;
+        }
         if (!res.ok) {
           reply(JSON.stringify({ id, ok: false, error: res.error }));
           return;
         }
-        if (method === "agentSession.subscribe" && typeof req.params?.session_id === "string") {
-          let set = activeSubscriptions.get(activeDeviceId);
+        if (subscriptionId && typeof req.params?.session_id === "string") {
+          let set = activeSubscriptions.get(callerDeviceId);
           if (!set) {
             set = new Set();
-            activeSubscriptions.set(activeDeviceId, set);
+            activeSubscriptions.set(callerDeviceId, set);
           }
           set.add({
             ws,
+            subscriptionId,
             sessionId: req.params.session_id,
             send: reply,
           });
@@ -574,23 +600,37 @@ export async function startLoopbackMobileBridge(
       };
     },
     expireOrCleanupQrIfNeeded,
-    async pushAgentSessionEvents() {
-      if (!opts.agentSession?.pollSubscription) return;
-      for (const [deviceId, subs] of [...activeSubscriptions.entries()]) {
-        for (const sub of [...subs]) {
-          const res = await opts.agentSession.pollSubscription(deviceId, sub.sessionId);
-          if (!res.ok) {
-            subs.delete(sub);
-            sub.send(JSON.stringify({ method: "agentSession.revoked", error: res.error }));
-            sub.ws.close(4003, res.error.code);
-            continue;
+    pushAgentSessionEvents() {
+      const run = async () => {
+        if (!opts.agentSession?.pollSubscription) return;
+        for (const [deviceId, subs] of [...activeSubscriptions.entries()]) {
+          for (const sub of [...subs]) {
+            if (!isDeviceSocketActive(deviceId, sub.ws)) {
+              subs.delete(sub);
+              void opts.agentSession.unsubscribe?.(sub.subscriptionId);
+              continue;
+            }
+            const res = await opts.agentSession.pollSubscription(deviceId, sub.sessionId, sub.subscriptionId);
+            if (!subs.has(sub) || !isDeviceSocketActive(deviceId, sub.ws)) {
+              subs.delete(sub);
+              void opts.agentSession.unsubscribe?.(sub.subscriptionId);
+              continue;
+            }
+            if (!res.ok) {
+              subs.delete(sub);
+              sub.send(JSON.stringify({ method: "agentSession.revoked", error: res.error }));
+              sub.ws.close(4003, res.error.code);
+              continue;
+            }
+            for (const event of res.events) {
+              sub.send(JSON.stringify({ method: "agentSession.event", params: event }));
+            }
           }
-          for (const event of res.events) {
-            sub.send(JSON.stringify({ method: "agentSession.event", params: event }));
-          }
+          if (subs.size === 0) activeSubscriptions.delete(deviceId);
         }
-        if (subs.size === 0) activeSubscriptions.delete(deviceId);
-      }
+      };
+      pollQueue = pollQueue.then(run, run);
+      return pollQueue;
     },
     listDevices() {
       return [...persisted.devices.values()].map((d) => d.deviceId);

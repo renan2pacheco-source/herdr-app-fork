@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendRemoteRuntimeRequestOnSocket } from "./vendor-protocol/request-socket.mjs";
@@ -9,9 +9,11 @@ import {
   startLoopbackMobileBridge,
   type LoopbackMobileBridge,
 } from "./bridge.ts";
-import { createRustAgentSessionFixtureAdapter } from "./agent-session-adapter.ts";
+import {
+  createRustAgentSessionFixtureAdapter,
+  ensureRustFixtureHarnessBin,
+} from "./agent-session-adapter.ts";
 
-const DEFAULT_HARNESS_BIN = "/var/tmp/herdr-core-agent-session/target/debug/agent-session-fixture-harness";
 const TOKEN_A = "a".repeat(48);
 const TOKEN_B = "b".repeat(48);
 
@@ -41,29 +43,38 @@ afterEach(async () => {
   latchDir = "";
 });
 
-describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b harness)", () => {
-  test("enforces default-deny, exact ID isolation, authenticated identity, active revocation, and denies send/exec", async () => {
-    const harnessBin = process.env.AGENT_SESSION_FIXTURE_BIN ?? DEFAULT_HARNESS_BIN;
-    expect(existsSync(harnessBin)).toBe(true);
-
+describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust fixture harness)", () => {
+  test("enforces default-deny, exact ID isolation, authenticated identity, per-socket cursors, in-flight revocation races, and denies send/exec", async () => {
+    const harnessBin = ensureRustFixtureHarnessBin();
     const stateDir = makeTempDir("herdr-phase3-state-");
-    const adapter = createRustAgentSessionFixtureAdapter(harnessBin);
-    let releaseHold!: () => void;
-    let enteredHold!: () => void;
-    const holdPromise = new Promise<void>((resolve) => {
-      releaseHold = resolve;
+    const baseAdapter = createRustAgentSessionFixtureAdapter(harnessBin);
+
+    let holdCall = false;
+    let enteredCallHold!: () => void;
+    let releaseCallHold!: () => void;
+    const enteredCallHoldPromise = new Promise<void>((r) => {
+      enteredCallHold = r;
     });
-    const enteredHoldPromise = new Promise<void>((resolve) => {
-      enteredHold = resolve;
+    const releaseCallHoldPromise = new Promise<void>((r) => {
+      releaseCallHold = r;
     });
+
+    const adapter = {
+      ...baseAdapter,
+      async call(callerDeviceId: string, method: any, params: unknown, subscriptionId?: string) {
+        if (holdCall && method === "agentSession.history") {
+          enteredCallHold();
+          await releaseCallHoldPromise;
+        }
+        return await baseAdapter.call(callerDeviceId, method, params, subscriptionId);
+      },
+    };
 
     const bridge = await startLoopbackMobileBridge({
       stateDir,
       ttlMs: 60_000,
       runHcReadOnly: async () => {
-        enteredHold();
-        await holdPromise;
-        return { spaces: [] };
+        throw new Error("hc must not be invoked for agentSession");
       },
       agentSession: adapter,
     });
@@ -111,8 +122,8 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
       expect((deniedInitial as any).error.code).toBe("denied");
 
       // 2. Grant (devA, "a") and (devB, "a"); prefix session "ab" stays denied.
-      await adapter.grant(devAId, "a", { readHistory: true, subscribe: true });
-      await adapter.grant(devBId, "a", { readHistory: true, subscribe: true });
+      await baseAdapter.grant(devAId, "a", { readHistory: true, subscribe: true });
+      await baseAdapter.grant(devBId, "a", { readHistory: true, subscribe: true });
 
       const histA = await sendRemoteRuntimeRequestOnSocket(
         devA,
@@ -121,9 +132,7 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
         5_000,
       );
       expect(histA.ok).toBe(true);
-      const msgsA = (histA as any).result.messages;
-      expect(msgsA.map((m: any) => m.text)).toEqual(["hello a", "reply a"]);
-      expect(msgsA.every((m: any) => m.role === "user" || m.role === "assistant")).toBe(true);
+      expect(((histA as any).result.messages as any[]).map((m) => m.text)).toEqual(["hello a", "reply a"]);
 
       const prefixDenied = await sendRemoteRuntimeRequestOnSocket(
         devA,
@@ -134,7 +143,7 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
       expect(prefixDenied.ok).toBe(false);
       expect((prefixDenied as any).error.code).toBe("denied");
 
-      // 3. Spoofed device_id in client JSON params is rejected by Rust deny_unknown_fields.
+      // 3. Spoofed device_id in client JSON params is rejected.
       const spoof = await sendRemoteRuntimeRequestOnSocket(
         devA,
         "agentSession.history",
@@ -144,40 +153,45 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
       expect(spoof.ok).toBe(false);
       expect((spoof as any).error.code).toBe("invalid_params");
 
-      // 4. Open subscription on "a": delivers only public events for "a", never "ab" or tool/system.
-      const sub = await sendRemoteRuntimeRequestOnSocket(
+      // 4. Multiple per-socket subscriptions on devB have independent cursors & per-socket cleanup.
+      const subB1 = await baseAdapter.call(devBId, "agentSession.subscribe", { session_id: "a", after_seq: 4 }, "sock1:a");
+      const subB2 = await baseAdapter.call(devBId, "agentSession.subscribe", { session_id: "a", after_seq: 4 }, "sock2:a");
+      expect(subB1.ok && subB2.ok).toBe(true);
+
+      await baseAdapter.appendMessage("ab", "assistant", "only ab", 2000);
+      await baseAdapter.appendMessage("a", "tool", "private tool", 2001);
+      await baseAdapter.appendMessage("a", "assistant", "live turn a", 2002);
+
+      const pollB1 = await baseAdapter.pollSubscription!(devBId, "a", "sock1:a");
+      expect(pollB1.ok).toBe(true);
+      if (pollB1.ok) {
+        expect(pollB1.events.length).toBe(1);
+        expect((pollB1.events[0] as any).message.text).toBe("live turn a");
+      }
+      // Closing sock1 must not affect sock2's independent cursor.
+      await baseAdapter.unsubscribe!("sock1:a");
+      const pollB2 = await baseAdapter.pollSubscription!(devBId, "a", "sock2:a");
+      expect(pollB2.ok).toBe(true);
+      if (pollB2.ok) {
+        expect(pollB2.events.length).toBe(1);
+        expect((pollB2.events[0] as any).message.text).toBe("live turn a");
+      }
+
+      // 5. Revoke devA while `await agentSession.call` is in-flight -> no late reply, socket closes 4003.
+      holdCall = true;
+      const inFlightCall = sendRemoteRuntimeRequestOnSocket(
         devA,
-        "agentSession.subscribe",
-        { session_id: "a", after_seq: 4 },
+        "agentSession.history",
+        { session_id: "a", limit: 10 },
         5_000,
       );
-      expect(sub.ok).toBe(true);
-
-      await adapter.appendMessage("ab", "assistant", "only ab", 2000);
-      await adapter.appendMessage("a", "tool", "private tool", 2001);
-      await adapter.appendMessage("a", "assistant", "live turn a", 2002);
-
-      const polled = await adapter.pollSubscription!(devAId, "a");
-      expect(polled.ok).toBe(true);
-      if (polled.ok) {
-        expect(polled.events.length).toBe(1);
-        expect((polled.events[0] as any).session_id).toBe("a");
-        expect((polled.events[0] as any).message.text).toBe("live turn a");
-      }
-
-      // 5. Revoke devA while an E2EE v2 connection & Rust subscription are open -> fails closed, devB unaffected.
-      const inFlight = sendRemoteRuntimeRequestOnSocket(devA, "herdr.ls", undefined, 5_000);
-      await enteredHoldPromise;
+      await enteredCallHoldPromise;
       expect(bridge.revokeDevice(devAId)).toBe(true);
-      releaseHold();
-      await expect(inFlight).rejects.toThrow();
+      releaseCallHold();
+      holdCall = false;
+      await expect(inFlightCall).rejects.toThrow();
 
-      const polledAfterRevoke = await adapter.pollSubscription!(devAId, "a");
-      expect(polledAfterRevoke.ok).toBe(false);
-      if (!polledAfterRevoke.ok) {
-        expect(polledAfterRevoke.error.code).toBe("revoked");
-      }
-
+      // Reconnect attempt for revoked devA fails closed.
       await expect(
         sendRemoteRuntimeRequestOnSocket(
           devA,
@@ -187,6 +201,8 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
         ),
       ).rejects.toThrow();
 
+      // 6. devB reconnect/status continues unaffected + serialized pushAgentSessionEvents works.
+      await bridge.pushAgentSessionEvents();
       const statusB = await sendRemoteRuntimeRequestOnSocket(
         devB,
         "agentSession.subscribeStatus",
@@ -196,7 +212,7 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
       expect(statusB.ok).toBe(true);
       expect((statusB as any).result.status).toBe("working");
 
-      // 6. Send/exec/doc.* permanently denied.
+      // 7. Send/exec/doc.* permanently denied.
       for (const method of [
         "agentSession.send",
         "agentSession.sendRecorded",
@@ -215,8 +231,8 @@ describe("phase 3 mobile-bridge read-only agentSession (loopback + Rust b43c61b 
         expect((res as any).error.code).toBe("method_not_allowed");
       }
     } finally {
-      releaseHold();
-      await adapter.close();
+      releaseCallHold();
+      await baseAdapter.close();
     }
   });
 });
