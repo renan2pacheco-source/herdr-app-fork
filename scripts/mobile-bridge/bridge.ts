@@ -33,6 +33,24 @@ interface PersistedBridgeState {
   devices: PersistedDeviceRecord[];
 }
 
+export type AgentSessionReadOnlyMethod =
+  | "agentSession.history"
+  | "agentSession.subscribe"
+  | "agentSession.subscribeStatus";
+
+export interface AgentSessionRpcAdapter {
+  call: (
+    callerDeviceId: string,
+    method: AgentSessionReadOnlyMethod,
+    params: unknown,
+  ) => Promise<{ ok: true; result: unknown } | { ok: false; error: { code: string; message: string } }>;
+  pollSubscription?: (
+    callerDeviceId: string,
+    sessionId: string,
+  ) => Promise<{ ok: true; events: unknown[] } | { ok: false; error: { code: string; message: string } }>;
+  onDeviceRevoked?: (deviceId: string) => Promise<void> | void;
+}
+
 export interface LoopbackBridgeOptions {
   config?: MobileBridgeConfig;
   stateDir?: string;
@@ -42,6 +60,7 @@ export interface LoopbackBridgeOptions {
   now?: () => number;
   ttlMs?: number;
   runHcReadOnly: (args: string[]) => Promise<unknown>;
+  agentSession?: AgentSessionRpcAdapter;
 }
 
 export interface LoopbackMobileBridge {
@@ -55,6 +74,7 @@ export interface LoopbackMobileBridge {
   hasActiveInvite: () => boolean;
   issueInvite: (ttlMs?: number) => Promise<{ oneTimeToken: string; expiresAt: number; pairingUrl: string; qrSvg: string }>;
   expireOrCleanupQrIfNeeded: () => boolean;
+  pushAgentSessionEvents: () => Promise<void>;
   listDevices: () => string[];
   revokeDevice: (deviceId: string) => boolean;
   close: () => Promise<void>;
@@ -178,6 +198,10 @@ export async function startLoopbackMobileBridge(
   const inviteSockets = new Set<WebSocket>();
   const deviceSockets = new Map<string, Set<WebSocket>>();
   const allSockets = new Set<WebSocket>();
+  const activeSubscriptions = new Map<
+    string,
+    Set<{ ws: WebSocket; sessionId: string; send: (payload: string) => void }>
+  >();
 
   const clearQrFile = () => {
     if (opts.qrSvgPath) {
@@ -205,6 +229,13 @@ export async function startLoopbackMobileBridge(
       inviteSockets.delete(ws);
       if (activeDeviceId) {
         deviceSockets.get(activeDeviceId)?.delete(ws);
+        const subs = activeSubscriptions.get(activeDeviceId);
+        if (subs) {
+          for (const sub of [...subs]) {
+            if (sub.ws === ws) subs.delete(sub);
+          }
+          if (subs.size === 0) activeSubscriptions.delete(activeDeviceId);
+        }
       }
     });
 
@@ -409,6 +440,55 @@ export async function startLoopbackMobileBridge(
         return;
       }
 
+      if (
+        method === "agentSession.history" ||
+        method === "agentSession.subscribe" ||
+        method === "agentSession.subscribeStatus"
+      ) {
+        if (!activeDeviceId) {
+          reply(
+            JSON.stringify({
+              id,
+              ok: false,
+              error: {
+                code: "ticket_exchange_required",
+                message: "pairing ticket must be exchanged before accessing agent sessions",
+              },
+            }),
+          );
+          return;
+        }
+        if (!opts.agentSession) {
+          reply(
+            JSON.stringify({
+              id,
+              ok: false,
+              error: { code: "method_not_allowed", message: `RPC method '${method}' is not enabled` },
+            }),
+          );
+          return;
+        }
+        const res = await opts.agentSession.call(activeDeviceId, method, req.params ?? {});
+        if (!res.ok) {
+          reply(JSON.stringify({ id, ok: false, error: res.error }));
+          return;
+        }
+        if (method === "agentSession.subscribe" && typeof req.params?.session_id === "string") {
+          let set = activeSubscriptions.get(activeDeviceId);
+          if (!set) {
+            set = new Set();
+            activeSubscriptions.set(activeDeviceId, set);
+          }
+          set.add({
+            ws,
+            sessionId: req.params.session_id,
+            send: reply,
+          });
+        }
+        reply(JSON.stringify({ id, ok: true, result: res.result, _meta: { runtimeId: persisted.runtimeId } }));
+        return;
+      }
+
       reply(
         JSON.stringify({
           id,
@@ -494,6 +574,24 @@ export async function startLoopbackMobileBridge(
       };
     },
     expireOrCleanupQrIfNeeded,
+    async pushAgentSessionEvents() {
+      if (!opts.agentSession?.pollSubscription) return;
+      for (const [deviceId, subs] of [...activeSubscriptions.entries()]) {
+        for (const sub of [...subs]) {
+          const res = await opts.agentSession.pollSubscription(deviceId, sub.sessionId);
+          if (!res.ok) {
+            subs.delete(sub);
+            sub.send(JSON.stringify({ method: "agentSession.revoked", error: res.error }));
+            sub.ws.close(4003, res.error.code);
+            continue;
+          }
+          for (const event of res.events) {
+            sub.send(JSON.stringify({ method: "agentSession.event", params: event }));
+          }
+        }
+        if (subs.size === 0) activeSubscriptions.delete(deviceId);
+      }
+    },
     listDevices() {
       return [...persisted.devices.values()].map((d) => d.deviceId);
     },
@@ -508,6 +606,8 @@ export async function startLoopbackMobileBridge(
       if (removed) {
         persisted.save();
       }
+      activeSubscriptions.delete(deviceId);
+      void opts.agentSession?.onDeviceRevoked?.(deviceId);
       const sockets = deviceSockets.get(deviceId);
       if (sockets) {
         for (const s of [...sockets]) {
