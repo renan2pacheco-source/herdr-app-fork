@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { validatePrivateWssEndpoint } from "./mobile-bridge/config.ts";
 
 // What a click in the Settings window writes to settings.json, without a window or a core.
 const source = await readFile(new URL("../defaults/frame/settings/main.js", import.meta.url), "utf8");
@@ -47,6 +48,7 @@ const element: any = new Proxy({}, {
 type Rendered = {
   items: (Rendered | string)[];
   id?: string;
+  src?: string;
   click?: (event: unknown, cx: unknown) => void;
 };
 
@@ -87,6 +89,8 @@ function activeLayout(tree: Rendered, name: string) {
 let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
+let execHandler: ((cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | null = null;
+let appSettings: Record<string, any> = { zoom: 1 };
 const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
 const makeElement = () => record ? recordElement() : element;
@@ -100,12 +104,18 @@ const values: Record<string, any> = {
   div: makeElement,
   h_flex: makeElement,
   v_flex: makeElement,
-  svg: makeElement,
+  svg: (src: string) => {
+    const el = makeElement();
+    if (record) el.src = src;
+    return el;
+  },
   Popup: { new: makeElement },
   window: () => ({ platform }),
+  settings: () => appSettings,
   updates: () => ({ core: { version: "0.1.22" } }),
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
-  exec: async () => {
+  exec: async (cmd: string, args: string[] = []) => {
+    if (execHandler) return execHandler(cmd, args);
     if (wslList instanceof Error) throw wslList;
     return wslList;
   },
@@ -407,5 +417,429 @@ test("agents section shows both executable paths and missing commands", async ()
     expect(control(tree, "st-agents-refresh")?.click).toBeFunction();
   } finally {
     record = false;
+  }
+});
+
+test("mobile section is discoverable, disabled by default, links to mobile.pair, and never runs bridge CLI", async () => {
+  record = true;
+  appSettings = { zoom: 1 };
+  commands.length = 0;
+  const execCalls: Array<[string, string[]]> = [];
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    view.section = "mobile";
+    await view.loadMobile();
+    const tree = view.mobile({});
+    const text = [...renderedItems(tree)].filter((item) => typeof item === "string") as string[];
+    const svgs = [...renderedItems(tree)].filter((item): item is Rendered => typeof item !== "string" && typeof item.src === "string");
+    expect(text).toContain("Conectar celular");
+    expect(text).toContain("Desativado (opt-in)");
+    expect(execCalls).toEqual([]);
+    expect(control(tree, "st-mobile-generate-qr")).toBeUndefined();
+    expect(svgs).toEqual([]);
+    const openBtn = control(tree, "st-mobile-open-pair");
+    expect(openBtn?.click).toBeFunction();
+    openBtn!.click!(null, {});
+    expect(commands).toContain("mobile.pair");
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section rejects invalid or public private_wss endpoints fail-closed without QR or CLI calls", async () => {
+  record = true;
+  const badEndpoints = [
+    undefined,
+    "ws://my-box.ts.net:8443",
+    "wss://0.0.0.0:8443",
+    "wss://user:pass@my-box.ts.net:8443",
+    "wss://evil.example.com:8443",
+  ];
+  const execCalls: Array<[string, string[]]> = [];
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  try {
+    for (const ep of badEndpoints) {
+      appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: ep } };
+      const view = new Settings();
+      await view.loadMobile();
+      const tree = view.mobile({});
+      const text = [...renderedItems(tree)].filter((item) => typeof item === "string") as string[];
+      expect(text.some((s) => s.includes("Não configurado"))).toBe(true);
+      expect(control(tree, "st-mobile-generate-qr")).toBeUndefined();
+    }
+    expect(execCalls).toEqual([]);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section shows stopped state without endpoint leak or QR when bridge is not running", async () => {
+  record = true;
+  appSettings = {
+    zoom: 1,
+    mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: "wss://secret-host.ts.net:8443" },
+  };
+  const execCalls: Array<[string, string[]]> = [];
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    return { code: 0, stdout: JSON.stringify({ ok: true, running: false }), stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    const tree = view.mobile({});
+    const text = [...renderedItems(tree)].filter((item) => typeof item === "string") as string[];
+    const svgs = [...renderedItems(tree)].filter((item): item is Rendered => typeof item !== "string" && typeof item.src === "string");
+    expect(execCalls).toEqual([["herdr-mobile-bridge", ["status"]]]);
+    expect(text.some((s) => s.includes("Ponte parada"))).toBe(true);
+    expect(text.some((s) => s.includes("secret-host.ts.net"))).toBe(false);
+    expect(control(tree, "st-mobile-generate-qr")).toBeUndefined();
+    expect(svgs).toEqual([]);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section generates QR only on explicit click, validates qrPath, and handles expiry/consumed", async () => {
+  record = true;
+  appSettings = {
+    zoom: 1,
+    mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: "wss://my-box.ts.net:8443" },
+  };
+  const execCalls: Array<[string, string[]]> = [];
+  let statusPayload: any = {
+    ok: true,
+    running: true,
+    mode: "private_wss",
+    advertisedEndpoint: "wss://my-box.ts.net:8443",
+    hasActiveInvite: false,
+    inviteExpiresAt: null,
+    devices: ["pixel-9"],
+  };
+  let pairPayload: any = {
+    ok: true,
+    hasActiveInvite: true,
+    inviteExpiresAt: Date.now() + 120_000,
+    qrPath: "/tmp/herdr-mobile-bridge/qr.svg",
+  };
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    if (cmd === "sh") {
+      const target = args[3];
+      if (target === "/tmp/herdr-mobile-bridge/qr.svg") {
+        return { code: 0, stdout: "/tmp/herdr-mobile-bridge/qr.svg\n", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    }
+    if (args[0] === "status") return { code: 0, stdout: JSON.stringify(statusPayload), stderr: "" };
+    if (args[0] === "pair") return { code: 0, stdout: JSON.stringify(pairPayload), stderr: "" };
+    return { code: 1, stdout: "", stderr: "unexpected" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    expect(execCalls).toEqual([["herdr-mobile-bridge", ["status"]]]);
+
+    let tree = view.mobile({});
+    const qrBtn = control(tree, "st-mobile-generate-qr");
+    expect(qrBtn?.click).toBeFunction();
+
+    // Arbitrary .svg outside canonical <stateDir>/qr.svg must be rejected fail-closed
+    pairPayload = { ok: true, hasActiveInvite: true, inviteExpiresAt: Date.now() + 60_000, qrPath: "/tmp/evil/other.svg" };
+    await settled((cx) => qrBtn!.click!(null, cx));
+    tree = view.mobile({});
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+
+    // Valid pair
+    pairPayload = { ok: true, hasActiveInvite: true, inviteExpiresAt: Date.now() + 120_000, qrPath: "/tmp/herdr-mobile-bridge/qr.svg" };
+    await settled((cx) => qrBtn!.click!(null, cx));
+    expect(execCalls.filter(([c]) => c === "herdr-mobile-bridge").at(-1)).toEqual(["herdr-mobile-bridge", ["pair"]]);
+    tree = view.mobile({});
+    const svgs = [...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string");
+    expect(svgs.map((s) => s.src)).toEqual(["/tmp/herdr-mobile-bridge/qr.svg"]);
+
+    // Rotation (inviteExpiresAt mismatch) clears stale QR
+    statusPayload = { ...statusPayload, hasActiveInvite: true, inviteExpiresAt: pairPayload.inviteExpiresAt + 5000 };
+    await view.loadMobile();
+    tree = view.mobile({});
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    const textAfterRotate = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
+    expect(textAfterRotate.some((s) => s.includes("Convite atualizado"))).toBe(true);
+
+    // Consumed on subsequent status check
+    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() + 60_000 };
+    statusPayload = { ...statusPayload, hasActiveInvite: false, inviteExpiresAt: null };
+    await view.loadMobile();
+    tree = view.mobile({});
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    const textAfterConsume = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
+    expect(textAfterConsume.some((s) => s.includes("Convite utilizado"))).toBe(true);
+
+    // Expired at render time
+    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() - 1000 };
+    view.mobileInviteState = "active";
+    tree = view.mobile({});
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    const textAfterExpire = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
+    expect(textAfterExpire.some((s) => s.includes("QR expirado"))).toBe(true);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section rejects endpoint mismatch, config fingerprint drift, and disguised revoke flags", async () => {
+  record = true;
+  appSettings = {
+    zoom: 1,
+    mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: "wss://my-box.ts.net:8443" },
+  };
+  const execCalls: Array<[string, string[]]> = [];
+  let statusPayload: any = {
+    ok: true,
+    running: true,
+    mode: "private_wss",
+    advertisedEndpoint: "wss://wrong-box.ts.net:8443",
+    hasActiveInvite: false,
+    devices: ["--help", "phone-1"],
+  };
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    if (args[0] === "status") return { code: 0, stdout: JSON.stringify(statusPayload), stderr: "" };
+    if (args[0] === "revoke") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    let tree = view.mobile({});
+    // Mismatched advertisedEndpoint must be rejected fail-closed
+    expect(control(tree, "st-mobile-generate-qr")).toBeUndefined();
+
+    // Matching endpoint + invalid deviceId filtered out
+    statusPayload = { ...statusPayload, advertisedEndpoint: "wss://my-box.ts.net:8443/" };
+    await view.loadMobile();
+    expect(view.mobileStatus.devices).toEqual(["phone-1"]);
+
+    // Direct call with disguised flag must be ignored
+    view.mobileConfirmRevoke = "--help";
+    await view.revokeMobileDevice("--help");
+    expect(execCalls.some(([, a]) => a[0] === "revoke")).toBe(false);
+
+    // Config change invalidates stale cached status/QR in render
+    appSettings = {
+      zoom: 1,
+      mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: "wss://other.ts.net:8443" },
+    };
+    tree = view.mobile({});
+    expect(control(tree, "st-mobile-generate-qr")).toBeUndefined();
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section matches config.ts validatePrivateWssEndpoint rules", async () => {
+  record = true;
+  const cases = [
+    "wss://my-box.ts.net:8443",
+    "wss://100.64.0.10:8443",
+    "wss://192.168.1.50:8443",
+    "wss://evil.example.com:8443",
+    "ws://my-box.ts.net:8443",
+    "wss://user:pass@my-box.ts.net:8443",
+    "wss://0.0.0.0:8443",
+  ];
+  execHandler = async () => ({ code: 0, stdout: JSON.stringify({ ok: true, running: false }), stderr: "" });
+  try {
+    for (const ep of cases) {
+      let configValid = true;
+      try {
+        validatePrivateWssEndpoint(ep);
+      } catch {
+        configValid = false;
+      }
+      appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: ep } };
+      const view = new Settings();
+      await view.loadMobile();
+      const tree = view.mobile({});
+      const text = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
+      const settingsAccepted = !text.some((s) => s.includes("Não configurado"));
+      expect(settingsAccepted).toBe(configValid);
+    }
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section reports expired instead of consumed after TTL and drops stale revoke confirmation on stop", async () => {
+  record = true;
+  appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "loopback" } };
+  let statusPayload: any = {
+    ok: true,
+    running: true,
+    mode: "loopback",
+    endpoint: "ws://127.0.0.1:9999",
+    hasActiveInvite: false,
+    inviteExpiresAt: null,
+    devices: ["phone-1"],
+  };
+  execHandler = async (_cmd, args) => {
+    if (args[0] === "status") return { code: 0, stdout: JSON.stringify(statusPayload), stderr: "" };
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    let tree = view.mobile({});
+    const revokeBtn = control(tree, "st-mobile-revoke-0");
+    revokeBtn!.click!(null, { notify() {} });
+    expect(view.mobileConfirmRevoke).toBe("phone-1");
+
+    // Bridge stop clears any half-confirmed revoke even if the same device returns later.
+    statusPayload = { ...statusPayload, running: false };
+    await view.loadMobile();
+    expect(view.mobileConfirmRevoke).toBeNull();
+    statusPayload = { ...statusPayload, running: true };
+    await view.loadMobile();
+    tree = view.mobile({});
+    expect(control(tree, "st-mobile-revoke-0")).toBeDefined();
+    expect(control(tree, "st-mobile-revoke-confirm-0")).toBeUndefined();
+
+    // Status reporting inactive after the local invite TTL is expiry, not consumption.
+    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() - 1000 };
+    view.mobileInviteState = "active";
+    await view.loadMobile();
+    expect(view.mobileInviteState).toBe("expired");
+    tree = view.mobile({});
+    const text = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
+    expect(text.some((s) => s.includes("QR expirado"))).toBe(true);
+    expect(text.some((s) => s.includes("Convite utilizado"))).toBe(false);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section discards an in-flight pair result after state is cleared", async () => {
+  record = true;
+  appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "loopback" } };
+  let startedVerify!: () => void;
+  let releaseVerify!: () => void;
+  const verifyStarted = new Promise<void>((resolve) => { startedVerify = resolve; });
+  const verifyGate = new Promise<void>((resolve) => { releaseVerify = resolve; });
+  execHandler = async (cmd, args) => {
+    if (cmd === "herdr-mobile-bridge" && args[0] === "status") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          running: true,
+          mode: "loopback",
+          endpoint: "ws://127.0.0.1:9999",
+          hasActiveInvite: false,
+          devices: [],
+        }),
+        stderr: "",
+      };
+    }
+    if (cmd === "herdr-mobile-bridge" && args[0] === "pair") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          hasActiveInvite: true,
+          inviteExpiresAt: Date.now() + 120_000,
+          qrPath: "/tmp/herdr-mobile-bridge/qr.svg",
+        }),
+        stderr: "",
+      };
+    }
+    if (cmd === "sh") {
+      startedVerify();
+      await verifyGate;
+      return { code: 0, stdout: "/tmp/herdr-mobile-bridge/qr.svg\n", stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    const tree = view.mobile({});
+    const qrBtn = control(tree, "st-mobile-generate-qr");
+    const done = settled((cx) => qrBtn!.click!(null, cx));
+    await verifyStarted;
+    view.clearMobileState();
+    releaseVerify();
+    await done;
+    expect(view.mobileInvite).toBeNull();
+    const after = view.mobile({});
+    expect([...renderedItems(after)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section requires per-device confirmation before calling revoke CLI", async () => {
+  record = true;
+  appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "loopback" } };
+  const execCalls: Array<[string, string[]]> = [];
+  let devices = ["phone-1"];
+  execHandler = async (cmd, args) => {
+    execCalls.push([cmd, args]);
+    if (args[0] === "status") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ ok: true, running: true, mode: "loopback", endpoint: "ws://127.0.0.1:9999", hasActiveInvite: false, devices }),
+        stderr: "",
+      };
+    }
+    if (args[0] === "revoke") {
+      devices = [];
+      return { code: 0, stdout: JSON.stringify({ ok: true, deviceId: args[2] }), stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    let tree = view.mobile({});
+    const revokeBtn = control(tree, "st-mobile-revoke-0");
+    expect(revokeBtn?.click).toBeFunction();
+
+    // First click asks confirmation, does NOT call revoke CLI
+    revokeBtn!.click!(null, { notify() {} });
+    expect(execCalls.some(([, a]) => a[0] === "revoke")).toBe(false);
+
+    tree = view.mobile({});
+    const confirmBtn = control(tree, "st-mobile-revoke-confirm-0");
+    expect(confirmBtn?.click).toBeFunction();
+    await settled((cx) => confirmBtn!.click!(null, cx));
+
+    expect(execCalls).toContainEqual(["herdr-mobile-bridge", ["revoke", "--device", "phone-1"]]);
+  } finally {
+    record = false;
+    execHandler = null;
+    appSettings = { zoom: 1 };
   }
 });

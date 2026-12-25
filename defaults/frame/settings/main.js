@@ -13,6 +13,7 @@ const SECTIONS = [
   { id: "agents", title: "Agentes e ferramentas", icon: "plug" },
   { id: "machines", title: "Machines", icon: "server" },
   { id: "integrations", title: "Integrações", icon: "plug" },
+  { id: "mobile", title: "Conectar celular", icon: "plug" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
@@ -28,6 +29,84 @@ const APPEARANCES = [
 // What the app uses when settings.json names no font (settings.rs).
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
+
+function isPrivateOrTailscaleHost(hostname) {
+  const lower = String(hostname || "").toLowerCase();
+  if (lower.endsWith(".ts.net")) return true;
+  if (lower === "localhost" || lower === "127.0.0.1" || lower === "::1") return false;
+  const m4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(lower);
+  if (m4) {
+    const a = Number(m4[1]);
+    const b = Number(m4[2]);
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+  if (lower.startsWith("[fd7a:115c:a1e0:") || lower.startsWith("fd7a:115c:a1e0:")) return true;
+  return false;
+}
+
+function normalizeEndpoint(ep) {
+  if (typeof ep !== "string") return "";
+  try {
+    const url = new URL(ep.trim());
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function isPrivateWss(ep) {
+  if (typeof ep !== "string") return false;
+  const trimmed = ep.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "wss:") return false;
+    if (url.username || url.password) return false;
+    if (!url.hostname || url.hostname === "0.0.0.0" || url.hostname === "[::]") return false;
+    return isPrivateOrTailscaleHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isValidDeviceId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && !id.startsWith("-") && /^[A-Za-z0-9._:@-]+$/.test(id);
+}
+
+async function verifySafeQrPath(qrPath) {
+  if (typeof qrPath !== "string" || !qrPath.trim()) return null;
+  if (qrPath.includes("\0") || qrPath.includes("..")) return null;
+  if (!qrPath.startsWith("/")) return null;
+  if (!qrPath.endsWith("/qr.svg")) return null;
+  try {
+    const out = await exec("sh", [
+      "-c",
+      'dir="${HERDR_MOBILE_BRIDGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-mobile-bridge}"; [ -n "$dir" ] || exit 1; cdir=$(cd -P "$dir" 2>/dev/null && pwd -P) || exit 1; [ -O "$cdir" ] || exit 1; expected="$cdir/qr.svg"; [ ! -L "$expected" ] && [ -f "$expected" ] && [ -O "$expected" ] || exit 1; [ "$1" = "$expected" ] || exit 1; printf "%s\n" "$expected"',
+      "sh",
+      qrPath,
+    ]);
+    const resolved = (out && out.code === 0 ? out.stdout : "").trim();
+    return resolved && resolved === qrPath ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+function readMobileBridgeConfig() {
+  const raw = settings()?.mobile_bridge;
+  const cfg = raw && typeof raw === "object" ? raw : { enabled: false, mode: "loopback" };
+  const enabled = cfg.enabled === true;
+  const mode = cfg.mode === undefined ? "loopback" : cfg.mode;
+  const modeOk = mode === "loopback" || mode === "private_wss";
+  const endpointOk = modeOk && (mode === "loopback" || isPrivateWss(cfg.private_endpoint));
+  const normalizedEndpoint = mode === "private_wss" && endpointOk ? normalizeEndpoint(cfg.private_endpoint) : "";
+  const fingerprint = `${enabled ? 1 : 0}:${modeOk ? mode : "invalid"}:${normalizedEndpoint}`;
+  return { enabled, mode, modeOk, endpointOk, normalizedEndpoint, fingerprint };
+}
 
 const FORM_PROVIDERS = [
   {
@@ -178,6 +257,7 @@ export default class Settings extends View {
       if (this.section === "agents") await this.loadAgents();
       if (this.section === "machines") await this.loadMachines();
       if (this.section === "integrations") await this.loadIntegrations();
+      if (this.section === "mobile") await this.loadMobile();
       cx.notify();
     });
     // After "Check now": follow the look (the answer comes from the app), then
@@ -194,6 +274,14 @@ export default class Settings extends View {
           await this.loadMachines();
           cx.notify();
         });
+      } else if (this.section === "mobile") {
+        const cfg = readMobileBridgeConfig();
+        if (cfg.enabled && cfg.endpointOk && !this.mobileLoading && !this.mobilePairing && !this.mobileRevoking) {
+          cx.spawn(async (cx) => {
+            await this.loadMobile();
+            cx.notify();
+          });
+        }
       } else if (this.section === "integrations" && (this.ghConnecting || this.ghDisconnecting || this.glabConnecting || this.glabDisconnecting)) {
         cx.spawn(async (cx) => {
           await this.loadIntegrations();
@@ -1845,6 +1933,352 @@ export default class Settings extends View {
       );
   }
 
+  // Mobile ---------------------------------------------------------------
+
+  clearMobileState() {
+    this.mobileEpoch = (this.mobileEpoch || 0) + 1;
+    this.mobileStatus = null;
+    this.mobileInvite = null;
+    this.mobileInviteState = null;
+    this.mobileError = null;
+    this.mobileConfirmRevoke = null;
+    this.mobileConfigFingerprint = null;
+  }
+
+  async loadMobile() {
+    if (this.mobileLoading || this.mobilePairing || this.mobileRevoking) return;
+    const cfg = readMobileBridgeConfig();
+    if (!cfg.enabled || !cfg.endpointOk) {
+      this.clearMobileState();
+      return;
+    }
+    const epoch = (this.mobileEpoch = (this.mobileEpoch || 0) + 1);
+    const fpBefore = cfg.fingerprint;
+    this.mobileLoading = true;
+    try {
+      const res = await exec("herdr-mobile-bridge", ["status"]);
+      const after = readMobileBridgeConfig();
+      if (!after.enabled || !after.endpointOk || after.fingerprint !== fpBefore) {
+        this.clearMobileState();
+        return;
+      }
+      if (this.mobileEpoch !== epoch || this.mobilePairing || this.mobileRevoking) return;
+
+      if (!res || res.code !== 0) {
+        this.mobileConfigFingerprint = fpBefore;
+        this.mobileStatus = { running: false };
+        this.mobileInvite = null;
+        this.mobileConfirmRevoke = null;
+        this.mobileError = "Não foi possível verificar o status da ponte.";
+        return;
+      }
+      const data = JSON.parse((res.stdout || "").trim() || "{}");
+      if (!data || data.ok !== true || data.running !== true) {
+        this.mobileConfigFingerprint = fpBefore;
+        this.mobileStatus = { running: false };
+        this.mobileInvite = null;
+        this.mobileConfirmRevoke = null;
+        this.mobileError = null;
+        return;
+      }
+      const endpointMatches = cfg.mode === "private_wss"
+        ? isPrivateWss(data.advertisedEndpoint) && normalizeEndpoint(data.advertisedEndpoint) === cfg.normalizedEndpoint
+        : typeof data.endpoint === "string" && data.endpoint.startsWith("ws://127.0.0.1:");
+      if (data.mode !== cfg.mode || !endpointMatches) {
+        this.mobileConfigFingerprint = fpBefore;
+        this.mobileStatus = { running: false };
+        this.mobileInvite = null;
+        this.mobileConfirmRevoke = null;
+        this.mobileError = "Configuração da ponte diverge da configuração atual.";
+        return;
+      }
+      const devices = Array.isArray(data.devices)
+        ? data.devices.filter(isValidDeviceId)
+        : [];
+      this.mobileConfigFingerprint = fpBefore;
+      this.mobileStatus = {
+        running: true,
+        mode: data.mode,
+        hasActiveInvite: data.hasActiveInvite === true,
+        inviteExpiresAt: typeof data.inviteExpiresAt === "number" ? data.inviteExpiresAt : null,
+        devices,
+      };
+      this.mobileError = null;
+      if (this.mobileConfirmRevoke && !devices.includes(this.mobileConfirmRevoke)) {
+        this.mobileConfirmRevoke = null;
+      }
+      if (this.mobileInvite) {
+        const now = Date.now();
+        const statusExpiresAt = data.inviteExpiresAt;
+        if (
+          now >= this.mobileInvite.expiresAt ||
+          (typeof statusExpiresAt === "number" && now >= statusExpiresAt)
+        ) {
+          this.mobileInvite = null;
+          this.mobileInviteState = "expired";
+        } else if (data.hasActiveInvite !== true) {
+          this.mobileInvite = null;
+          this.mobileInviteState = "consumed";
+        } else if (typeof statusExpiresAt !== "number" || !Number.isFinite(statusExpiresAt)) {
+          this.mobileInvite = null;
+          this.mobileInviteState = "expired";
+        } else if (statusExpiresAt !== this.mobileInvite.expiresAt) {
+          this.mobileInvite = null;
+          this.mobileInviteState = "rotated";
+        }
+      }
+    } catch {
+      if (this.mobileEpoch === epoch) {
+        this.mobileConfigFingerprint = fpBefore;
+        this.mobileStatus = { running: false };
+        this.mobileInvite = null;
+        this.mobileConfirmRevoke = null;
+        this.mobileError = "Não foi possível verificar o status da ponte.";
+      }
+    } finally {
+      this.mobileLoading = false;
+    }
+  }
+
+  async generateMobileQr() {
+    if (this.mobilePairing || this.mobileRevoking) return;
+    const cfg = readMobileBridgeConfig();
+    if (
+      !cfg.enabled ||
+      !cfg.endpointOk ||
+      this.mobileStatus?.running !== true ||
+      this.mobileConfigFingerprint !== cfg.fingerprint
+    ) {
+      this.clearMobileState();
+      return;
+    }
+    const fpBefore = cfg.fingerprint;
+    const epoch = (this.mobileEpoch = (this.mobileEpoch || 0) + 1);
+    this.mobilePairing = true;
+    this.mobileError = null;
+    try {
+      const res = await exec("herdr-mobile-bridge", ["pair"]);
+      const after = readMobileBridgeConfig();
+      if (!after.enabled || !after.endpointOk || after.fingerprint !== fpBefore) {
+        this.clearMobileState();
+        return;
+      }
+      if (this.mobileEpoch !== epoch) return;
+      if (!res || res.code !== 0) {
+        this.mobileInvite = null;
+        this.mobileError = "Falha ao gerar QR de pareamento.";
+        return;
+      }
+      const data = JSON.parse((res.stdout || "").trim() || "{}");
+      const safeQrPath = data ? await verifySafeQrPath(data.qrPath) : null;
+      const afterVerify = readMobileBridgeConfig();
+      if (!afterVerify.enabled || !afterVerify.endpointOk || afterVerify.fingerprint !== fpBefore) {
+        this.clearMobileState();
+        return;
+      }
+      if (this.mobileEpoch !== epoch) return;
+      if (
+        !data ||
+        data.ok !== true ||
+        data.hasActiveInvite !== true ||
+        typeof data.inviteExpiresAt !== "number" ||
+        !Number.isFinite(data.inviteExpiresAt) ||
+        data.inviteExpiresAt <= Date.now() ||
+        !safeQrPath
+      ) {
+        this.mobileInvite = null;
+        this.mobileError = "Resposta de pareamento inválida ou caminho de QR inseguro.";
+        return;
+      }
+      this.mobileInvite = { qrPath: safeQrPath, expiresAt: data.inviteExpiresAt };
+      this.mobileInviteState = "active";
+    } catch {
+      this.mobileInvite = null;
+      this.mobileError = "Falha ao gerar QR de pareamento.";
+    } finally {
+      this.mobilePairing = false;
+    }
+  }
+
+  async revokeMobileDevice(deviceId) {
+    if (this.mobileRevoking || this.mobilePairing) return;
+    const cfg = readMobileBridgeConfig();
+    if (
+      !cfg.enabled ||
+      !cfg.endpointOk ||
+      this.mobileConfigFingerprint !== cfg.fingerprint ||
+      this.mobileStatus?.running !== true ||
+      !isValidDeviceId(deviceId) ||
+      this.mobileConfirmRevoke !== deviceId ||
+      !Array.isArray(this.mobileStatus.devices) ||
+      !this.mobileStatus.devices.includes(deviceId)
+    ) {
+      return;
+    }
+    const fpBefore = cfg.fingerprint;
+    const epoch = (this.mobileEpoch = (this.mobileEpoch || 0) + 1);
+    this.mobileRevoking = true;
+    this.mobileError = null;
+    try {
+      const res = await exec("herdr-mobile-bridge", ["revoke", "--device", deviceId]);
+      const after = readMobileBridgeConfig();
+      if (!after.enabled || !after.endpointOk || after.fingerprint !== fpBefore) {
+        this.clearMobileState();
+        return;
+      }
+      if (this.mobileEpoch !== epoch) return;
+      const data = JSON.parse((res?.stdout || "").trim() || "{}");
+      if (!res || res.code !== 0 || data?.ok !== true) {
+        this.mobileError = "Não foi possível revogar o dispositivo.";
+        return;
+      }
+      this.mobileConfirmRevoke = null;
+    } catch {
+      this.mobileError = "Não foi possível revogar o dispositivo.";
+    } finally {
+      this.mobileRevoking = false;
+    }
+    await this.loadMobile();
+  }
+
+  mobile(t) {
+    const cfg = readMobileBridgeConfig();
+    const { enabled, mode, endpointOk, fingerprint } = cfg;
+    const openPairBtn = this.button(t, "st-mobile-open-pair", "Abrir painel", () => run("mobile.pair"));
+
+    if (!enabled) {
+      return this.group(
+        t,
+        "Conectar celular",
+        [
+          this.row(t, "Estado", "Desativado (opt-in)", openPairBtn),
+        ],
+        "O pareamento móvel está desativado por padrão. Habilite mobile_bridge em settings.json com um endpoint privado wss:// antes de parear.",
+      );
+    }
+
+    if (!endpointOk) {
+      return this.group(
+        t,
+        "Conectar celular",
+        [
+          this.row(
+            t,
+            "Estado",
+            "Não configurado — defina mobile_bridge.private_endpoint com wss:// privado (Tailscale ou rede privada, sem credenciais ou 0.0.0.0).",
+            openPairBtn,
+          ),
+        ],
+      );
+    }
+
+    const fresh = this.mobileConfigFingerprint === fingerprint;
+    const modeLabel = mode === "private_wss" ? "Private WSS" : "QA Loopback";
+    const running = fresh && this.mobileStatus?.running === true;
+    const refreshBtn = this.button(t, "st-mobile-refresh", "Atualizar", (_e, cx) => {
+      cx.spawn(async (cx) => { await this.loadMobile(); cx.notify(); });
+      cx.notify();
+    });
+
+    if (!running) {
+      const statusText = this.mobileLoading
+        ? "Verificando ponte…"
+        : (fresh && this.mobileError) || `Ponte parada (${modeLabel})`;
+      return this.group(
+        t,
+        "Conectar celular",
+        [
+          this.row(t, "Estado", statusText, h_flex().gap(6).child(refreshBtn).child(openPairBtn)),
+        ],
+        "Inicie herdr-mobile-bridge manualmente para habilitar a emissão de QR.",
+      );
+    }
+
+    const devices = this.mobileStatus?.devices || [];
+    const generateBtn = this.button(t, "st-mobile-generate-qr", this.mobilePairing ? "Gerando…" : "Gerar QR", (_e, cx) => {
+      cx.spawn(async (cx) => { await this.generateMobileQr(); cx.notify(); });
+    });
+
+    const rows = [
+      this.row(
+        t,
+        "Estado",
+        `Ponte em execução (${modeLabel}) · ${devices.length} dispositivo(s)`,
+        h_flex().gap(6).child(refreshBtn).child(generateBtn).child(openPairBtn),
+      ),
+    ];
+
+    if (this.mobileError) {
+      rows.push(this.row(t, "Aviso", this.mobileError, div()));
+    }
+
+    if (this.mobileInvite) {
+      const now = Date.now();
+      if (now >= this.mobileInvite.expiresAt) {
+        this.mobileInvite = null;
+        this.mobileInviteState = "expired";
+        rows.push(this.row(t, "QR de pareamento", "QR expirado. Clique em Gerar QR para emitir um novo convite.", div()));
+      } else {
+        const ttlSec = Math.max(0, Math.ceil((this.mobileInvite.expiresAt - now) / 1000));
+        rows.push(
+          this.row(
+            t,
+            "QR de pareamento",
+            `QR de uso único válido por ${ttlSec}s.`,
+            div().p(8).rounded(6).bg("#ffffff").child(svg(this.mobileInvite.qrPath).w(180).h(180)),
+          ),
+        );
+      }
+    } else if (this.mobileInviteState === "consumed") {
+      rows.push(this.row(t, "QR de pareamento", "Convite utilizado ou encerrado.", div()));
+    } else if (this.mobileInviteState === "expired") {
+      rows.push(this.row(t, "QR de pareamento", "QR expirado. Clique em Gerar QR para emitir um novo convite.", div()));
+    } else if (this.mobileInviteState === "rotated") {
+      rows.push(this.row(t, "QR de pareamento", "Convite atualizado ou substituído. Clique em Gerar QR para emitir um novo convite.", div()));
+    }
+
+    const mainGroup = this.group(t, "Conectar celular", rows);
+    if (devices.length === 0) return mainGroup;
+
+    const deviceRows = devices.map((deviceId, i) => {
+      if (this.mobileConfirmRevoke === deviceId) {
+        return this.row(
+          t,
+          deviceId,
+          "Confirmar revogação deste dispositivo?",
+          h_flex()
+            .gap(6)
+            .child(
+              this.button(t, `st-mobile-revoke-confirm-${i}`, "Confirmar", (_e, cx) => {
+                cx.spawn(async (cx) => { await this.revokeMobileDevice(deviceId); cx.notify(); });
+              }),
+            )
+            .child(
+              this.button(t, `st-mobile-revoke-cancel-${i}`, "Cancelar", (_e, cx) => {
+                this.mobileConfirmRevoke = null;
+                cx.notify();
+              }),
+            ),
+        );
+      }
+      return this.row(
+        t,
+        deviceId,
+        "Pareado",
+        this.button(t, `st-mobile-revoke-${i}`, "Revogar", (_e, cx) => {
+          this.mobileConfirmRevoke = deviceId;
+          cx.notify();
+        }),
+      );
+    });
+
+    return v_flex()
+      .w_full()
+      .gap(14)
+      .child(mainGroup)
+      .child(this.group(t, "Dispositivos pareados", deviceRows));
+  }
+
   // Alerts ---------------------------------------------------------------
 
   alerts(t) {
@@ -2037,6 +2471,7 @@ export default class Settings extends View {
     if (id === "agents") cx.spawn(async (cx) => { await this.loadAgents(); cx.notify(); });
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "integrations") cx.spawn(async (cx) => { await this.loadIntegrations(); cx.notify(); });
+    if (id === "mobile") cx.spawn(async (cx) => { await this.loadMobile(); cx.notify(); });
     cx.notify();
   }
 
@@ -2239,6 +2674,8 @@ export default class Settings extends View {
                             ? this.machines(t)
                           : this.section === "integrations"
                             ? this.integrations(t)
+                          : this.section === "mobile"
+                            ? this.mobile(t)
                           : this.section === "alerts"
                             ? this.alerts(t)
                             : this.section === "privacy"

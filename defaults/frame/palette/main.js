@@ -54,6 +54,7 @@ const NAMED = [
   ["window.close", {}, "Window", "Close window", "quit"],
   ["app.settings", {}, "App", "Settings", "preferences options config look font theme sound"],
   ["app.settings", { section: "integrations" }, "App", "Integrações (GitHub, GitLab, Linear, Jira)", "integrations github gitlab linear jira bitbucket azure gitea"],
+  ["app.settings", { section: "mobile" }, "App", "Conectar celular", "mobile phone qr pair bridge tailscale"],
   ["mod.open", { name: "resources" }, "App", "Recursos, PTYs e Portas", "resources memory cpu ptys ports kill process"],
   ["mod.open", { name: "project-add" }, "Space", "Adicionar projeto ou clonar URL", "project clone url github folder remote machine"],
   ["app.help", {}, "App", "Keys", "keybindings shortcuts help"],
