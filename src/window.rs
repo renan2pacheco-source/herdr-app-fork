@@ -455,7 +455,7 @@ struct Watched {
 
 /// Inputs of one built `panes()` entry (`publish_model`): the entry is
 /// reused while every field source matches. Pane id is the cache key.
-type PanePublishKey = (String, String, String, Option<String>, Option<String>, Option<String>, Option<&'static str>, Option<String>, Value, bool, bool, bool);
+type PanePublishKey = (String, String, String, Option<String>, Option<String>, Option<String>, Option<&'static str>, Option<String>, Value, bool, bool, (bool, Option<String>));
 /// Inputs of one built `agents()` entry; terminal address is the cache key.
 type AgentPublishKey = (String, String, String, String, usize, String, Option<String>, &'static str, Option<String>, Value, String, (u64, Option<u64>, bool, bool));
 
@@ -2323,18 +2323,19 @@ impl AppWindow {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
                     let program = self.program(addr);
+                    let recovery_block = self.live.get(addr).and_then(pending_recovery_block_reason);
                     let pane_key: PanePublishKey = (
                         addr.to_owned(), ctx.id.clone(), title.clone().unwrap_or_default(), p.title.clone(),
                         self.cwds.get(addr).cloned(), m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         m.status(addr), a.and_then(|a| a.app.clone()), program.clone(), focused, zoomed,
-                        self.pane_movable(&p.id),
+                        (self.pane_movable(&p.id), recovery_block.clone()),
                     );
                     let pane_entry = match pane_cache.get(&p.id) {
                         Some((key, entry)) if *key == pane_key => entry.clone(),
                         _ => json!({
                             "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(), "name": p.title,
                             "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
-                            "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": program.clone(),
+                            "status": m.status(addr), "recovery_block": recovery_block, "app": a.and_then(|a| a.app.clone()), "program": program.clone(),
                             "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
                         }),
                     };
@@ -2698,8 +2699,18 @@ impl AppWindow {
         let mut live = HashMap::new();
         for t in list.as_array_mut().into_iter().flatten() {
             let Some(obj) = t.as_object_mut() else { continue };
-            let report = obj.remove("status").unwrap_or(Value::Null);
-            let word = crate::hc::status_word(&report).clone();
+            let pending_block = Value::Object(obj.clone());
+            let pending_block = pending_recovery_block_reason(&pending_block);
+            let mut report = obj.remove("status").unwrap_or(Value::Null);
+            let mut word = crate::hc::status_word(&report).clone();
+            if let Some(reason) = pending_block
+                && word.is_null()
+            {
+                word = json!("blocked");
+                if report.is_null() {
+                    report = json!({ "state": "blocked", "reason": reason });
+                }
+            }
             obj.insert("status".into(), word);
             obj.insert("program".into(), program_of(&report, running_argv(obj)));
             obj.insert("report".into(), report);
@@ -3071,11 +3082,18 @@ impl AppWindow {
 
     /// Starts a terminal for `space`, on `on` (another machine) or here. An
     /// empty `cwd`: the machine's home. With no argv, that machine's core
-    /// picks its own shell.
-    fn spawn(&mut self, argv: Option<Vec<String>>, cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, window: &Window) -> Result<(String, String), String> {
+    /// picks its own shell. `agent_label` is only set for trusted launches of
+    /// recognized interactive providers so Core marks them `managed_agent` even
+    /// when wrapped in a login shell.
+    fn spawn(&mut self, argv: Option<Vec<String>>, cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, agent_label: Option<&str>, window: &Window) -> Result<(String, String), String> {
         let argv = argv.unwrap_or_default();
         self.require_document(on)?;
-        let labels = json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(ctx, on), "herdr.seen": "0" });
+        let mut labels = json!({ "herdr.space": crate::mirror::local(space, on), "herdr.tab": crate::mirror::local(ctx, on), "herdr.seen": "0" });
+        if let Some(provider) = agent_label
+            && let Some(obj) = labels.as_object_mut()
+        {
+            obj.insert("herdr.agent".into(), json!(provider));
+        }
         let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window)) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
@@ -3131,7 +3149,8 @@ impl AppWindow {
         let folder = folder.or_else(here).unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
-        let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow, &space, &ctx, on, size, window)?;
+        let agent_label = trusted_agent_provider(argv.as_deref());
+        let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on).or(argv), folder, follow, &space, &ctx, on, size, agent_label, window)?;
         let ctx_name = ctx_name.map(str::trim).unwrap_or_default();
         let tab = Tab::new(&ctx, ctx_name, &pane, &addr);
         if focus { self.model.add_space(&space, name.trim(), &folder, tab) } else { self.model.add_space_unshown(&space, name.trim(), &folder, tab) }
@@ -3152,7 +3171,8 @@ impl AppWindow {
         let on = self.machine_of(&space);
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
-        let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, window)?;
+        let agent_label = trusted_agent_provider(argv.as_deref());
+        let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv), folder, follow, &space, &ctx, on.as_deref(), size, agent_label, window)?;
         self.add_new_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr), focus);
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
@@ -3197,7 +3217,8 @@ impl AppWindow {
         root.split(&target, axis, Node::block(new.clone(), Content::Terminal { terminal: String::new() }), "initial-size".into());
         let size = self.model.active_tab().filter(|tab| tab.id == ctx)
             .and_then(|_| self.initial_size(&root, &new, window));
-        let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
+        let agent_label = trusted_agent_provider(argv.as_deref());
+        let (addr, _) = self.spawn(argv, cwd, follow, &space, &ctx, on.as_deref(), size, agent_label, window)?;
         self.model.split(&target, axis, &new, &addr);
         self.motion.animate_share(&new, 0.0, 1.0);
         Ok(json!({ "pane": new, "terminal": addr }))
@@ -3770,6 +3791,48 @@ impl AppWindow {
                 for pane in &panes {
                     let pane_id = pane["pane"].as_str().unwrap_or_default().to_owned();
                     if pane_id.is_empty() || restored_now.iter().any(|restored| restored == &pane_id) { continue; }
+                    let live_guard = this.update(cx, |this, _| {
+                        classify_wake_live_pane(&this.live, &this.model, &id, machine.as_deref(), pane)
+                    }).unwrap_or(WakeLiveGuard::NotLive);
+                    match live_guard {
+                        WakeLiveGuard::Reattach(addr) => {
+                            let reattached = this.update_in(cx, |this, window, cx| {
+                                if generation != this.core_generation { return Err("core changed during wake".to_owned()); }
+                                if let Some(t) = this.terms.get(&pane_id) && t.address == addr {
+                                    t.view.update(cx, |v, cx| v.reattach_if_needed(this.core.clone(), cx));
+                                }
+                                restored_now.push(pane_id.clone());
+                                if let Some(space) = this.model.space_mut(&id) {
+                                    let mut next = state.clone();
+                                    next["restored"] = json!(restored_now);
+                                    next["error"] = Value::Null;
+                                    space.set_sleep_state(next);
+                                }
+                                this.save(); this.publish(cx); this.flush_documents(false, window, cx);
+                                Ok(())
+                            });
+                            if let Ok(Err(error)) = reattached {
+                                let message = format!("Could not reattach pane {pane_id}: {error}");
+                                failure = Some(message.clone());
+                                let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &message, window, cx));
+                                break;
+                            }
+                            continue;
+                        }
+                        WakeLiveGuard::Pending(_) => {
+                            let message = format!("Pane {pane_id} is recovering in core");
+                            failure = Some(message.clone());
+                            let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &message, window, cx));
+                            continue;
+                        }
+                        WakeLiveGuard::Blocked(reason) => {
+                            let message = format!("Cannot auto-resume pane {pane_id}: {reason}");
+                            failure = Some(message.clone());
+                            let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &message, window, cx));
+                            continue;
+                        }
+                        WakeLiveGuard::NotLive => {}
+                    }
                     if let Some(reason) = blocked_recovery_reason(pane, machine.as_deref(), state.get("recovered") == Some(&json!(true))) {
                         let message = format!("Cannot auto-resume pane {pane_id}: {reason}");
                         failure = Some(message.clone());
@@ -3781,12 +3844,22 @@ impl AppWindow {
                     let argv: Vec<String> = pane["argv"].as_array().into_iter().flatten()
                         .filter_map(Value::as_str).map(str::to_owned).collect();
                     let argv = if argv.is_empty() { None } else { Some(argv) };
+                    let agent_label = trusted_agent_provider(argv.as_deref());
                     // Spawn, repoint the pane, and checkpoint in one update: a
                     // retry can only repeat panes whose checkpoint never landed.
                     let started = this.update_in(cx, |this, window, cx| {
                         if generation != this.core_generation { return Err("core changed during wake".to_owned()); }
+                        match classify_wake_live_pane(&this.live, &this.model, &id, machine.as_deref(), pane) {
+                            WakeLiveGuard::NotLive => {}
+                            WakeLiveGuard::Reattach(_) | WakeLiveGuard::Pending(_) => {
+                                return Err(format!("pane {pane_id} became live during wake"));
+                            }
+                            WakeLiveGuard::Blocked(reason) => {
+                                return Err(format!("Cannot auto-resume pane {pane_id}: {reason}"));
+                            }
+                        }
                         let size = this.model.tab(&tab_id).map(|tab| this.initial_size(&tab.root, &pane_id, window));
-                        let (address, _) = this.spawn(argv.clone(), cwd.clone(), false, &id, &tab_id, machine.as_deref(), size.flatten(), window)?;
+                        let (address, _) = this.spawn(argv.clone(), cwd.clone(), false, &id, &tab_id, machine.as_deref(), size.flatten(), agent_label, window)?;
                         if !this.model.replace_pane_terminal(&pane_id, &address) {
                             return Err(format!("Could not restore pane {pane_id}"));
                         }
@@ -7172,6 +7245,93 @@ fn is_known_shell_name(name: &str) -> bool {
     )
 }
 
+fn trusted_agent_provider(argv: Option<&[String]>) -> Option<&'static str> {
+    let cmd = argv?.first()?;
+    if cmd.is_empty() || cmd.chars().any(char::is_control) {
+        return None;
+    }
+    let name = std::path::Path::new(cmd).file_name().and_then(|s| s.to_str())?;
+    match name {
+        "agy" => Some("agy"),
+        "commandcode" => Some("commandcode"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WakeLiveGuard {
+    Reattach(String),
+    Pending(String),
+    Blocked(String),
+    NotLive,
+}
+
+fn pending_recovery_block_reason(rec: &Value) -> Option<String> {
+    if !rec.get("pid").is_some_and(Value::is_null)
+        || rec.get("state").and_then(Value::as_str) == Some("finished")
+    {
+        return None;
+    }
+    match crate::hc::parse_recovery_block(rec) {
+        crate::hc::RecoveryBlockState::Blocked(reason) => Some(reason),
+        crate::hc::RecoveryBlockState::Invalid => Some("invalid_recovery_block".into()),
+        crate::hc::RecoveryBlockState::Absent | crate::hc::RecoveryBlockState::Null => None,
+    }
+}
+
+fn classify_wake_live_pane(
+    live: &HashMap<String, Value>,
+    model: &Model,
+    space_id: &str,
+    space_machine: Option<&str>,
+    pane: &Value,
+) -> WakeLiveGuard {
+    let Some(pane_id) = pane.get("pane").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return WakeLiveGuard::NotLive;
+    };
+    let Some(addr) = pane.get("terminal").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return WakeLiveGuard::NotLive;
+    };
+    let Some(rec) = live.get(addr) else {
+        return WakeLiveGuard::NotLive;
+    };
+    let expected_machine = space_machine.filter(|s| !s.is_empty());
+    let terminal_machine = addr.split_once('/').map(|(m, _)| m).filter(|s| !s.is_empty());
+    let pane_machine = pane.get("machine").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if terminal_machine != expected_machine || (pane_machine.is_some() && pane_machine != expected_machine) {
+        return WakeLiveGuard::Blocked("host_mismatch".into());
+    }
+    if model.space_of(pane_id).map(|s| s.id.as_str()) != Some(space_id)
+        || model.address_of(pane_id).as_deref() != Some(addr)
+    {
+        return WakeLiveGuard::Blocked("workspace_mismatch".into());
+    }
+    if let Some(label_space) = rec.pointer("/labels/herdr.space").and_then(Value::as_str).filter(|s| !s.is_empty())
+        && label_space != crate::mirror::local(space_id, expected_machine)
+    {
+        return WakeLiveGuard::Blocked("workspace_mismatch".into());
+    }
+    if let Some(tab_id) = pane.get("tab").and_then(Value::as_str).filter(|s| !s.is_empty())
+        && let Some(label_tab) = rec.pointer("/labels/herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty())
+        && label_tab != crate::mirror::local(tab_id, expected_machine)
+    {
+        return WakeLiveGuard::Blocked("workspace_mismatch".into());
+    }
+    match crate::hc::parse_recovery_block(rec) {
+        crate::hc::RecoveryBlockState::Blocked(reason) => return WakeLiveGuard::Blocked(reason),
+        crate::hc::RecoveryBlockState::Invalid => {
+            return WakeLiveGuard::Blocked("invalid_recovery_block".into());
+        }
+        crate::hc::RecoveryBlockState::Absent | crate::hc::RecoveryBlockState::Null => {}
+    }
+    if rec.get("pid").and_then(Value::as_u64).is_some() {
+        WakeLiveGuard::Reattach(addr.to_owned())
+    } else {
+        WakeLiveGuard::Pending(addr.to_owned())
+    }
+}
+
 fn sync_terminal_resume_metadata(model: &mut Model, addr: &str, rec: &Value, live_cwd: Option<&str>) -> bool {
     let Some(pane) = model.pane_of(addr) else {
         return false;
@@ -7181,9 +7341,22 @@ fn sync_terminal_resume_metadata(model: &mut Model, addr: &str, rec: &Value, liv
         .and_then(Value::as_str)
         .or_else(|| rec.pointer("/report/app").and_then(Value::as_str));
     let resume_state = crate::hc::parse_resume_target(rec);
+    let recovery_target = crate::hc::parse_recovery_target(rec);
+    let resume_cause = crate::hc::parse_resume_cause(rec);
+    let recovery_block = crate::hc::parse_recovery_block(rec);
     let confirmed_shell = is_confirmed_shell(rec, app);
     let machine = addr.split_once('/').map(|(m, _)| m);
-    model.sync_pane_resume_state(&pane, &resume_state, live_cwd.unwrap_or(""), app, machine, confirmed_shell)
+    model.sync_pane_resume_state(
+        &pane,
+        &resume_state,
+        &recovery_target,
+        &resume_cause,
+        &recovery_block,
+        live_cwd.unwrap_or(""),
+        app,
+        machine,
+        confirmed_shell,
+    )
 }
 
 fn is_confirmed_shell(rec: &Value, app: Option<&str>) -> bool {
@@ -7773,6 +7946,172 @@ mod tests {
         let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p1"];
         assert_eq!(relaunch["resume_status"], json!("unavailable"));
         assert_eq!(relaunch["argv"], json!(["opencode", "--session", "oc-10"]));
+    }
+
+    #[test]
+    fn trusted_agent_provider_labels_only_recognized_direct_launches() {
+        assert_eq!(super::trusted_agent_provider(Some(&["opencode".into()])), Some("opencode"));
+        assert_eq!(super::trusted_agent_provider(Some(&["/usr/local/bin/agy".into()])), Some("agy"));
+        assert_eq!(
+            super::trusted_agent_provider(Some(&["commandcode".into(), "--session".into(), "s1".into()])),
+            Some("commandcode")
+        );
+        assert_eq!(super::trusted_agent_provider(Some(&["bash".into()])), None);
+        assert_eq!(super::trusted_agent_provider(Some(&["sh".into(), "-c".into(), "opencode".into()])), None);
+        assert_eq!(super::trusted_agent_provider(Some(&["claude".into()])), None);
+        assert_eq!(super::trusted_agent_provider(None), None);
+    }
+
+    #[test]
+    fn classify_wake_live_pane_reattaches_or_blocks_without_rebind_or_blind_spawn() {
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let mut m = crate::model::Model::default();
+        m.add_space("s1", "proj-a", "/work/a", crate::model::Tab::new("tb1", "main", "p1", "t1"));
+        m.add_space("s2", "proj-b", "/work/b", crate::model::Tab::new("tb2", "main", "p2", "vps/t2"));
+        m.space_mut("s2").unwrap().machine = Some("vps".into());
+
+        let mut live = HashMap::new();
+        live.insert("t1".into(), json!({"address": "t1", "state": "live", "pid": 4242}));
+        live.insert("vps/t2".into(), json!({"address": "vps/t2", "state": "live", "pid": null, "recovery_block": "claim_conflict"}));
+        live.insert("t3".into(), json!({"address": "t3", "state": "live", "pid": null}));
+
+        // Live terminal with pid on exact pane/space/host -> Reattach (idempotent, no spawn).
+        assert_eq!(
+            super::classify_wake_live_pane(&live, &m, "s1", None, &json!({"pane": "p1", "terminal": "t1"})),
+            super::WakeLiveGuard::Reattach("t1".into())
+        );
+        // Live terminal with recovery_block -> Blocked (keeps layout, no spawn).
+        assert_eq!(
+            super::classify_wake_live_pane(
+                &live,
+                &m,
+                "s2",
+                Some("vps"),
+                &json!({"pane": "p2", "terminal": "vps/t2", "machine": "vps"})
+            ),
+            super::WakeLiveGuard::Blocked("claim_conflict".into())
+        );
+        // Wrong space / host / address / label mismatch on an existing live address -> Blocked (never permits fresh shell).
+        assert_eq!(
+            super::classify_wake_live_pane(&live, &m, "s2", None, &json!({"pane": "p1", "terminal": "t1"})),
+            super::WakeLiveGuard::Blocked("workspace_mismatch".into())
+        );
+        assert_eq!(
+            super::classify_wake_live_pane(
+                &live,
+                &m,
+                "s2",
+                Some("other"),
+                &json!({"pane": "p2", "terminal": "vps/t2", "machine": "vps"})
+            ),
+            super::WakeLiveGuard::Blocked("host_mismatch".into())
+        );
+        live.insert(
+            "vps/t2".into(),
+            json!({"address": "vps/t2", "state": "live", "pid": 99, "labels": {"herdr.space": "other-space", "herdr.tab": "tb2"}}),
+        );
+        assert_eq!(
+            super::classify_wake_live_pane(
+                &live,
+                &m,
+                "s2",
+                Some("vps"),
+                &json!({"pane": "p2", "tab": "tb2", "terminal": "vps/t2", "machine": "vps"})
+            ),
+            super::WakeLiveGuard::Blocked("workspace_mismatch".into())
+        );
+        // Pending live tN without pid or block -> Pending (no duplicate spawn).
+        m.split("p1", crate::layout::Axis::Row, "p3", "t3");
+        assert_eq!(
+            super::classify_wake_live_pane(&live, &m, "s1", None, &json!({"pane": "p3", "terminal": "t3"})),
+            super::WakeLiveGuard::Pending("t3".into())
+        );
+        // Missing record -> NotLive (falls through to blocked_recovery_reason placeholder).
+        m.split("p1", crate::layout::Axis::Row, "p4", "t4");
+        assert_eq!(
+            super::classify_wake_live_pane(&live, &m, "s1", None, &json!({"pane": "p4", "terminal": "t4"})),
+            super::WakeLiveGuard::NotLive
+        );
+    }
+
+    #[test]
+    fn pending_recovery_block_reason_exposes_blocked_status_without_misclassifying_active_shell_or_repeating_alerts() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::pending_recovery_block_reason(&json!({"state": "live", "pid": null, "recovery_block": "missing_cwd"})),
+            Some("missing_cwd".into())
+        );
+        // Active shell or running process with pid must never be classified as blocked.
+        assert_eq!(
+            super::pending_recovery_block_reason(&json!({"state": "live", "pid": 123, "recovery_block": "missing_cwd"})),
+            None
+        );
+        assert_eq!(
+            super::pending_recovery_block_reason(&json!({"state": "finished", "pid": null, "recovery_block": "missing_cwd"})),
+            None
+        );
+
+        // Alert fires only once on transition into blocked, not on subsequent listings.
+        assert_eq!(crate::model::Model::alert(None, Some("blocked"), false), Some(crate::model::Alert::Blocked));
+        assert_eq!(crate::model::Model::alert(Some("blocked"), Some("blocked"), false), None);
+    }
+
+    #[test]
+    fn sync_terminal_resume_metadata_tracks_b2_3b_lost_block_and_clear() {
+        use serde_json::json;
+
+        let mut m = crate::model::Model::default();
+        m.add_space("s", "work", "/work", crate::model::Tab::new("t", "main", "p1", "t1"));
+
+        let target = json!({
+            "provider": "commandcode",
+            "session_id": "cc-99",
+            "argv": ["commandcode", "--session", "cc-99"],
+            "cwd": "/work/repo"
+        });
+        assert!(super::sync_terminal_resume_metadata(
+            &mut m,
+            "t1",
+            &json!({"program": {"key": "commandcode"}, "resume_target": target, "resume_cause": "set", "recovery_block": null}),
+            Some("/work/repo")
+        ));
+        assert!(super::sync_terminal_resume_metadata(
+            &mut m,
+            "t1",
+            &json!({
+                "program": {"key": "commandcode"},
+                "resume_target": null,
+                "recovery_target": target,
+                "resume_cause": "lost",
+                "recovery_block": "missing_cwd"
+            }),
+            None
+        ));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p1"];
+        assert_eq!(relaunch["resume_status"], json!("blocked"));
+        assert_eq!(relaunch["recovery_block"], json!("missing_cwd"));
+        assert_eq!(relaunch["argv"], json!(["commandcode", "--session", "cc-99"]));
+
+        assert!(super::sync_terminal_resume_metadata(
+            &mut m,
+            "t1",
+            &json!({
+                "program": {"key": "zsh"},
+                "resume_target": null,
+                "recovery_target": null,
+                "resume_cause": "clear",
+                "recovery_block": null
+            }),
+            Some("/work/repo")
+        ));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p1"];
+        assert!(relaunch.get("resume_target").is_none());
+        assert!(relaunch.get("recovery_block").is_none());
+        assert_eq!(relaunch["argv"], json!([]));
+        assert_eq!(relaunch["kind"], json!("shell"));
     }
 
     #[test]

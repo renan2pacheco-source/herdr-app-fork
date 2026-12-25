@@ -52,6 +52,53 @@ pub struct ResumeTarget {
     pub cwd: String,
 }
 
+/// Why `resume_target` last changed in Core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeCause {
+    Set,
+    Clear,
+    Expired,
+    Lost,
+    Finished,
+    Disabled,
+    Invalid,
+}
+
+impl ResumeCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Clear => "clear",
+            Self::Expired => "expired",
+            Self::Lost => "lost",
+            Self::Finished => "finished",
+            Self::Disabled => "disabled",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+/// Tri-state parse result for `terminal["resume_cause"]`, distinguishing an older
+/// Core (field absent), an explicit `null`, a known cause, and an unknown payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeCauseState {
+    Absent,
+    Null,
+    Valid(ResumeCause),
+    Invalid,
+}
+
+/// Tri-state parse result for `terminal["recovery_block"]`, distinguishing an older
+/// Core (field absent), an explicit `null`, a sanitized block reason, and an invalid payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryBlockState {
+    Absent,
+    Null,
+    Blocked(String),
+    Invalid,
+}
+
 /// Tri-state parse result for `terminal["resume_target"]`, distinguishing an older
 /// Core (field absent), an explicit `null` projection, a validated target, and an
 /// untrusted/malformed payload.
@@ -78,8 +125,8 @@ fn valid_resume_cwd(dir: &str) -> bool {
         && !std::path::Path::new(dir).components().any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-pub fn parse_resume_target(rec: &Value) -> ResumeTargetState {
-    let Some(raw) = rec.get("resume_target") else {
+fn parse_resume_target_field(rec: &Value, key: &str) -> ResumeTargetState {
+    let Some(raw) = rec.get(key) else {
         return ResumeTargetState::Absent;
     };
     if raw.is_null() {
@@ -104,6 +151,55 @@ pub fn parse_resume_target(rec: &Value) -> ResumeTargetState {
         return ResumeTargetState::Invalid;
     }
     ResumeTargetState::Valid(target)
+}
+
+pub fn parse_resume_target(rec: &Value) -> ResumeTargetState {
+    parse_resume_target_field(rec, "resume_target")
+}
+
+pub fn parse_recovery_target(rec: &Value) -> ResumeTargetState {
+    parse_resume_target_field(rec, "recovery_target")
+}
+
+pub fn parse_resume_cause(rec: &Value) -> ResumeCauseState {
+    let Some(raw) = rec.get("resume_cause") else {
+        return ResumeCauseState::Absent;
+    };
+    if raw.is_null() {
+        return ResumeCauseState::Null;
+    }
+    let Some(s) = raw.as_str() else {
+        return ResumeCauseState::Invalid;
+    };
+    match s {
+        "set" => ResumeCauseState::Valid(ResumeCause::Set),
+        "clear" => ResumeCauseState::Valid(ResumeCause::Clear),
+        "expired" => ResumeCauseState::Valid(ResumeCause::Expired),
+        "lost" => ResumeCauseState::Valid(ResumeCause::Lost),
+        "finished" => ResumeCauseState::Valid(ResumeCause::Finished),
+        "disabled" => ResumeCauseState::Valid(ResumeCause::Disabled),
+        "invalid" => ResumeCauseState::Valid(ResumeCause::Invalid),
+        _ => ResumeCauseState::Invalid,
+    }
+}
+
+pub fn parse_recovery_block(rec: &Value) -> RecoveryBlockState {
+    let Some(raw) = rec.get("recovery_block") else {
+        return RecoveryBlockState::Absent;
+    };
+    if raw.is_null() {
+        return RecoveryBlockState::Null;
+    }
+    let Some(s) = raw.as_str() else {
+        return RecoveryBlockState::Invalid;
+    };
+    if s.is_empty()
+        || s.len() > 64
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return RecoveryBlockState::Invalid;
+    }
+    RecoveryBlockState::Blocked(s.to_owned())
 }
 
 /// Event streams are lines; DATA frame boundaries can fall anywhere in a line.
@@ -273,6 +369,11 @@ impl EventLines {
                     t["pid"] = Value::Null;
                 }
                 t.as_object_mut().map(|r| r.remove("foreground"));
+                for key in ["resume_cause", "recovery_block", "recovery_target"] {
+                    if let Some(val) = data.get(key) {
+                        t[key] = val.clone();
+                    }
+                }
             }
             "status" => {
                 let changed = status_word(&t["status"]) != status_word(&data["status"]);
@@ -289,7 +390,18 @@ impl EventLines {
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
             "foreground" => t["foreground"] = data.clone(),
-            "resume_target" => set(&["resume_target"]),
+            "resume_target" => {
+                for (src, dst) in [
+                    ("resume_target", "resume_target"),
+                    ("recovery_target", "recovery_target"),
+                    ("cause", "resume_cause"),
+                    ("recovery_block", "recovery_block"),
+                ] {
+                    if let Some(val) = data.get(src) {
+                        t[dst] = val.clone();
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -968,6 +1080,180 @@ mod tests {
             })),
             ResumeTargetState::Invalid
         );
+    }
+
+    #[test]
+    fn event_lines_propagates_resume_cause_recovery_block_and_target_in_order() {
+        let mut lines = EventLines::new(&json!({
+            "seq": 10,
+            "terminals": [{"address": "t1", "state": "live", "pid": 100}]
+        }));
+        let rec = &lines.live()["terminals"][0];
+        assert_eq!(parse_resume_cause(rec), ResumeCauseState::Absent);
+        assert_eq!(parse_recovery_block(rec), RecoveryBlockState::Absent);
+        assert_eq!(parse_recovery_target(rec), ResumeTargetState::Absent);
+
+        let target = json!({
+            "provider": "commandcode",
+            "session_id": "cc-1",
+            "argv": ["commandcode", "--session", "cc-1"],
+            "cwd": "/work/a"
+        });
+        let parsed_target = ResumeTarget {
+            provider: "commandcode".into(),
+            session_id: "cc-1".into(),
+            argv: vec!["commandcode".into(), "--session".into(), "cc-1".into()],
+            cwd: "/work/a".into(),
+        };
+
+        // 1. set
+        let set_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 11,
+                "type": "resume_target",
+                "terminal": "t1",
+                "data": {
+                    "resume_target": target,
+                    "recovery_target": null,
+                    "cause": "set",
+                    "recovery_block": null
+                }
+            }
+        });
+        assert!(lines.push(format!("{set_ev}\n").as_bytes()).terminals);
+        let rec = &lines.live()["terminals"][0];
+        assert_eq!(parse_resume_target(rec), ResumeTargetState::Valid(parsed_target.clone()));
+        assert_eq!(parse_recovery_target(rec), ResumeTargetState::Null);
+        assert_eq!(parse_resume_cause(rec), ResumeCauseState::Valid(ResumeCause::Set));
+        assert_eq!(parse_recovery_block(rec), RecoveryBlockState::Null);
+
+        // 2. resume_target(lost) followed by lost
+        let lost_rt_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 12,
+                "type": "resume_target",
+                "terminal": "t1",
+                "data": {
+                    "resume_target": null,
+                    "recovery_target": target,
+                    "cause": "lost",
+                    "recovery_block": "claim_conflict"
+                }
+            }
+        });
+        let lost_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 13,
+                "type": "lost",
+                "terminal": "t1",
+                "data": {
+                    "reason": "holder_lost",
+                    "exit_code": null,
+                    "signal": null,
+                    "finished_ms": null,
+                    "resume_cause": "lost",
+                    "recovery_block": "claim_conflict",
+                    "recovery_target": target
+                }
+            }
+        });
+        assert!(lines.push(format!("{lost_rt_ev}\n{lost_ev}\n").as_bytes()).terminals);
+        let rec = &lines.live()["terminals"][0];
+        assert_eq!(rec["state"], json!("live"));
+        assert!(rec["pid"].is_null());
+        assert_eq!(parse_resume_target(rec), ResumeTargetState::Null);
+        assert_eq!(parse_recovery_target(rec), ResumeTargetState::Valid(parsed_target));
+        assert_eq!(parse_resume_cause(rec), ResumeCauseState::Valid(ResumeCause::Lost));
+        assert_eq!(parse_recovery_block(rec), RecoveryBlockState::Blocked("claim_conflict".into()));
+
+        // 3. restarted clears recovery_block and restores pid
+        let restarted_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 14,
+                "type": "restarted",
+                "terminal": "t1",
+                "data": {
+                    "address": "t1",
+                    "state": "live",
+                    "pid": 202,
+                    "resume_target": target,
+                    "recovery_target": null,
+                    "resume_cause": "set",
+                    "recovery_block": null
+                }
+            }
+        });
+        assert!(lines.push(format!("{restarted_ev}\n").as_bytes()).terminals);
+        let rec = &lines.live()["terminals"][0];
+        assert_eq!(rec["pid"], json!(202));
+        assert_eq!(parse_recovery_block(rec), RecoveryBlockState::Null);
+        assert_eq!(parse_resume_cause(rec), ResumeCauseState::Valid(ResumeCause::Set));
+
+        // 4. clear followed by finished
+        let clear_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 15,
+                "type": "resume_target",
+                "terminal": "t1",
+                "data": {
+                    "resume_target": null,
+                    "recovery_target": null,
+                    "cause": "clear",
+                    "recovery_block": null
+                }
+            }
+        });
+        let fin_ev = json!({
+            "method": "event",
+            "params": {
+                "seq": 16,
+                "type": "finished",
+                "terminal": "t1",
+                "data": {
+                    "reason": "exited",
+                    "exit_code": 0,
+                    "signal": null,
+                    "finished_ms": 999,
+                    "resume_cause": "finished",
+                    "recovery_block": null,
+                    "recovery_target": null
+                }
+            }
+        });
+        assert!(lines.push(format!("{clear_ev}\n{fin_ev}\n").as_bytes()).terminals);
+        assert_eq!(lines.live()["terminals"], json!([]));
+        let rec = &lines.terminals[0];
+        assert_eq!(rec["state"], json!("finished"));
+        assert_eq!(parse_resume_cause(rec), ResumeCauseState::Valid(ResumeCause::Finished));
+        assert_eq!(parse_recovery_target(rec), ResumeTargetState::Null);
+
+        // 5. Legacy terminal without new keys preserves Absent (not Null), and invalid payloads fail closed.
+        let mut legacy_lines = EventLines::new(&json!({
+            "seq": 1,
+            "terminals": [{"address": "t2", "state": "live", "pid": 10}]
+        }));
+        let legacy_lost = json!({
+            "method": "event",
+            "params": {
+                "seq": 2,
+                "type": "lost",
+                "terminal": "t2",
+                "data": { "reason": "holder_lost", "exit_code": null, "signal": null, "finished_ms": null }
+            }
+        });
+        assert!(legacy_lines.push(format!("{legacy_lost}\n").as_bytes()).terminals);
+        let leg = &legacy_lines.live()["terminals"][0];
+        assert_eq!(parse_resume_cause(leg), ResumeCauseState::Absent);
+        assert_eq!(parse_recovery_block(leg), RecoveryBlockState::Absent);
+        assert_eq!(parse_recovery_target(leg), ResumeTargetState::Absent);
+
+        assert_eq!(parse_resume_cause(&json!({"resume_cause": "bogus"})), ResumeCauseState::Invalid);
+        assert_eq!(parse_recovery_block(&json!({"recovery_block": "bad reason!"})), RecoveryBlockState::Invalid);
     }
 
     #[test]

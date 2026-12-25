@@ -423,18 +423,21 @@ impl Model {
     }
 
     /// Synchronizes a pane's persisted relaunch/resume state from Core's
-    /// authenticated `resume_target` projection without erasing prior
-    /// authenticated identity on transient `Absent` or `Null` updates.
+    /// authenticated `resume_target` projection and optional B2.3b metadata
+    /// (`recovery_target`, `resume_cause`, `recovery_block`).
     pub fn sync_pane_resume_state(
         &mut self,
         pane_id: &str,
         state: &crate::hc::ResumeTargetState,
+        recovery_target: &crate::hc::ResumeTargetState,
+        resume_cause: &crate::hc::ResumeCauseState,
+        recovery_block: &crate::hc::RecoveryBlockState,
         live_cwd: &str,
         app: Option<&str>,
         machine: Option<&str>,
         confirmed_shell: bool,
     ) -> bool {
-        use crate::hc::ResumeTargetState;
+        use crate::hc::{RecoveryBlockState, ResumeCause, ResumeCauseState, ResumeTarget, ResumeTargetState};
 
         let Some(space_id) = self.space_of(pane_id).map(|s| s.id.clone()) else { return false };
         let tab_id = self.tab_of(pane_id).map(|t| t.id.clone());
@@ -460,79 +463,219 @@ impl Model {
                 false
             }
         };
+        let sync_opt_str = |obj: &mut serde_json::Map<String, Value>, key: &str, val: Option<&str>| -> bool {
+            match val {
+                Some(v) => set_str(obj, key, v),
+                None => obj.remove(key).is_some(),
+            }
+        };
 
         if let Some(tab) = tab_id {
             changed |= set_str(obj, "tab", &tab);
         }
-        let update_machine = |obj: &mut serde_json::Map<String, Value>| -> bool {
+        let update_machine = |obj: &mut serde_json::Map<String, Value>, preserve_existing: bool| -> bool {
+            if preserve_existing {
+                return false;
+            }
             if let Some(machine) = machine.filter(|s| !s.is_empty()) {
                 set_str(obj, "machine", machine)
             } else {
                 obj.remove("machine").is_some()
             }
         };
+        let apply_target = |obj: &mut serde_json::Map<String, Value>,
+                            target: &ResumeTarget,
+                            status: &str,
+                            preserve_machine: bool,
+                            block: Option<&str>|
+         -> bool {
+            let mut c = false;
+            c |= update_machine(obj, preserve_machine);
+            c |= set_str(obj, "cwd", &target.cwd);
+            let argv_val = json!(target.argv);
+            if obj.get("argv") != Some(&argv_val) {
+                obj.insert("argv".into(), argv_val);
+                c = true;
+            }
+            c |= set_str(obj, "app", &target.provider);
+            c |= set_str(obj, "kind", "agent");
+            let rt_val = json!({
+                "provider": target.provider,
+                "session_id": target.session_id,
+                "argv": target.argv,
+                "cwd": target.cwd,
+                "source": "osc7577"
+            });
+            if obj.get("resume_target") != Some(&rt_val) {
+                obj.insert("resume_target".into(), rt_val);
+                c = true;
+            }
+            c |= sync_opt_str(obj, "recovery_block", block);
+            c |= set_str(obj, "resume_status", status);
+            c
+        };
+        let apply_shell_or_agent = |obj: &mut serde_json::Map<String, Value>, allow_shell: bool| -> bool {
+            let mut c = false;
+            c |= update_machine(obj, false);
+            if !live_cwd.is_empty() {
+                c |= set_str(obj, "cwd", live_cwd);
+            }
+            if allow_shell {
+                let empty = json!([]);
+                if obj.get("argv") != Some(&empty) {
+                    obj.insert("argv".into(), empty);
+                    c = true;
+                }
+                c |= set_str(obj, "kind", "shell");
+                if let Some(app) = app.filter(|s| !s.is_empty()) {
+                    c |= set_str(obj, "app", app);
+                } else if obj.remove("app").is_some() {
+                    c = true;
+                }
+            } else {
+                if obj.remove("argv").is_some() {
+                    c = true;
+                }
+                if let Some(app) = app.filter(|s| !s.is_empty()) {
+                    c |= set_str(obj, "app", app);
+                    c |= set_str(obj, "kind", "agent");
+                } else {
+                    if obj.remove("app").is_some() {
+                        c = true;
+                    }
+                    if obj.remove("kind").is_some() {
+                        c = true;
+                    }
+                }
+            }
+            c
+        };
+
+        let explicit_block = match recovery_block {
+            RecoveryBlockState::Blocked(reason) => Some(reason.as_str()),
+            RecoveryBlockState::Invalid => Some("invalid_recovery_block"),
+            RecoveryBlockState::Absent | RecoveryBlockState::Null => None,
+        };
+        let cause_str = match resume_cause {
+            ResumeCauseState::Valid(c) => Some(c.as_str()),
+            ResumeCauseState::Invalid => Some("invalid"),
+            ResumeCauseState::Absent | ResumeCauseState::Null => None,
+        };
+
+        let prior_matches_target = |obj: &serde_json::Map<String, Value>, target: &ResumeTarget| -> bool {
+            let Some(prev) = obj.get("resume_target").and_then(Value::as_object) else {
+                return true;
+            };
+            prev.get("provider").and_then(Value::as_str) == Some(target.provider.as_str())
+                && prev.get("session_id").and_then(Value::as_str) == Some(target.session_id.as_str())
+        };
+
+        // Precedence: explicit cause/block/invalidity overrides contradictory `resume_target`.
+        match resume_cause {
+            ResumeCauseState::Valid(cause @ (ResumeCause::Clear | ResumeCause::Expired | ResumeCause::Finished)) => {
+                if obj.remove("resume_target").is_some() {
+                    changed = true;
+                }
+                let contradictory_target = matches!(state, ResumeTargetState::Valid(_) | ResumeTargetState::Invalid);
+                let allow_shell = confirmed_shell
+                    && matches!(cause, ResumeCause::Clear | ResumeCause::Expired)
+                    && explicit_block.is_none()
+                    && !contradictory_target;
+                changed |= apply_shell_or_agent(obj, allow_shell);
+                changed |= sync_opt_str(obj, "recovery_block", explicit_block);
+                if explicit_block.is_some() {
+                    changed |= set_str(obj, "resume_status", "blocked");
+                } else if matches!(cause, ResumeCause::Expired | ResumeCause::Finished) {
+                    changed |= set_str(obj, "resume_status", "exited");
+                } else if obj.remove("resume_status").is_some() {
+                    changed = true;
+                }
+                changed |= set_str(obj, "resume_cause", cause.as_str());
+                return changed;
+            }
+            ResumeCauseState::Valid(ResumeCause::Disabled | ResumeCause::Invalid) | ResumeCauseState::Invalid => {
+                let block = explicit_block.unwrap_or_else(|| {
+                    if matches!(resume_cause, ResumeCauseState::Valid(ResumeCause::Disabled)) {
+                        "resume_disabled"
+                    } else {
+                        "invalid_resume_target"
+                    }
+                });
+                if !obj.contains_key("resume_target") {
+                    changed |= apply_shell_or_agent(obj, false);
+                }
+                changed |= set_str(obj, "recovery_block", block);
+                changed |= set_str(obj, "resume_status", "blocked");
+                changed |= sync_opt_str(obj, "resume_cause", cause_str);
+                return changed;
+            }
+            ResumeCauseState::Valid(ResumeCause::Lost) => {
+                if let ResumeTargetState::Valid(target) = recovery_target {
+                    if !prior_matches_target(obj, target) {
+                        let block = explicit_block.unwrap_or("identity_mismatch");
+                        changed |= set_str(obj, "recovery_block", block);
+                        changed |= set_str(obj, "resume_status", "blocked");
+                        changed |= set_str(obj, "resume_cause", "lost");
+                        return changed;
+                    }
+                    let status = if explicit_block.is_some() { "blocked" } else { "recovering" };
+                    let preserve_host = obj.contains_key("resume_target") || obj.contains_key("machine");
+                    changed |= apply_target(obj, target, status, preserve_host, explicit_block);
+                } else if obj.contains_key("resume_target") {
+                    let status = if explicit_block.is_some() { "blocked" } else { "recovering" };
+                    changed |= sync_opt_str(obj, "recovery_block", explicit_block);
+                    changed |= set_str(obj, "resume_status", status);
+                } else if explicit_block.is_some() {
+                    changed |= apply_shell_or_agent(obj, false);
+                    changed |= sync_opt_str(obj, "recovery_block", explicit_block);
+                    changed |= set_str(obj, "resume_status", "blocked");
+                } else {
+                    changed |= apply_shell_or_agent(obj, confirmed_shell && matches!(state, ResumeTargetState::Null));
+                    if obj.remove("recovery_block").is_some() {
+                        changed = true;
+                    }
+                    if obj.remove("resume_status").is_some() {
+                        changed = true;
+                    }
+                }
+                changed |= set_str(obj, "resume_cause", "lost");
+                return changed;
+            }
+            ResumeCauseState::Absent | ResumeCauseState::Null | ResumeCauseState::Valid(ResumeCause::Set) => {}
+        }
 
         match state {
             ResumeTargetState::Valid(target) => {
-                changed |= update_machine(obj);
-                changed |= set_str(obj, "cwd", &target.cwd);
-                let argv_val = json!(target.argv);
-                if obj.get("argv") != Some(&argv_val) {
-                    obj.insert("argv".into(), argv_val);
-                    changed = true;
-                }
-                changed |= set_str(obj, "app", &target.provider);
-                changed |= set_str(obj, "kind", "agent");
-                let rt_val = json!({
-                    "provider": target.provider,
-                    "session_id": target.session_id,
-                    "argv": target.argv,
-                    "cwd": target.cwd,
-                    "source": "osc7577"
-                });
-                if obj.get("resume_target") != Some(&rt_val) {
-                    obj.insert("resume_target".into(), rt_val);
-                    changed = true;
-                }
-                changed |= set_str(obj, "resume_status", "active");
+                let status = if explicit_block.is_some() { "blocked" } else { "active" };
+                changed |= apply_target(obj, target, status, false, explicit_block);
+                changed |= sync_opt_str(obj, "resume_cause", cause_str);
             }
-            ResumeTargetState::Null | ResumeTargetState::Invalid => {
+            ResumeTargetState::Invalid => {
+                let block = explicit_block.unwrap_or("invalid_resume_target");
+                if !obj.contains_key("resume_target") {
+                    changed |= apply_shell_or_agent(obj, false);
+                }
+                changed |= set_str(obj, "recovery_block", block);
+                changed |= set_str(obj, "resume_status", "blocked");
+                changed |= sync_opt_str(obj, "resume_cause", cause_str);
+            }
+            ResumeTargetState::Null => {
                 if obj.contains_key("resume_target") {
-                    // Core currently emits `null` on finish before `finished`; preserve
-                    // last known target + original host as historical/unavailable until B2.3b.
-                    changed |= set_str(obj, "resume_status", "unavailable");
-                } else {
-                    changed |= update_machine(obj);
-                    if !live_cwd.is_empty() {
-                        changed |= set_str(obj, "cwd", live_cwd);
-                    }
-                    if confirmed_shell && matches!(state, ResumeTargetState::Null) {
-                        let empty = json!([]);
-                        if obj.get("argv") != Some(&empty) {
-                            obj.insert("argv".into(), empty);
-                            changed = true;
-                        }
-                        changed |= set_str(obj, "kind", "shell");
-                        if let Some(app) = app.filter(|s| !s.is_empty()) {
-                            changed |= set_str(obj, "app", app);
-                        } else if obj.remove("app").is_some() {
-                            changed = true;
-                        }
+                    // Legacy Core without `resume_cause`: preserve last known target + original host.
+                    if let Some(block) = explicit_block {
+                        changed |= set_str(obj, "recovery_block", block);
+                        changed |= set_str(obj, "resume_status", "blocked");
                     } else {
-                        if obj.remove("argv").is_some() {
+                        if obj.remove("recovery_block").is_some() {
                             changed = true;
                         }
-                        if let Some(app) = app.filter(|s| !s.is_empty()) {
-                            changed |= set_str(obj, "app", app);
-                            changed |= set_str(obj, "kind", "agent");
-                        } else {
-                            if obj.remove("app").is_some() {
-                                changed = true;
-                            }
-                            if obj.remove("kind").is_some() {
-                                changed = true;
-                            }
-                        }
+                        changed |= set_str(obj, "resume_status", "unavailable");
+                    }
+                } else {
+                    changed |= apply_shell_or_agent(obj, confirmed_shell && explicit_block.is_none());
+                    changed |= sync_opt_str(obj, "recovery_block", explicit_block);
+                    if explicit_block.is_some() {
+                        changed |= set_str(obj, "resume_status", "blocked");
                     }
                 }
             }
@@ -541,37 +684,10 @@ impl Model {
                 // target or rebind its host on transient status/reconnect; otherwise apply
                 // B1 shell/invalidation logic (never keep stale argv or infer shell on missing app).
                 if !obj.contains_key("resume_target") {
-                    changed |= update_machine(obj);
-                    if !live_cwd.is_empty() {
-                        changed |= set_str(obj, "cwd", live_cwd);
-                    }
-                    if confirmed_shell {
-                        let empty = json!([]);
-                        if obj.get("argv") != Some(&empty) {
-                            obj.insert("argv".into(), empty);
-                            changed = true;
-                        }
-                        changed |= set_str(obj, "kind", "shell");
-                        if let Some(app) = app.filter(|s| !s.is_empty()) {
-                            changed |= set_str(obj, "app", app);
-                        } else if obj.remove("app").is_some() {
-                            changed = true;
-                        }
-                    } else {
-                        if obj.remove("argv").is_some() {
-                            changed = true;
-                        }
-                        if let Some(app) = app.filter(|s| !s.is_empty()) {
-                            changed |= set_str(obj, "app", app);
-                            changed |= set_str(obj, "kind", "agent");
-                        } else {
-                            if obj.remove("app").is_some() {
-                                changed = true;
-                            }
-                            if obj.remove("kind").is_some() {
-                                changed = true;
-                            }
-                        }
+                    changed |= apply_shell_or_agent(obj, confirmed_shell && explicit_block.is_none());
+                    changed |= sync_opt_str(obj, "recovery_block", explicit_block);
+                    if explicit_block.is_some() {
+                        changed |= set_str(obj, "resume_status", "blocked");
                     }
                 }
             }
@@ -625,10 +741,14 @@ impl Model {
                 let app = relaunch_app.or(agent_app);
                 let kind = info.and_then(|i| i.get("kind")).and_then(Value::as_str);
                 let raw_argv = info.and_then(|i| i.get("argv"));
-                let resume_unavailable = info
+                let resume_status = info
                     .and_then(|i| i.get("resume_status"))
+                    .and_then(Value::as_str);
+                let recovery_block = info
+                    .and_then(|i| i.get("recovery_block"))
                     .and_then(Value::as_str)
-                    == Some("unavailable");
+                    .filter(|s| !s.is_empty());
+                let resume_unavailable = resume_status == Some("unavailable");
                 let app_is_shell = app.is_some_and(Self::is_known_shell_name);
                 let is_agent = (app.is_some() && !app_is_shell)
                     || kind == Some("agent")
@@ -648,6 +768,24 @@ impl Model {
                             "unknown"
                         },
                     )
+                } else if resume_status == Some("blocked") || recovery_block.is_some() {
+                    (
+                        raw_argv.cloned().unwrap_or(Value::Null),
+                        false,
+                        false,
+                        Some(recovery_block.unwrap_or("recovery_blocked")),
+                        "agent",
+                    )
+                } else if resume_status == Some("recovering") {
+                    (
+                        raw_argv.cloned().unwrap_or(Value::Null),
+                        false,
+                        false,
+                        Some("recovering"),
+                        "agent",
+                    )
+                } else if resume_status == Some("exited") {
+                    (Value::Null, false, false, Some("agent_exited"), "agent")
                 } else if resume_unavailable {
                     // Historical target preserved after `resume_target: null` / runtime loss;
                     // blocked from auto-spawn until Core B2.3b distinguishes explicit clear.
@@ -2134,7 +2272,7 @@ mod tests {
 
     #[test]
     fn sync_pane_resume_state_preserves_history_on_absent_and_null_and_blocks_unsafe_spawn() {
-        use crate::hc::{ResumeTarget, ResumeTargetState};
+        use crate::hc::{RecoveryBlockState, ResumeCauseState, ResumeTarget, ResumeTargetState};
 
         let mut m = Model::default();
         m.add_space("s", "work", "/work", Tab::new("t", "main", "p_agent", "t1"));
@@ -2147,21 +2285,71 @@ mod tests {
             argv: vec!["agy".into(), "--conversation".into(), "conv-1".into()],
             cwd: "/work/agy".into(),
         });
-        assert!(m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), None, false));
+        assert!(m.sync_pane_resume_state(
+            "p_agent",
+            &valid,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            None,
+            false
+        ));
         // Idempotent on repeat.
-        assert!(!m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), None, false));
+        assert!(!m.sync_pane_resume_state(
+            "p_agent",
+            &valid,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            None,
+            false
+        ));
 
         // 2. Absent (older Core / transient status) does NOT erase active authenticated target.
-        assert!(!m.sync_pane_resume_state("p_agent", &ResumeTargetState::Absent, "/work/agy", Some("agy"), None, false));
+        assert!(!m.sync_pane_resume_state(
+            "p_agent",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            None,
+            false
+        ));
         let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"];
         assert_eq!(relaunch["resume_status"], json!("active"));
         assert_eq!(relaunch["argv"], json!(["agy", "--conversation", "conv-1"]));
 
         // 3. Legitimate B1 shell with Absent/Null still gets shell auto-spawn.
-        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", Some("zsh"), None, true));
+        assert!(m.sync_pane_resume_state(
+            "p_shell",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work",
+            Some("zsh"),
+            None,
+            true
+        ));
 
-        // 4. Null (e.g. Core finish before finished) marks target unavailable WITHOUT erasing history.
-        assert!(m.sync_pane_resume_state("p_agent", &ResumeTargetState::Null, "/work/agy", Some("agy"), None, false));
+        // 4. Null (legacy Core without resume_cause) marks target unavailable WITHOUT erasing history.
+        assert!(m.sync_pane_resume_state(
+            "p_agent",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            None,
+            false
+        ));
         let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"];
         assert_eq!(relaunch["resume_status"], json!("unavailable"));
         assert_eq!(relaunch["argv"], json!(["agy", "--conversation", "conv-1"]));
@@ -2176,22 +2364,338 @@ mod tests {
         assert_eq!(panes[1]["auto_spawn"], json!(true));
 
         // 5. Shell -> unknown agent (Absent, no confirmed shell) invalidates shell argv/kind.
-        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", None, None, false));
+        assert!(m.sync_pane_resume_state(
+            "p_shell",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work",
+            None,
+            None,
+            false
+        ));
         let shell_relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_shell"];
         assert!(shell_relaunch.get("argv").is_none());
         assert!(shell_relaunch.get("kind").is_none());
 
         // 6. Legacy argv without resume_target is invalidated on Absent when not a confirmed shell.
         m.update_relaunch("p_shell", "/work", Some(&["claude".into(), "--resume".into(), "old-1".into()]));
-        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", Some("claude"), None, false));
+        assert!(m.sync_pane_resume_state(
+            "p_shell",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work",
+            Some("claude"),
+            None,
+            false
+        ));
         let legacy_relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_shell"];
         assert!(legacy_relaunch.get("argv").is_none());
         assert_eq!(legacy_relaunch["kind"], json!("agent"));
 
         // 7. Historical target preserves original machine when host changes/absent without new Valid target.
-        assert!(m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), Some("alpha"), false));
-        assert!(!m.sync_pane_resume_state("p_agent", &ResumeTargetState::Absent, "/work/agy", Some("agy"), Some("beta"), false));
-        assert!(m.sync_pane_resume_state("p_agent", &ResumeTargetState::Null, "/work/agy", Some("agy"), None, false));
+        assert!(m.sync_pane_resume_state(
+            "p_agent",
+            &valid,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            Some("alpha"),
+            false
+        ));
+        assert!(!m.sync_pane_resume_state(
+            "p_agent",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            Some("beta"),
+            false
+        ));
+        assert!(m.sync_pane_resume_state(
+            "p_agent",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Absent,
+            &RecoveryBlockState::Absent,
+            "/work/agy",
+            Some("agy"),
+            None,
+            false
+        ));
         assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"]["machine"], json!("alpha"));
+    }
+
+    #[test]
+    fn sync_pane_resume_state_handles_b2_3b_causes_blocks_and_two_workspaces() {
+        use crate::hc::{RecoveryBlockState, ResumeCause, ResumeCauseState, ResumeTarget, ResumeTargetState};
+
+        let mut m = Model::default();
+        m.add_space("s1", "proj-a", "/work/a", Tab::new("t1", "main", "pa", "alpha/t1"));
+        m.space_mut("s1").unwrap().machine = Some("alpha".into());
+        m.add_space("s2", "proj-b", "/work/b", Tab::new("t2", "main", "pb", "beta/t2"));
+        m.space_mut("s2").unwrap().machine = Some("beta".into());
+
+        let target_a = ResumeTarget {
+            provider: "commandcode".into(),
+            session_id: "cc-a".into(),
+            argv: vec!["commandcode".into(), "--session".into(), "cc-a".into()],
+            cwd: "/work/a".into(),
+        };
+        let target_b = ResumeTarget {
+            provider: "opencode".into(),
+            session_id: "oc-b".into(),
+            argv: vec!["opencode".into(), "--session".into(), "oc-b".into()],
+            cwd: "/work/b".into(),
+        };
+
+        // set -> lost (with recovery_target + host preservation) -> blocked -> restarted -> clear
+        assert!(m.sync_pane_resume_state(
+            "pa",
+            &ResumeTargetState::Valid(target_a.clone()),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Set),
+            &RecoveryBlockState::Null,
+            "/work/a",
+            Some("commandcode"),
+            Some("alpha"),
+            false
+        ));
+        assert!(m.sync_pane_resume_state(
+            "pa",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Valid(target_a.clone()),
+            &ResumeCauseState::Valid(ResumeCause::Lost),
+            &RecoveryBlockState::Null,
+            "/work/a",
+            Some("commandcode"),
+            Some("other-host"),
+            false
+        ));
+        let relaunch_a = &m.space("s1").unwrap().rest["relaunch"]["panes"]["pa"];
+        assert_eq!(relaunch_a["resume_status"], json!("recovering"));
+        assert_eq!(relaunch_a["machine"], json!("alpha"));
+        assert_eq!(relaunch_a["argv"], json!(["commandcode", "--session", "cc-a"]));
+        let sleep_a = m.recovery_sleep_state("s1", &["pa".into()]).unwrap();
+        assert_eq!(sleep_a["panes"][0]["reason"], json!("recovering"));
+        assert_eq!(sleep_a["panes"][0]["auto_spawn"], json!(false));
+
+        // Blocked on lost preserves identity and exposes visible block reason without auto-spawn.
+        assert!(m.sync_pane_resume_state(
+            "pa",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Valid(target_a.clone()),
+            &ResumeCauseState::Valid(ResumeCause::Lost),
+            &RecoveryBlockState::Blocked("claim_conflict".into()),
+            "/work/a",
+            Some("commandcode"),
+            Some("alpha"),
+            false
+        ));
+        let sleep_blocked = m.recovery_sleep_state("s1", &["pa".into()]).unwrap();
+        assert_eq!(sleep_blocked["panes"][0]["reason"], json!("claim_conflict"));
+        assert_eq!(sleep_blocked["panes"][0]["auto_spawn"], json!(false));
+
+        // Restarted clears block and restores active.
+        assert!(m.sync_pane_resume_state(
+            "pa",
+            &ResumeTargetState::Valid(target_a),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Set),
+            &RecoveryBlockState::Null,
+            "/work/a",
+            Some("commandcode"),
+            Some("alpha"),
+            false
+        ));
+        assert!(m.space("s1").unwrap().rest["relaunch"]["panes"]["pa"].get("recovery_block").is_none());
+        assert_eq!(m.space("s1").unwrap().rest["relaunch"]["panes"]["pa"]["resume_status"], json!("active"));
+
+        // Clear removes historical target and unsafe argv; confirmed shell becomes shell.
+        assert!(m.sync_pane_resume_state(
+            "pa",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Clear),
+            &RecoveryBlockState::Null,
+            "/work/a",
+            Some("zsh"),
+            Some("alpha"),
+            true
+        ));
+        let cleared_a = &m.space("s1").unwrap().rest["relaunch"]["panes"]["pa"];
+        assert!(cleared_a.get("resume_target").is_none());
+        assert_eq!(cleared_a["argv"], json!([]));
+        assert_eq!(cleared_a["kind"], json!("shell"));
+
+        // Expired removes historical target/argv and marks exited (never resurrects).
+        assert!(m.sync_pane_resume_state(
+            "pb",
+            &ResumeTargetState::Valid(target_b),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Set),
+            &RecoveryBlockState::Null,
+            "/work/b",
+            Some("opencode"),
+            Some("beta"),
+            false
+        ));
+        assert!(m.sync_pane_resume_state(
+            "pb",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Expired),
+            &RecoveryBlockState::Null,
+            "/work/b",
+            Some("opencode"),
+            Some("beta"),
+            false
+        ));
+        let expired_b = &m.space("s2").unwrap().rest["relaunch"]["panes"]["pb"];
+        assert!(expired_b.get("resume_target").is_none());
+        assert!(expired_b.get("argv").is_none());
+        assert_eq!(expired_b["resume_status"], json!("exited"));
+        let sleep_b = m.recovery_sleep_state("s2", &["pb".into()]).unwrap();
+        assert_eq!(sleep_b["panes"][0]["reason"], json!("agent_exited"));
+        assert_eq!(sleep_b["panes"][0]["auto_spawn"], json!(false));
+
+        // Disabled / Invalid fail closed.
+        assert!(m.sync_pane_resume_state(
+            "pb",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Disabled),
+            &RecoveryBlockState::Blocked("resume_disabled".into()),
+            "/work/b",
+            Some("opencode"),
+            Some("beta"),
+            false
+        ));
+        assert_eq!(m.space("s2").unwrap().rest["relaunch"]["panes"]["pb"]["resume_status"], json!("blocked"));
+        assert_eq!(m.space("s2").unwrap().rest["relaunch"]["panes"]["pb"]["recovery_block"], json!("resume_disabled"));
+    }
+
+    #[test]
+    fn sync_pane_resume_state_preserves_local_absence_and_rejects_contradictions() {
+        use crate::hc::{RecoveryBlockState, ResumeCause, ResumeCauseState, ResumeTarget, ResumeTargetState};
+
+        let mut m = Model::default();
+        m.add_space("s_local", "local", "/work/local", Tab::new("t1", "main", "pl", "t1"));
+
+        let local_target = ResumeTarget {
+            provider: "opencode".into(),
+            session_id: "oc-local".into(),
+            argv: vec!["opencode".into(), "--session".into(), "oc-local".into()],
+            cwd: "/work/local".into(),
+        };
+        let other_target = ResumeTarget {
+            provider: "commandcode".into(),
+            session_id: "cc-other".into(),
+            argv: vec!["commandcode".into(), "--session".into(), "cc-other".into()],
+            cwd: "/work/local".into(),
+        };
+
+        // Local authenticated target (machine = None -> absent key).
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Valid(local_target.clone()),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Set),
+            &RecoveryBlockState::Null,
+            "/work/local",
+            Some("opencode"),
+            None,
+            false
+        ));
+        assert!(m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"].get("machine").is_none());
+
+        // Lost with peer machine must NOT rebind local history to peer.
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Valid(local_target.clone()),
+            &ResumeCauseState::Valid(ResumeCause::Lost),
+            &RecoveryBlockState::Null,
+            "/work/local",
+            Some("opencode"),
+            Some("peer"),
+            false
+        ));
+        let relaunch = &m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"];
+        assert!(relaunch.get("machine").is_none());
+        assert_eq!(relaunch["resume_status"], json!("recovering"));
+
+        // Lost with mismatched recovery_target (different provider/session) must NOT swap identity.
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Null,
+            &ResumeTargetState::Valid(other_target.clone()),
+            &ResumeCauseState::Valid(ResumeCause::Lost),
+            &RecoveryBlockState::Null,
+            "/work/local",
+            Some("opencode"),
+            None,
+            false
+        ));
+        let relaunch = &m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"];
+        assert_eq!(relaunch["resume_status"], json!("blocked"));
+        assert_eq!(relaunch["recovery_block"], json!("identity_mismatch"));
+        assert_eq!(relaunch["resume_target"]["session_id"], json!("oc-local"));
+
+        // Contradictory Valid target + Disabled cause fails closed without promoting target.
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Valid(other_target.clone()),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Disabled),
+            &RecoveryBlockState::Null,
+            "/work/local",
+            Some("opencode"),
+            None,
+            false
+        ));
+        let relaunch = &m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"];
+        assert_eq!(relaunch["resume_status"], json!("blocked"));
+        assert_eq!(relaunch["recovery_block"], json!("resume_disabled"));
+        assert_eq!(relaunch["resume_target"]["session_id"], json!("oc-local"));
+
+        // Clear/Expired/Finished removes history even when `state` is Absent or contradictory Valid.
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Absent,
+            &ResumeTargetState::Absent,
+            &ResumeCauseState::Valid(ResumeCause::Clear),
+            &RecoveryBlockState::Absent,
+            "/work/local",
+            Some("opencode"),
+            None,
+            false
+        ));
+        let relaunch = &m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"];
+        assert!(relaunch.get("resume_target").is_none());
+        assert!(relaunch.get("argv").is_none());
+
+        assert!(m.sync_pane_resume_state(
+            "pl",
+            &ResumeTargetState::Valid(other_target),
+            &ResumeTargetState::Null,
+            &ResumeCauseState::Valid(ResumeCause::Finished),
+            &RecoveryBlockState::Null,
+            "/work/local",
+            Some("commandcode"),
+            None,
+            false
+        ));
+        let relaunch = &m.space("s_local").unwrap().rest["relaunch"]["panes"]["pl"];
+        assert!(relaunch.get("resume_target").is_none());
+        assert!(relaunch.get("argv").is_none());
+        assert_eq!(relaunch["resume_status"], json!("exited"));
     }
 }
