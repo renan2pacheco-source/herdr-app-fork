@@ -384,8 +384,13 @@ impl Model {
                 obj.insert("app".into(), json!(app));
                 changed = true;
             }
-            if obj.get("kind").and_then(Value::as_str) != Some("agent") {
-                obj.insert("kind".into(), json!("agent"));
+            let target_kind = if Self::is_known_shell_name(app) && !argv.is_some_and(|a| !a.is_empty()) {
+                "shell"
+            } else {
+                "agent"
+            };
+            if obj.get("kind").and_then(Value::as_str) != Some(target_kind) {
+                obj.insert("kind".into(), json!(target_kind));
                 changed = true;
             }
         } else {
@@ -463,7 +468,8 @@ impl Model {
                 let app = relaunch_app.or(agent_app);
                 let kind = info.and_then(|i| i.get("kind")).and_then(Value::as_str);
                 let raw_argv = info.and_then(|i| i.get("argv"));
-                let is_agent = app.is_some()
+                let app_is_shell = app.is_some_and(Self::is_known_shell_name);
+                let is_agent = (app.is_some() && !app_is_shell)
                     || kind == Some("agent")
                     || raw_argv.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
 
@@ -473,7 +479,13 @@ impl Model {
                         false,
                         false,
                         Some("host_mismatch"),
-                        if is_agent { "agent" } else { "shell" },
+                        if is_agent {
+                            "agent"
+                        } else if kind == Some("shell") || app_is_shell {
+                            "shell"
+                        } else {
+                            "unknown"
+                        },
                     )
                 } else if raw_argv.is_some_and(Self::is_proven_resume_argv) {
                     // Proven agent resume command is preserved, but auto-spawn stays
@@ -493,12 +505,14 @@ impl Model {
                     };
                     (Value::Null, false, false, Some(reason), "agent")
                 } else if kind == Some("shell")
-                    || (info.is_none() && self.agents.get(address).is_none())
+                    || app_is_shell
                     || raw_argv.and_then(Value::as_array).is_some_and(|a| a.is_empty())
                 {
                     (json!([]), true, true, None, "shell")
                 } else {
-                    (Value::Null, false, false, Some("missing_recipe"), "unknown")
+                    // Missing relaunch/agent metadata after reboot cannot prove this
+                    // was a shell: keep it manually recoverable without auto-spawning bash.
+                    (Value::Null, true, false, Some("missing_recipe"), "unknown")
                 };
 
                 let name = node.title.clone();
@@ -571,6 +585,19 @@ impl Model {
         }
         space.set_sleep_state(merged);
         true
+    }
+
+    pub fn is_known_shell_name(name: &str) -> bool {
+        let base = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name)
+            .trim_start_matches('-');
+        let base = base.strip_suffix(".exe").unwrap_or(base);
+        matches!(
+            base.to_ascii_lowercase().as_str(),
+            "bash" | "zsh" | "fish" | "sh" | "dash" | "ash" | "nu" | "nushell" | "pwsh" | "powershell" | "cmd"
+        )
     }
 
     /// Accepts only exact, adapter-compatible resume commands with a proven
@@ -1418,8 +1445,49 @@ mod tests {
             .expect("recovery state");
         let pane = &state["panes"][0];
         assert_eq!(pane["cwd"], json!("/work"));
-        assert_eq!(pane["argv"], json!([]));
+        assert_eq!(pane["kind"], json!("unknown"));
+        assert_eq!(pane["argv"], Value::Null);
+        assert_eq!(pane["recoverable"], json!(true));
+        assert_eq!(pane["auto_spawn"], json!(false));
+        assert_eq!(pane["reason"], json!("missing_recipe"));
         assert_eq!(state["state"], json!("sleeping"));
+    }
+
+    #[test]
+    fn known_shell_app_with_empty_argv_stays_shell_and_auto_spawns() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "shell", "p", "t1"));
+        assert!(m.update_relaunch_record("p", "/work", Some(&[]), Some("zsh"), None));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p"];
+        assert_eq!(relaunch["kind"], json!("shell"));
+        assert_eq!(relaunch["app"], json!("zsh"));
+
+        let state = m.recovery_sleep_state("s", &["p".to_owned()]).unwrap();
+        let pane = &state["panes"][0];
+        assert_eq!(pane["kind"], json!("shell"));
+        assert_eq!(pane["argv"], json!([]));
+        assert_eq!(pane["recoverable"], json!(true));
+        assert_eq!(pane["auto_spawn"], json!(true));
+        assert_eq!(pane["reason"], Value::Null);
+    }
+
+    #[test]
+    fn legacy_agent_without_metadata_stays_unknown_without_bash_autospawn() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "claude", "p", "t1"));
+        // Simulate legacy relaunch entry (cwd/tab only, no app/kind/argv) and empty agents cache after reboot.
+        m.space_mut("s").unwrap().rest.insert(
+            "relaunch".into(),
+            json!({ "version": 1, "panes": { "p": { "tab": "t", "cwd": "/work/old" } } }),
+        );
+        let state = m.recovery_sleep_state("s", &["p".to_owned()]).unwrap();
+        let pane = &state["panes"][0];
+        assert_eq!(pane["cwd"], json!("/work/old"));
+        assert_eq!(pane["kind"], json!("unknown"));
+        assert_eq!(pane["argv"], Value::Null);
+        assert_eq!(pane["recoverable"], json!(true));
+        assert_eq!(pane["auto_spawn"], json!(false));
+        assert_eq!(pane["reason"], json!("missing_recipe"));
     }
 
     #[test]
