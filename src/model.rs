@@ -308,6 +308,33 @@ impl Model {
     /// in the unknown document field `rest.relaunch` so it round-trips with no API
     /// change. Returns whether anything changed (caller then persists).
     pub fn update_relaunch(&mut self, pane_id: &str, cwd: &str, argv: Option<&[String]>) -> bool {
+        self.update_relaunch_inner(pane_id, cwd, argv, None, None, false)
+    }
+
+    /// Upserts the saved relaunch info plus provider/host metadata for a pane.
+    /// Always replaces/clears stale `argv`/`app` when the running program changes
+    /// so an old identity is never reopened, and never infers `shell` from a
+    /// missing `app` alone.
+    pub fn update_relaunch_record(
+        &mut self,
+        pane_id: &str,
+        cwd: &str,
+        argv: Option<&[String]>,
+        app: Option<&str>,
+        machine: Option<&str>,
+    ) -> bool {
+        self.update_relaunch_inner(pane_id, cwd, argv, app, machine, true)
+    }
+
+    fn update_relaunch_inner(
+        &mut self,
+        pane_id: &str,
+        cwd: &str,
+        argv: Option<&[String]>,
+        app: Option<&str>,
+        machine: Option<&str>,
+        sync_provider: bool,
+    ) -> bool {
         let Some(space_id) = self.space_of(pane_id).map(|s| s.id.clone()) else { return false };
         let tab_id = self.tab_of(pane_id).map(|t| t.id.clone());
         let Some(space) = self.space_mut(&space_id) else { return false };
@@ -334,19 +361,67 @@ impl Model {
             obj.insert("cwd".into(), json!(cwd));
             changed = true;
         }
-        if let Some(argv) = argv {
-            let value = json!(argv);
-            if obj.get("argv") != Some(&value) {
-                obj.insert("argv".into(), value);
+        match argv {
+            Some(argv) => {
+                let value = json!(argv);
+                if obj.get("argv") != Some(&value) {
+                    obj.insert("argv".into(), value);
+                    changed = true;
+                }
+            }
+            None if sync_provider => {
+                if obj.remove("argv").is_some() {
+                    changed = true;
+                }
+            }
+            None => {}
+        }
+        if !sync_provider {
+            return changed;
+        }
+        if let Some(app) = app.filter(|s| !s.is_empty()) {
+            if obj.get("app").and_then(Value::as_str) != Some(app) {
+                obj.insert("app".into(), json!(app));
                 changed = true;
             }
+            if obj.get("kind").and_then(Value::as_str) != Some("agent") {
+                obj.insert("kind".into(), json!("agent"));
+                changed = true;
+            }
+        } else {
+            if obj.remove("app").is_some() {
+                changed = true;
+            }
+            if argv.is_some_and(|a| !a.is_empty()) {
+                if obj.get("kind").and_then(Value::as_str) != Some("agent") {
+                    obj.insert("kind".into(), json!("agent"));
+                    changed = true;
+                }
+            } else if argv.is_some_and(|a| a.is_empty()) {
+                if obj.get("kind").and_then(Value::as_str) != Some("shell") {
+                    obj.insert("kind".into(), json!("shell"));
+                    changed = true;
+                }
+            } else if obj.remove("kind").is_some() {
+                changed = true;
+            }
+        }
+        if let Some(machine) = machine.filter(|s| !s.is_empty()) {
+            if obj.get("machine").and_then(Value::as_str) != Some(machine) {
+                obj.insert("machine".into(), json!(machine));
+                changed = true;
+            }
+        } else if obj.remove("machine").is_some() {
+            changed = true;
         }
         changed
     }
 
     /// Builds the persisted `sleeping` snapshot for panes the core lost after a
-    /// restart/reboot. Live peers stay untouched; wake respawns only lost panes in
-    /// their saved cwd with saved agent resume argv. Returns None when none qualify.
+    /// restart/reboot. Live peers stay untouched; wake respawns only lost panes
+    /// that have a proven resume recipe (or are legitimate shells) on the same host.
+    /// Agents without a proven session ID keep their pane skeleton with
+    /// `recoverable: false` and never fall back to `[]` (bash).
     pub fn recovery_sleep_state(&self, space_id: &str, lost_panes: &[String]) -> Option<Value> {
         let space = self.space(space_id)?;
         let relaunch = space
@@ -354,6 +429,7 @@ impl Model {
             .get("relaunch")
             .and_then(|r| r.get("panes"))
             .and_then(|p| p.as_object());
+        let space_machine = space.machine.as_deref().filter(|s| !s.is_empty());
         let mut panes = Vec::new();
         for tab in &space.tabs {
             for node in tab.root.terminals() {
@@ -368,20 +444,78 @@ impl Model {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| space.folder.clone());
-                let argv = info
-                    .and_then(|i| i.get("argv"))
-                    .filter(|argv| Self::safe_recovery_argv(argv))
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
+                let terminal_machine = address.split_once('/').map(|(m, _)| m).filter(|s| !s.is_empty());
+                let relaunch_machine = info
+                    .and_then(|i| i.get("machine"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let host_divergent = terminal_machine != space_machine
+                    || relaunch_machine.is_some_and(|m| Some(m) != space_machine);
+                let relaunch_app = info
+                    .and_then(|i| i.get("app"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let agent_app = self
+                    .agents
+                    .get(address)
+                    .and_then(|a| a.app.as_deref())
+                    .filter(|s| !s.is_empty());
+                let app = relaunch_app.or(agent_app);
+                let kind = info.and_then(|i| i.get("kind")).and_then(Value::as_str);
+                let raw_argv = info.and_then(|i| i.get("argv"));
+                let is_agent = app.is_some()
+                    || kind == Some("agent")
+                    || raw_argv.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+
+                let (argv, recoverable, auto_spawn, reason, resolved_kind) = if host_divergent {
+                    (
+                        Value::Null,
+                        false,
+                        false,
+                        Some("host_mismatch"),
+                        if is_agent { "agent" } else { "shell" },
+                    )
+                } else if raw_argv.is_some_and(Self::is_proven_resume_argv) {
+                    // Proven agent resume command is preserved, but auto-spawn stays
+                    // gated until Phase B2 wires Core claim/idempotency.
+                    (
+                        raw_argv.cloned().unwrap_or(Value::Null),
+                        true,
+                        false,
+                        Some("requires_claim_b2"),
+                        "agent",
+                    )
+                } else if is_agent {
+                    let reason = if raw_argv.and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+                        "unsafe_recovery_argv"
+                    } else {
+                        "missing_recipe"
+                    };
+                    (Value::Null, false, false, Some(reason), "agent")
+                } else if kind == Some("shell")
+                    || (info.is_none() && self.agents.get(address).is_none())
+                    || raw_argv.and_then(Value::as_array).is_some_and(|a| a.is_empty())
+                {
+                    (json!([]), true, true, None, "shell")
+                } else {
+                    (Value::Null, false, false, Some("missing_recipe"), "unknown")
+                };
+
                 let name = node.title.clone();
                 panes.push(json!({
                     "space": space.id,
                     "tab": tab.id,
                     "pane": pane_id,
                     "terminal": address,
+                    "machine": space.machine,
                     "cwd": cwd,
                     "name": name,
-                    "argv": argv
+                    "kind": resolved_kind,
+                    "app": app,
+                    "argv": argv,
+                    "recoverable": recoverable,
+                    "auto_spawn": auto_spawn,
+                    "reason": reason
                 }));
             }
         }
@@ -400,19 +534,86 @@ impl Model {
         }))
     }
 
-    /// Reject Codex's ambiguous `resume --last` persisted by older versions.
-    /// A pane may resume only from a concrete session ID; other agents retain
-    /// their existing argv behavior.
-    fn safe_recovery_argv(argv: &Value) -> bool {
-        let Some(args) = argv.as_array() else { return false };
-        if args.first().and_then(Value::as_str) != Some("codex") {
+    /// Merges newly discovered lost panes into an existing v1 sleep state, or
+    /// sets a fresh recovery sleep state when none exists. Prevents subsequent
+    /// `checked_closed` passes from pruning newly missing panes in an already
+    /// sleeping/waking workspace.
+    pub fn merge_recovery_sleep_state(&mut self, space_id: &str, lost_panes: &[String]) -> bool {
+        let Some(next) = self.recovery_sleep_state(space_id, lost_panes) else {
+            return false;
+        };
+        let Some(space) = self.space_mut(space_id) else {
+            return false;
+        };
+        let Some(existing) = space.sleep_state().cloned() else {
+            space.set_sleep_state(next);
             return true;
+        };
+        if existing.get("version").and_then(Value::as_i64) != Some(1)
+            || !matches!(
+                existing.get("state").and_then(Value::as_str),
+                Some("stopping" | "sleeping" | "waking")
+            )
+        {
+            return false;
         }
-        args.len() == 3
-            && args[1].as_str() == Some("resume")
-            && args[2]
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && !id.starts_with('-'))
+        let mut merged = existing;
+        let Some(existing_panes) = merged.get_mut("panes").and_then(Value::as_array_mut) else {
+            space.set_sleep_state(next);
+            return true;
+        };
+        let new_panes = next["panes"].as_array().into_iter().flatten();
+        for pane in new_panes {
+            let Some(id) = pane.get("pane").and_then(Value::as_str) else { continue };
+            if !existing_panes.iter().any(|p| p.get("pane").and_then(Value::as_str) == Some(id)) {
+                existing_panes.push(pane.clone());
+            }
+        }
+        space.set_sleep_state(merged);
+        true
+    }
+
+    /// Accepts only exact, adapter-compatible resume commands with a proven
+    /// session/conversation ID (never `--continue`, `--last`, or prompt replay).
+    pub fn is_proven_resume_argv(argv: &Value) -> bool {
+        let Some(args) = argv.as_array() else { return false };
+        if args.len() != 3 {
+            return false;
+        }
+        let (Some(bin), Some(flag), Some(id)) = (
+            args[0].as_str(),
+            args[1].as_str(),
+            args[2].as_str(),
+        ) else {
+            return false;
+        };
+        if id.is_empty() || id.starts_with('-') {
+            return false;
+        }
+        matches!(
+            (bin, flag),
+            ("claude", "--resume")
+                | ("codex", "resume")
+                | ("agy", "--conversation")
+                | ("opencode", "--session")
+                | ("commandcode", "--session")
+        )
+    }
+
+    /// Builds a proven resume argv when both a compatible adapter and a valid
+    /// session/conversation ID are known.
+    pub fn recovery_argv_for_session(app: &str, session_id: &str) -> Option<Vec<String>> {
+        if session_id.is_empty() || session_id.starts_with('-') {
+            return None;
+        }
+        match app.to_lowercase().as_str() {
+            "claude" | "claude-code" => Some(vec!["claude".into(), "--resume".into(), session_id.into()]),
+            "codex" => Some(vec!["codex".into(), "resume".into(), session_id.into()]),
+            "agy" | "antigravity" => Some(vec!["agy".into(), "--conversation".into(), session_id.into()]),
+            "opencode" => Some(vec!["opencode".into(), "--session".into(), session_id.into()]),
+            "commandcode" | "command-code" => Some(vec!["commandcode".into(), "--session".into(), session_id.into()]),
+            _ => None,
+        }
     }
 
     /// The tab holding a node (pane, container).
@@ -956,18 +1157,22 @@ mod tests {
         // Unknown pane: nothing stored.
         assert!(!m.update_relaunch("nope", "/x", None));
 
-        // First sighting stores tab, cwd and the agent resume argv.
-        let argv = vec!["claude".to_string(), "--continue".to_string()];
+        // First sighting stores tab, cwd and a proven agent resume argv.
+        let argv = vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "sess-claude-1".to_string(),
+        ];
         assert!(m.update_relaunch("p", "/work/sub", Some(&argv)));
         let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p"];
         assert_eq!(relaunch["tab"], json!("t"));
         assert_eq!(relaunch["cwd"], json!("/work/sub"));
-        assert_eq!(relaunch["argv"], json!(["claude", "--continue"]));
+        assert_eq!(relaunch["argv"], json!(["claude", "--resume", "sess-claude-1"]));
 
         // A later update without argv keeps the saved resume command and, as nothing
         // changed, reports no update.
         assert!(!m.update_relaunch("p", "/work/sub", None));
-        assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["p"]["argv"], json!(["claude", "--continue"]));
+        assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["p"]["argv"], json!(["claude", "--resume", "sess-claude-1"]));
         // Same data again: no change.
         assert!(!m.update_relaunch("p", "/work/sub", Some(&argv)));
 
@@ -983,7 +1188,10 @@ mod tests {
         assert_eq!(panes[0]["pane"], json!("p"));
         assert_eq!(panes[0]["tab"], json!("t"));
         assert_eq!(panes[0]["cwd"], json!("/work/sub"));
-        assert_eq!(panes[0]["argv"], json!(["claude", "--continue"]));
+        assert_eq!(panes[0]["argv"], json!(["claude", "--resume", "sess-claude-1"]));
+        assert_eq!(panes[0]["recoverable"], json!(true));
+        assert_eq!(panes[0]["auto_spawn"], json!(false));
+        assert_eq!(panes[0]["reason"], json!("requires_claim_b2"));
 
         // Marking the space with it makes the pane sleep-managed (no prune) and sleeping.
         m.space_mut("s").unwrap().set_sleep_state(state);
@@ -1004,7 +1212,11 @@ mod tests {
         let state = m.recovery_sleep_state("s", &["p".into()]).unwrap();
         assert_eq!(state["panes"][0]["pane"], json!("p"));
         assert_eq!(state["panes"][0]["tab"], json!("t"));
-        assert_eq!(state["panes"][0]["argv"], json!([]));
+        // Unsafe agent argv must NEVER fall back to [] (bash).
+        assert_eq!(state["panes"][0]["argv"], Value::Null);
+        assert_eq!(state["panes"][0]["recoverable"], json!(false));
+        assert_eq!(state["panes"][0]["auto_spawn"], json!(false));
+        assert_eq!(state["panes"][0]["reason"], json!("unsafe_recovery_argv"));
         assert_eq!(state["panes"].as_array().unwrap().len(), 1);
         assert_eq!(m.tab("bt").unwrap().root.panes()[0].id, "bp");
         assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["bp"]["argv"], json!([]));
@@ -1015,6 +1227,186 @@ mod tests {
         ])));
         let state = m.recovery_sleep_state("s", &["p".into()]).unwrap();
         assert_eq!(state["panes"][0]["argv"], json!(["codex", "resume", "session-123"]));
+        assert_eq!(state["panes"][0]["recoverable"], json!(true));
+        assert_eq!(state["panes"][0]["auto_spawn"], json!(false));
+        assert_eq!(state["panes"][0]["reason"], json!("requires_claim_b2"));
+    }
+
+    #[test]
+    fn update_relaunch_record_invalidates_stale_argv_and_does_not_infer_shell_when_app_missing() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "task", "p", "t1"));
+        assert!(m.update_relaunch_record(
+            "p",
+            "/work",
+            Some(&["claude".into(), "--resume".into(), "old-id".into()]),
+            Some("claude"),
+            None,
+        ));
+        // Switching to another agent without a proven recipe must clear the old argv.
+        assert!(m.update_relaunch_record("p", "/work", None, Some("agy"), None));
+        assert!(m.space("s").unwrap().rest["relaunch"]["panes"]["p"].get("argv").is_none());
+
+        // Clearing app without an explicit shell argv must clear kind/argv and not infer shell.
+        assert!(m.update_relaunch_record("p", "/work", None, None, None));
+        let state = m.recovery_sleep_state("s", &["p".into()]).unwrap();
+        assert_eq!(state["panes"][0]["kind"], json!("unknown"));
+        assert_eq!(state["panes"][0]["argv"], Value::Null);
+        assert_eq!(state["panes"][0]["auto_spawn"], json!(false));
+        assert_eq!(state["panes"][0]["reason"], json!("missing_recipe"));
+    }
+
+    #[test]
+    fn proven_resume_argv_accepts_only_compatible_adapters_with_session_id() {
+        for valid in [
+            json!(["agy", "--conversation", "conv-1"]),
+            json!(["opencode", "--session", "oc-1"]),
+            json!(["commandcode", "--session", "cc-1"]),
+            json!(["claude", "--resume", "cl-1"]),
+            json!(["codex", "resume", "cx-1"]),
+        ] {
+            assert!(Model::is_proven_resume_argv(&valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            json!([]),
+            json!(["claude", "--continue"]),
+            json!(["opencode", "--continue"]),
+            json!(["commandcode", "--continue"]),
+            json!(["codex", "resume", "--last"]),
+            json!(["claude", "fix the bug"]),
+            json!(["agy", "hello"]),
+            json!(["claude", "--resume", "cl-1", "extra prompt"]),
+            json!(["agy", "--conversation", ""]),
+            json!(["claude", "--resume", "--last"]),
+            json!(["bash", "--session", "1"]),
+        ] {
+            assert!(!Model::is_proven_resume_argv(&invalid), "expected invalid: {invalid}");
+        }
+        assert_eq!(
+            Model::recovery_argv_for_session("antigravity", "c-1"),
+            Some(vec!["agy".into(), "--conversation".into(), "c-1".into()])
+        );
+        assert_eq!(
+            Model::recovery_argv_for_session("claude-code", "cl-1"),
+            Some(vec!["claude".into(), "--resume".into(), "cl-1".into()])
+        );
+        assert_eq!(
+            Model::recovery_argv_for_session("opencode", "oc-1"),
+            Some(vec!["opencode".into(), "--session".into(), "oc-1".into()])
+        );
+        assert_eq!(
+            Model::recovery_argv_for_session("command-code", "cc-1"),
+            Some(vec!["commandcode".into(), "--session".into(), "cc-1".into()])
+        );
+        assert_eq!(Model::recovery_argv_for_session("bash", "1"), None);
+        assert_eq!(Model::recovery_argv_for_session("claude", "--last"), None);
+    }
+
+    #[test]
+    fn agent_without_recipe_never_falls_back_to_bash_and_shell_stays_recoverable() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t1", "agent", "pa", "ta"));
+        m.add_tab("s", Tab::new("t2", "shell", "ps", "ts"));
+        assert!(m.update_relaunch_record("pa", "/work/a", None, Some("agy"), None));
+        assert!(m.update_relaunch_record("ps", "/work/s", Some(&[]), None, None));
+
+        let state = m.recovery_sleep_state("s", &["pa".into(), "ps".into()]).unwrap();
+        let panes = state["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0]["pane"], json!("pa"));
+        assert_eq!(panes[0]["kind"], json!("agent"));
+        assert_eq!(panes[0]["app"], json!("agy"));
+        assert_eq!(panes[0]["argv"], Value::Null);
+        assert_eq!(panes[0]["recoverable"], json!(false));
+        assert_eq!(panes[0]["auto_spawn"], json!(false));
+        assert_eq!(panes[0]["reason"], json!("missing_recipe"));
+
+        assert_eq!(panes[1]["pane"], json!("ps"));
+        assert_eq!(panes[1]["kind"], json!("shell"));
+        assert_eq!(panes[1]["argv"], json!([]));
+        assert_eq!(panes[1]["recoverable"], json!(true));
+        assert_eq!(panes[1]["auto_spawn"], json!(true));
+        assert_eq!(panes[1]["reason"], Value::Null);
+    }
+
+    #[test]
+    fn recovery_rejects_divergent_host_and_preserves_identity() {
+        let mut m = Model::default();
+        let mut tab = Tab::new("t1", "remote", "p1", "other/t1");
+        tab.focus("p1");
+        m.add_space("vps:s1", "work", "/work", tab);
+        m.space_mut("vps:s1").unwrap().machine = Some("vps".into());
+        assert!(m.update_relaunch_record(
+            "p1",
+            "/work",
+            Some(&["claude".into(), "--resume".into(), "cl-1".into()]),
+            Some("claude"),
+            Some("other"),
+        ));
+
+        let state = m.recovery_sleep_state("vps:s1", &["p1".into()]).unwrap();
+        let pane = &state["panes"][0];
+        assert_eq!(pane["pane"], json!("p1"));
+        assert_eq!(pane["tab"], json!("t1"));
+        assert_eq!(pane["argv"], Value::Null);
+        assert_eq!(pane["recoverable"], json!(false));
+        assert_eq!(pane["auto_spawn"], json!(false));
+        assert_eq!(pane["reason"], json!("host_mismatch"));
+    }
+
+    #[test]
+    fn merge_recovery_sleep_state_preserves_existing_and_adds_new_lost_panes() {
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t1", "first", "p1", "term1"));
+        m.add_tab("s", Tab::new("t2", "second", "p2", "term2"));
+        assert!(m.merge_recovery_sleep_state("s", &["p1".into()]));
+        assert!(m.merge_recovery_sleep_state("s", &["p1".into(), "p2".into()]));
+        let panes = m.space("s").unwrap().sleep_state().unwrap()["panes"].as_array().unwrap();
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0]["pane"], json!("p1"));
+        assert_eq!(panes[1]["pane"], json!("p2"));
+    }
+
+    #[test]
+    fn two_projects_preserve_independent_identities_layouts_and_live_peers() {
+        let mut m = Model::default();
+        m.add_space("s1", "proj-a", "/a", Tab::new("t1", "main", "p1", "ta1"));
+        m.split("p1", Axis::Row, "p2", "ta2");
+        m.focus_pane("p2");
+        m.add_space("s2", "proj-b", "/b", Tab::new("t2", "main", "p3", "tb1"));
+        assert!(m.update_relaunch_record(
+            "p1",
+            "/a",
+            Some(&["opencode".into(), "--session".into(), "oc-a".into()]),
+            Some("opencode"),
+            None,
+        ));
+        assert!(m.update_relaunch_record(
+            "p3",
+            "/b",
+            Some(&["commandcode".into(), "--session".into(), "cc-b".into()]),
+            Some("commandcode"),
+            None,
+        ));
+
+        assert!(m.merge_recovery_sleep_state("s1", &["p1".into()]));
+        assert!(m.merge_recovery_sleep_state("s2", &["p3".into()]));
+
+        // Live peer p2 and split/focus in proj-a remain intact.
+        assert_eq!(m.tab("t1").unwrap().root.panes().len(), 2);
+        assert_eq!(m.tab("t1").unwrap().focused_pane().as_deref(), Some("p2"));
+        assert_eq!(
+            m.space("s1").unwrap().sleep_state().unwrap()["panes"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            m.space("s1").unwrap().sleep_state().unwrap()["panes"][0]["argv"],
+            json!(["opencode", "--session", "oc-a"])
+        );
+        assert_eq!(
+            m.space("s2").unwrap().sleep_state().unwrap()["panes"][0]["argv"],
+            json!(["commandcode", "--session", "cc-b"])
+        );
     }
 
     #[test]

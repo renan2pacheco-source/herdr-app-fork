@@ -1077,6 +1077,8 @@ impl AppWindow {
         self.core_reconnecting = false;
         self.core_reconnect_failures = 0;
         self.core_last_error = None;
+        self.checking_closed = false;
+        self.seen_live.clear();
         self.ui_generation = self.ui_generation.saturating_add(1);
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
@@ -2599,7 +2601,11 @@ impl AppWindow {
                     _ => format!("{name} is {state}"),
                 }));
                 let slot = self.documents.entry(name.to_owned()).or_default();
+                let was_connected = slot.connected;
                 slot.connection(state == "connected", machine["since_ms"].as_u64(), reason);
+                if !was_connected && slot.connected {
+                    self.seen_live.retain(|addr| addr.split_once('/').map(|(m, _)| m) != Some(name));
+                }
                 slot.legacy_child_lifetime = crate::hc::legacy_child_lifetime(&machine["version"]);
             }
             if self.model.spaces.iter().any(|s| s.machine.as_deref().is_some_and(|m| !states.contains_key(m))) {
@@ -2938,8 +2944,9 @@ impl AppWindow {
                 if let Some(pane) = self.model.pane_of(addr.as_str()) {
                     let app = rec.pointer("/program/key").and_then(Value::as_str)
                         .or_else(|| rec.pointer("/report/app").and_then(Value::as_str));
-                    let argv = resume_space_agent(app);
-                    if self.model.update_relaunch(&pane, &cwd, argv.as_deref()) {
+                    let argv = proven_relaunch_argv(rec, app);
+                    let machine = addr.split_once('/').map(|(m, _)| m);
+                    if self.model.update_relaunch_record(&pane, &cwd, argv.as_deref(), app, machine) {
                         moved = true;
                     }
                 }
@@ -3246,10 +3253,15 @@ impl AppWindow {
             .collect();
         let mut lost_by_space = HashMap::<String, Vec<String>>::new();
         for (pane, addr, result) in &checked {
+            let already_in_sleep_panes = self.model.space_of(pane).and_then(|s| s.sleep_state()).is_some_and(|s| {
+                s.get("panes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|panes| panes.iter().any(|p| p.get("pane").and_then(Value::as_str) == Some(pane.as_str())))
+            });
             if self.chrome.find(pane).and_then(Node::terminal) == Some(addr.as_str())
                 || self.model.address_of(pane).as_deref() != Some(addr.as_str())
-                || sleep_managed_before.contains(pane)
-                || self.seen_live.contains(addr)
+                || (sleep_managed_before.contains(pane) && already_in_sleep_panes)
+                || self.closing_terminals.contains_key(addr)
             {
                 continue;
             }
@@ -3299,17 +3311,12 @@ impl AppWindow {
         if changed { self.sync(window, cx); }
     }
 
-    /// Recover panes unknown to the current core (`not_found`) and never seen live
-    /// this session. Persist only those panes as `sleeping`, so `space.wake` leaves
-    /// live peers untouched. Returns false when there is nothing to recover.
+    /// Recover panes unknown to the current core (`not_found`) without deleting
+    /// their workspace/tab/pane skeleton. Merges into an existing v1 sleep state so
+    /// additional lost panes discovered later are preserved alongside live peers.
     fn recover_lost_after_restart(&mut self, space_id: &str, lost_panes: &[String], window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.model.space(&space_id).and_then(|s| s.sleep_state()).is_some() {
+        if !self.model.merge_recovery_sleep_state(space_id, lost_panes) {
             return false;
-        }
-        let Some(state) = self.model.recovery_sleep_state(space_id, lost_panes) else { return false; };
-        {
-            let Some(space) = self.model.space_mut(space_id) else { return false; };
-            space.set_sleep_state(state);
         }
         self.save();
         self.publish(cx);
@@ -3475,11 +3482,25 @@ impl AppWindow {
                     let record = self.live.get(address);
                     let program = self.program(address);
                     let key = program["key"].as_str().or_else(|| record.and_then(|r| r.pointer("/report/app").and_then(Value::as_str)));
-                    let argv = resume_space_agent(key).map(|argv| json!(argv));
+                    let rec_argv = record.and_then(|r| proven_relaunch_argv(r, key));
+                    let (kind, argv, recoverable, auto_spawn, reason) = match rec_argv {
+                        Some(a) if a.is_empty() => ("shell", json!([]), true, true, Value::Null),
+                        Some(a) => ("agent", json!(a), true, false, json!("requires_claim_b2")),
+                        None => (
+                            if key.is_some() { "agent" } else { "unknown" },
+                            Value::Null,
+                            false,
+                            false,
+                            json!("missing_recipe"),
+                        ),
+                    };
                     Some(json!({
                         "space": space.id, "tab": tab.id, "pane": node.id,
-                        "terminal": address, "cwd": self.cwds.get(address).cloned().unwrap_or_else(|| space.folder.clone()),
-                        "name": node.title, "argv": argv
+                        "terminal": address, "machine": space.machine,
+                        "cwd": self.cwds.get(address).cloned().unwrap_or_else(|| space.folder.clone()),
+                        "name": node.title, "kind": kind, "app": key,
+                        "argv": argv, "recoverable": recoverable,
+                        "auto_spawn": auto_spawn, "reason": reason
                     }))
                 })
             }).collect()
@@ -3755,6 +3776,12 @@ impl AppWindow {
                 for pane in &panes {
                     let pane_id = pane["pane"].as_str().unwrap_or_default().to_owned();
                     if pane_id.is_empty() || restored_now.iter().any(|restored| restored == &pane_id) { continue; }
+                    if let Some(reason) = blocked_recovery_reason(pane, machine.as_deref(), state.get("recovered") == Some(&json!(true))) {
+                        let message = format!("Cannot auto-resume pane {pane_id}: {reason}");
+                        failure = Some(message.clone());
+                        let _ = this.update_in(cx, |this, window, cx| this.command_error("space.wake", &message, window, cx));
+                        continue;
+                    }
                     let tab_id = pane["tab"].as_str().unwrap_or_default().to_owned();
                     let cwd = pane["cwd"].as_str().map(str::to_owned).filter(|cwd| !cwd.is_empty()).unwrap_or_else(|| folder.clone());
                     let argv: Vec<String> = pane["argv"].as_array().into_iter().flatten()
@@ -7138,6 +7165,117 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
     rec.get("foreground").and_then(|f| f.get("argv")).filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).or_else(|| rec.get("argv"))
 }
 
+fn is_known_shell_name(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('-');
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "bash" | "zsh" | "fish" | "sh" | "dash" | "ash" | "nu" | "nushell" | "pwsh" | "powershell" | "cmd"
+    )
+}
+
+/// Extracts only a proven resume command for `relaunch` persistence:
+/// 1) a proven `session_id` paired with a compatible adapter, or
+/// 2) an already-proven resume argv in `running_argv`, or
+/// 3) `Some(vec![])` ONLY when a known shell is confirmed (never inferred from missing `app`).
+/// Never synthesizes `--continue` or `--last`, and never replays prompts.
+fn proven_relaunch_argv(rec: &Value, app: Option<&str>) -> Option<Vec<String>> {
+    let session_id = rec
+        .get("report")
+        .and_then(|r| r.get("session_id"))
+        .or_else(|| rec.get("status").and_then(|s| s.get("session_id")))
+        .or_else(|| rec.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(app), Some(id)) = (app, session_id)
+        && let Some(argv) = crate::model::Model::recovery_argv_for_session(app, id)
+    {
+        return Some(argv);
+    }
+    if let Some(argv) = rec.as_object().and_then(running_argv)
+        && crate::model::Model::is_proven_resume_argv(argv)
+    {
+        return argv
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    }
+    let has_report_app = rec
+        .get("report")
+        .and_then(|r| r.get("app"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_report_app {
+        let shell_by_app = app.is_some_and(is_known_shell_name);
+        let shell_by_argv = rec
+            .as_object()
+            .and_then(running_argv)
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .is_some_and(is_known_shell_name);
+        if shell_by_app || (app.is_none() && shell_by_argv) {
+            return Some(Vec::new());
+        }
+    }
+    None
+}
+
+/// Returns a human-readable block reason when a sleeping pane must NOT be
+/// auto-spawned on wake. Validates host using both snapshot `machine` and
+/// `terminal` prefix (for legacy/sleep_space snapshots), fails closed on any
+/// mismatch, and blocks all agent auto-spawn until Phase B2 wires Core claim.
+fn blocked_recovery_reason<'a>(pane: &'a Value, space_machine: Option<&str>, recovered: bool) -> Option<&'a str> {
+    if pane.get("recoverable").and_then(Value::as_bool) == Some(false)
+        || pane.get("auto_spawn").and_then(Value::as_bool) == Some(false)
+    {
+        return Some(pane.get("reason").and_then(Value::as_str).unwrap_or("missing_recipe"));
+    }
+    let expected_machine = space_machine.filter(|s| !s.is_empty());
+    let pane_machine = pane.get("machine").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if pane_machine.is_some() && pane_machine != expected_machine {
+        return Some("host_mismatch");
+    }
+    let terminal = pane.get("terminal").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if let Some(addr) = terminal {
+        let terminal_machine = addr.split_once('/').map(|(m, _)| m).filter(|s| !s.is_empty());
+        if terminal_machine != expected_machine {
+            return Some("host_mismatch");
+        }
+    } else if pane_machine.is_none() && expected_machine.is_some() {
+        return Some("host_mismatch");
+    }
+    let argv = pane.get("argv");
+    if argv.is_some_and(Value::is_null) {
+        return Some(pane.get("reason").and_then(Value::as_str).unwrap_or("missing_recipe"));
+    }
+    let has_agent_app = pane
+        .get("app")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && !is_known_shell_name(s));
+    let is_agent = pane.get("kind").and_then(Value::as_str) == Some("agent")
+        || has_agent_app
+        || argv.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    if is_agent {
+        let args = argv.and_then(Value::as_array);
+        if args.is_some_and(|a| !a.is_empty()) {
+            if !argv.is_some_and(crate::model::Model::is_proven_resume_argv) {
+                return Some("unsafe_recovery_argv");
+            }
+            return Some("requires_claim_b2");
+        }
+        return Some("missing_recipe");
+    }
+    if recovered && pane.get("kind").and_then(Value::as_str) != Some("shell") {
+        return Some("missing_recipe");
+    }
+    None
+}
+
 fn resume_space_agent(key: Option<&str>) -> Option<Vec<String>> {
     match key? {
         "claude" | "claude-code" => Some(vec!["claude".into(), "--continue".into()]),
@@ -7527,6 +7665,132 @@ mod tests {
             assert_eq!(super::resume_space_agent(Some("codex")), None);
             assert_eq!(super::resume_space_agent(None), None);
         }
+
+    #[test]
+    fn proven_relaunch_argv_never_synthesizes_continue_or_replays_prompts() {
+        use serde_json::json;
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({"argv": ["bash"]}), None),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({"argv": ["zsh"]}), Some("zsh")),
+            Some(Vec::new())
+        );
+        // Unknown process with missing app must NOT be inferred as shell.
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({}), None),
+            None
+        );
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({"argv": ["python3", "worker.py"]}), None),
+            None
+        );
+        // Agent without session_id and without proven resume argv -> None (no --continue!).
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({"argv": ["claude", "fix bug"]}), Some("claude")),
+            None
+        );
+        assert_eq!(
+            super::proven_relaunch_argv(&json!({"argv": ["agy"]}), Some("agy")),
+            None
+        );
+        // Agent with proven session_id from report/status -> exact adapter resume argv.
+        assert_eq!(
+            super::proven_relaunch_argv(
+                &json!({"report": {"app": "agy", "session_id": "conv-42"}}),
+                Some("agy")
+            ),
+            Some(vec!["agy".into(), "--conversation".into(), "conv-42".into()])
+        );
+        assert_eq!(
+            super::proven_relaunch_argv(
+                &json!({"status": {"session_id": "oc-7"}}),
+                Some("opencode")
+            ),
+            Some(vec!["opencode".into(), "--session".into(), "oc-7".into()])
+        );
+        // Already-proven resume argv in running_argv -> preserved.
+        assert_eq!(
+            super::proven_relaunch_argv(
+                &json!({"foreground": {"argv": ["commandcode", "--session", "cc-9"]}}),
+                Some("commandcode")
+            ),
+            Some(vec!["commandcode".into(), "--session".into(), "cc-9".into()])
+        );
+    }
+
+    #[test]
+    fn blocked_recovery_reason_blocks_missing_recipe_unsafe_argv_and_host_mismatch() {
+        use serde_json::json;
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "recoverable": false, "auto_spawn": false, "reason": "missing_recipe", "argv": null}),
+                None,
+                true
+            ),
+            Some("missing_recipe")
+        );
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "machine": "other", "terminal": "other/t1", "argv": ["claude", "--resume", "id-1"]}),
+                Some("vps"),
+                true
+            ),
+            Some("host_mismatch")
+        );
+        // Legacy/sleep_space remote shell snapshot without `machine` field migrates via `terminal` prefix.
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "terminal": "vps/t1", "kind": "shell", "argv": []}),
+                Some("vps"),
+                false
+            ),
+            None
+        );
+        // Remote mismatch in `terminal` prefix fails closed even when `machine` is absent.
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "terminal": "other/t1", "kind": "shell", "argv": []}),
+                Some("vps"),
+                false
+            ),
+            Some("host_mismatch")
+        );
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "kind": "agent", "argv": ["claude", "--continue"]}),
+                None,
+                true
+            ),
+            Some("unsafe_recovery_argv")
+        );
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "kind": "agent", "argv": []}),
+                None,
+                true
+            ),
+            Some("missing_recipe")
+        );
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "kind": "shell", "argv": [], "recoverable": true, "auto_spawn": true}),
+                None,
+                true
+            ),
+            None
+        );
+        // Agents stay blocked from auto-spawn until Phase B2 wires Core claim.
+        assert_eq!(
+            super::blocked_recovery_reason(
+                &json!({"pane": "p1", "kind": "agent", "argv": ["claude", "--resume", "id-1"], "recoverable": true}),
+                None,
+                true
+            ),
+            Some("requires_claim_b2")
+        );
+    }
     #[test]
     fn zoom_shares_expand_only_the_target_and_preserve_total_weight() {
         let weights = [1.0, 2.0, 3.0];
@@ -9383,6 +9647,92 @@ export default class TestSettings extends Settings {
     #[test]
     fn a_new_vm_loads_the_open_popup_again() {
         in_own_process("new_vm_keeps_popup");
+    }
+
+    #[test]
+    fn checked_closed_recovers_lost_panes_and_preserves_explicit_close() {
+        in_own_process("recovery_checked_closed");
+    }
+
+    #[gpui::test]
+    fn recovery_checked_closed(cx: &mut gpui::TestAppContext) {
+        if !running_alone("recovery_checked_closed") {
+            return;
+        }
+        use serde_json::json;
+        let (view, cx) = open_heavy(cx, 1);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let not_found = || Err(crate::hc::RpcError(json!({"data": {"kind": "not_found"}})).into());
+            // Two projects: proj-a has split (p1 lost, p2 live) and focus on p2;
+            // proj-b has p3 (agent without recipe).
+            this.model.spaces.clear();
+            this.model.add_space("s1", "proj-a", "/a", crate::model::Tab::new("t1", "main", "p1", "ta1"));
+            this.model.split("p1", crate::layout::Axis::Row, "p2", "ta2");
+            this.model.focus_pane("p2");
+            this.model.add_space("s2", "proj-b", "/b", crate::model::Tab::new("t2", "agent", "p3", "tb1"));
+            this.model.update_relaunch_record(
+                "p1",
+                "/a",
+                Some(&["claude".into(), "--resume".into(), "cl-1".into()]),
+                Some("claude"),
+                None,
+            );
+            this.model.update_relaunch_record("p3", "/b", None, Some("agy"), None);
+
+            // Simulate seen_live before core restart, then reconnect + runtime loss.
+            this.seen_live.insert("ta1".into());
+            this.seen_live.insert("tb1".into());
+            let core = this.core.clone();
+            this.reconnected(core, cx);
+            assert!(this.seen_live.is_empty(), "reconnected clears stale seen_live");
+
+            let generation = this.core_generation;
+            this.checking_closed = true;
+            this.checked_closed(
+                generation,
+                vec![
+                    ("p1".into(), "ta1".into(), not_found()),
+                    ("p3".into(), "tb1".into(), not_found()),
+                ],
+                window,
+                cx,
+            );
+            assert!(!this.checking_closed);
+            // Both panes/workspaces stay intact; live peer p2 and focus stay untouched.
+            assert!(this.model.pane_of("ta1").is_some(), "p1 preserved");
+            assert!(this.model.pane_of("ta2").is_some(), "live peer p2 preserved");
+            assert_eq!(this.model.tab("t1").unwrap().focused_pane().as_deref(), Some("p2"));
+            assert!(this.model.pane_of("tb1").is_some(), "p3 without recipe preserved");
+            assert_eq!(
+                this.model.space("s2").unwrap().sleep_state().unwrap()["panes"][0]["reason"],
+                json!("missing_recipe")
+            );
+            assert!(
+                this.model.space("s2").unwrap().sleep_state().unwrap()["panes"][0]["argv"].is_null()
+            );
+
+            // A second lost pane discovered on retry in s1 merges without pruning.
+            this.model.add_tab("s1", crate::model::Tab::new("t1b", "extra", "p1b", "ta1b"));
+            this.checking_closed = true;
+            this.checked_closed(generation, vec![("p1b".into(), "ta1b".into(), not_found())], window, cx);
+            assert!(this.model.pane_of("ta1b").is_some(), "newly lost pane merged into sleep state");
+            assert_eq!(
+                this.model.space("s1").unwrap().sleep_state().unwrap()["panes"].as_array().unwrap().len(),
+                2
+            );
+
+            // Explicit exit/close on a non-sleeping space still removes the pane normally.
+            this.model.add_space("s3", "shell", "/c", crate::model::Tab::new("t3", "sh", "p4", "tc1"));
+            this.checking_closed = true;
+            this.checked_closed(
+                generation,
+                vec![("p4".into(), "tc1".into(), Ok(json!({"state": "finished", "reason": "exited"})))],
+                window,
+                cx,
+            );
+            assert!(this.model.pane_of("tc1").is_none(), "explicit exit removes pane");
+            assert!(this.model.space("s3").is_none(), "empty space removed on explicit exit");
+        }));
     }
 
     /// A popup's copy loads when it opens, not with the layout's. When the
