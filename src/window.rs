@@ -2931,6 +2931,11 @@ impl AppWindow {
                 // (a pid on another machine or inside WSL means nothing here)
                 .or_else(|| rec.get("pid").and_then(Value::as_u64).filter(|_| !addr.contains('/') && crate::wsl::active().is_none()).and_then(crate::process_cwd::read).map(|p| p.to_string_lossy().into_owned()))
                 .or_else(|| rec.get("cwd").and_then(Value::as_str).map(str::to_owned));
+            // Sync resume metadata independently of Git recheck throttling, window focus,
+            // or missing live cwd (so `resume_target` updates/null transitions are never dropped).
+            if sync_terminal_resume_metadata(&mut self.model, addr, rec, cwd.as_deref()) {
+                moved = true;
+            }
             let Some(cwd) = cwd else { continue };
             let busy = busy(rec);
             let last = self.folders_checked.get_mut(addr);
@@ -2939,17 +2944,6 @@ impl AppWindow {
                 self.cwds.insert(addr.clone(), cwd.clone());
                 let repo = last.as_ref().is_none_or(|l| l.cwd != cwd || l.repo); // until git says otherwise
                 self.folders_checked.insert(addr.clone(), FolderCheck { at: Instant::now(), cwd: cwd.clone(), busy, repo });
-                // Persist how to resume this pane after a core restart/reboot, before
-                // the folder-info task below takes ownership of `cwd`.
-                if let Some(pane) = self.model.pane_of(addr.as_str()) {
-                    let app = rec.pointer("/program/key").and_then(Value::as_str)
-                        .or_else(|| rec.pointer("/report/app").and_then(Value::as_str));
-                    let argv = proven_relaunch_argv(rec, app);
-                    let machine = addr.split_once('/').map(|(m, _)| m);
-                    if self.model.update_relaunch_record(&pane, &cwd, argv.as_deref(), app, machine) {
-                        moved = true;
-                    }
-                }
                 // Another machine's terminal (`vps/t7`): git runs there.
                 todo.entry((addr.split_once('/').map(|(m, _)| m.to_owned()), cwd)).or_insert_with(Vec::new).push(addr.clone());
             } else if let Some(last) = last {
@@ -7178,49 +7172,50 @@ fn is_known_shell_name(name: &str) -> bool {
     )
 }
 
-/// Extracts only a proven resume command for `relaunch` persistence:
-/// 1) a proven `session_id` paired with a compatible adapter, or
-/// 2) an already-proven resume argv in `running_argv`, or
-/// 3) `Some(vec![])` ONLY when a known shell is confirmed (never inferred from missing `app`).
-/// Never synthesizes `--continue` or `--last`, and never replays prompts.
-fn proven_relaunch_argv(rec: &Value, app: Option<&str>) -> Option<Vec<String>> {
-    let session_id = rec
-        .get("report")
-        .and_then(|r| r.get("session_id"))
-        .or_else(|| rec.get("status").and_then(|s| s.get("session_id")))
-        .or_else(|| rec.get("session_id"))
+fn sync_terminal_resume_metadata(model: &mut Model, addr: &str, rec: &Value, live_cwd: Option<&str>) -> bool {
+    let Some(pane) = model.pane_of(addr) else {
+        return false;
+    };
+    let app = rec
+        .pointer("/program/key")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(app), Some(id)) = (app, session_id)
-        && let Some(argv) = crate::model::Model::recovery_argv_for_session(app, id)
-    {
-        return Some(argv);
-    }
-    if let Some(argv) = rec.as_object().and_then(running_argv)
-        && crate::model::Model::is_proven_resume_argv(argv)
-    {
-        return argv
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-    }
+        .or_else(|| rec.pointer("/report/app").and_then(Value::as_str));
+    let resume_state = crate::hc::parse_resume_target(rec);
+    let confirmed_shell = is_confirmed_shell(rec, app);
+    let machine = addr.split_once('/').map(|(m, _)| m);
+    model.sync_pane_resume_state(&pane, &resume_state, live_cwd.unwrap_or(""), app, machine, confirmed_shell)
+}
+
+fn is_confirmed_shell(rec: &Value, app: Option<&str>) -> bool {
     let has_report_app = rec
         .get("report")
         .and_then(|r| r.get("app"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
-    if !has_report_app {
-        let shell_by_app = app.is_some_and(is_known_shell_name);
-        let shell_by_argv = rec
-            .as_object()
-            .and_then(running_argv)
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .is_some_and(is_known_shell_name);
-        if shell_by_app || (app.is_none() && shell_by_argv) {
-            return Some(Vec::new());
-        }
+    if has_report_app {
+        return false;
+    }
+    let shell_by_app = app.is_some_and(is_known_shell_name);
+    let shell_by_argv = rec
+        .as_object()
+        .and_then(running_argv)
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .is_some_and(is_known_shell_name);
+    shell_by_app || (app.is_none() && shell_by_argv)
+}
+
+/// Extracts only a proven resume command for `relaunch` persistence:
+/// 1) an authenticated Core `resume_target` projection, or
+/// 2) `Some(vec![])` ONLY when a known shell is confirmed (never inferred from missing `app`).
+/// Never infers authenticity from arbitrary `argv`, `report/session_id`, or `status/session_id`.
+fn proven_relaunch_argv(rec: &Value, app: Option<&str>) -> Option<Vec<String>> {
+    if let crate::hc::ResumeTargetState::Valid(target) = crate::hc::parse_resume_target(rec) {
+        return Some(target.argv);
+    }
+    if is_confirmed_shell(rec, app) {
+        return Some(Vec::new());
     }
     None
 }
@@ -7695,29 +7690,89 @@ mod tests {
             super::proven_relaunch_argv(&json!({"argv": ["agy"]}), Some("agy")),
             None
         );
-        // Agent with proven session_id from report/status -> exact adapter resume argv.
+        // Unauthenticated report/status session_id or raw foreground.argv must NOT be trusted.
         assert_eq!(
             super::proven_relaunch_argv(
                 &json!({"report": {"app": "agy", "session_id": "conv-42"}}),
                 Some("agy")
             ),
-            Some(vec!["agy".into(), "--conversation".into(), "conv-42".into()])
+            None
         );
         assert_eq!(
             super::proven_relaunch_argv(
                 &json!({"status": {"session_id": "oc-7"}}),
                 Some("opencode")
             ),
-            Some(vec!["opencode".into(), "--session".into(), "oc-7".into()])
+            None
         );
-        // Already-proven resume argv in running_argv -> preserved.
         assert_eq!(
             super::proven_relaunch_argv(
                 &json!({"foreground": {"argv": ["commandcode", "--session", "cc-9"]}}),
                 Some("commandcode")
             ),
+            None
+        );
+        // Authenticated Core resume_target -> accepted.
+        assert_eq!(
+            super::proven_relaunch_argv(
+                &json!({
+                    "resume_target": {
+                        "provider": "commandcode",
+                        "session_id": "cc-9",
+                        "argv": ["commandcode", "--session", "cc-9"],
+                        "cwd": "/work/repo"
+                    }
+                }),
+                Some("commandcode")
+            ),
             Some(vec!["commandcode".into(), "--session".into(), "cc-9".into()])
         );
+        // Malformed resume_target (extra --model or relative cwd) -> rejected.
+        assert_eq!(
+            super::proven_relaunch_argv(
+                &json!({
+                    "resume_target": {
+                        "provider": "opencode",
+                        "session_id": "oc-7",
+                        "argv": ["opencode", "--session", "oc-7", "--model", "x"],
+                        "cwd": "/work/repo"
+                    }
+                }),
+                Some("opencode")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_terminal_resume_metadata_tracks_same_cwd_and_missing_cwd_null_without_extra_writes() {
+        use serde_json::json;
+
+        let mut m = crate::model::Model::default();
+        m.add_space("s", "work", "/work", crate::model::Tab::new("t", "main", "p1", "t1"));
+
+        let valid_rec = json!({
+            "program": {"key": "opencode"},
+            "resume_target": {
+                "provider": "opencode",
+                "session_id": "oc-10",
+                "argv": ["opencode", "--session", "oc-10"],
+                "cwd": "/work/repo"
+            }
+        });
+        assert!(super::sync_terminal_resume_metadata(&mut m, "t1", &valid_rec, Some("/work/repo")));
+        assert!(!super::sync_terminal_resume_metadata(&mut m, "t1", &valid_rec, Some("/work/repo")));
+
+        // Same cwd / missing live_cwd with `resume_target: null` still updates status to unavailable once.
+        let null_rec = json!({
+            "program": {"key": "opencode"},
+            "resume_target": null
+        });
+        assert!(super::sync_terminal_resume_metadata(&mut m, "t1", &null_rec, None));
+        assert!(!super::sync_terminal_resume_metadata(&mut m, "t1", &null_rec, None));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p1"];
+        assert_eq!(relaunch["resume_status"], json!("unavailable"));
+        assert_eq!(relaunch["argv"], json!(["opencode", "--session", "oc-10"]));
     }
 
     #[test]

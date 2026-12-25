@@ -8,6 +8,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_SESSION_ID_LEN = 128;
 
 const ALLOWED_COMMANDS = new Map([
+  ["agy", "--conversation"],
   ["commandcode", "--session"],
   ["opencode", "--session"],
 ]);

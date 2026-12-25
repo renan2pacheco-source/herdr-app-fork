@@ -1,0 +1,15 @@
+{
+  "_comment": "Experimental / fixture-only Antigravity hooks.json example. Do NOT write to ~/.gemini automatically.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "command": "node /path/to/defaults/antigravity/herdr-session-hook.mjs"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "node /path/to/defaults/antigravity/herdr-session-hook.mjs"
+      }
+    ]
+  }
+}

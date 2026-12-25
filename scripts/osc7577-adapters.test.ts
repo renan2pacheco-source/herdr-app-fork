@@ -120,7 +120,7 @@ test("osc7577 reporter no-ops when token or pid is invalid", () => {
   expect(isValidCwd("/abs/\ndir")).toBe(false);
 });
 
-test("Command Code adapter uses run_start payload.sessionId + cmd.cwd, preserves on reload/session_shutdown, and clears on onSessionEnd shutdown/replaced", () => {
+test("Command Code adapter uses run_start payload.sessionId + cmd.cwd, preserves on reload/session_shutdown/shutdown, and clears only on onSessionEnd replaced", () => {
   const handlers = new Map<string, (payload?: any) => void>();
   let sessionEndHook: ((payload: { reason?: string }) => void) | undefined;
   const emitted: string[] = [];

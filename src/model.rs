@@ -422,6 +422,163 @@ impl Model {
         changed
     }
 
+    /// Synchronizes a pane's persisted relaunch/resume state from Core's
+    /// authenticated `resume_target` projection without erasing prior
+    /// authenticated identity on transient `Absent` or `Null` updates.
+    pub fn sync_pane_resume_state(
+        &mut self,
+        pane_id: &str,
+        state: &crate::hc::ResumeTargetState,
+        live_cwd: &str,
+        app: Option<&str>,
+        machine: Option<&str>,
+        confirmed_shell: bool,
+    ) -> bool {
+        use crate::hc::ResumeTargetState;
+
+        let Some(space_id) = self.space_of(pane_id).map(|s| s.id.clone()) else { return false };
+        let tab_id = self.tab_of(pane_id).map(|t| t.id.clone());
+        let Some(space) = self.space_mut(&space_id) else { return false };
+        let Some(panes) = space
+            .rest
+            .entry("relaunch".to_owned())
+            .or_insert_with(|| json!({ "version": 1, "panes": {} }))
+            .get_mut("panes")
+            .and_then(|p| p.as_object_mut())
+        else {
+            return false;
+        };
+        let Some(obj) = panes.entry(pane_id.to_owned()).or_insert_with(|| json!({})).as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        let set_str = |obj: &mut serde_json::Map<String, Value>, key: &str, val: &str| -> bool {
+            if obj.get(key).and_then(Value::as_str) != Some(val) {
+                obj.insert(key.to_owned(), json!(val));
+                true
+            } else {
+                false
+            }
+        };
+
+        if let Some(tab) = tab_id {
+            changed |= set_str(obj, "tab", &tab);
+        }
+        let update_machine = |obj: &mut serde_json::Map<String, Value>| -> bool {
+            if let Some(machine) = machine.filter(|s| !s.is_empty()) {
+                set_str(obj, "machine", machine)
+            } else {
+                obj.remove("machine").is_some()
+            }
+        };
+
+        match state {
+            ResumeTargetState::Valid(target) => {
+                changed |= update_machine(obj);
+                changed |= set_str(obj, "cwd", &target.cwd);
+                let argv_val = json!(target.argv);
+                if obj.get("argv") != Some(&argv_val) {
+                    obj.insert("argv".into(), argv_val);
+                    changed = true;
+                }
+                changed |= set_str(obj, "app", &target.provider);
+                changed |= set_str(obj, "kind", "agent");
+                let rt_val = json!({
+                    "provider": target.provider,
+                    "session_id": target.session_id,
+                    "argv": target.argv,
+                    "cwd": target.cwd,
+                    "source": "osc7577"
+                });
+                if obj.get("resume_target") != Some(&rt_val) {
+                    obj.insert("resume_target".into(), rt_val);
+                    changed = true;
+                }
+                changed |= set_str(obj, "resume_status", "active");
+            }
+            ResumeTargetState::Null | ResumeTargetState::Invalid => {
+                if obj.contains_key("resume_target") {
+                    // Core currently emits `null` on finish before `finished`; preserve
+                    // last known target + original host as historical/unavailable until B2.3b.
+                    changed |= set_str(obj, "resume_status", "unavailable");
+                } else {
+                    changed |= update_machine(obj);
+                    if !live_cwd.is_empty() {
+                        changed |= set_str(obj, "cwd", live_cwd);
+                    }
+                    if confirmed_shell && matches!(state, ResumeTargetState::Null) {
+                        let empty = json!([]);
+                        if obj.get("argv") != Some(&empty) {
+                            obj.insert("argv".into(), empty);
+                            changed = true;
+                        }
+                        changed |= set_str(obj, "kind", "shell");
+                        if let Some(app) = app.filter(|s| !s.is_empty()) {
+                            changed |= set_str(obj, "app", app);
+                        } else if obj.remove("app").is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        if obj.remove("argv").is_some() {
+                            changed = true;
+                        }
+                        if let Some(app) = app.filter(|s| !s.is_empty()) {
+                            changed |= set_str(obj, "app", app);
+                            changed |= set_str(obj, "kind", "agent");
+                        } else {
+                            if obj.remove("app").is_some() {
+                                changed = true;
+                            }
+                            if obj.remove("kind").is_some() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            ResumeTargetState::Absent => {
+                // Older Core without `resume_target`: never erase an existing authenticated
+                // target or rebind its host on transient status/reconnect; otherwise apply
+                // B1 shell/invalidation logic (never keep stale argv or infer shell on missing app).
+                if !obj.contains_key("resume_target") {
+                    changed |= update_machine(obj);
+                    if !live_cwd.is_empty() {
+                        changed |= set_str(obj, "cwd", live_cwd);
+                    }
+                    if confirmed_shell {
+                        let empty = json!([]);
+                        if obj.get("argv") != Some(&empty) {
+                            obj.insert("argv".into(), empty);
+                            changed = true;
+                        }
+                        changed |= set_str(obj, "kind", "shell");
+                        if let Some(app) = app.filter(|s| !s.is_empty()) {
+                            changed |= set_str(obj, "app", app);
+                        } else if obj.remove("app").is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        if obj.remove("argv").is_some() {
+                            changed = true;
+                        }
+                        if let Some(app) = app.filter(|s| !s.is_empty()) {
+                            changed |= set_str(obj, "app", app);
+                            changed |= set_str(obj, "kind", "agent");
+                        } else {
+                            if obj.remove("app").is_some() {
+                                changed = true;
+                            }
+                            if obj.remove("kind").is_some() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// Builds the persisted `sleeping` snapshot for panes the core lost after a
     /// restart/reboot. Live peers stay untouched; wake respawns only lost panes
     /// that have a proven resume recipe (or are legitimate shells) on the same host.
@@ -468,6 +625,10 @@ impl Model {
                 let app = relaunch_app.or(agent_app);
                 let kind = info.and_then(|i| i.get("kind")).and_then(Value::as_str);
                 let raw_argv = info.and_then(|i| i.get("argv"));
+                let resume_unavailable = info
+                    .and_then(|i| i.get("resume_status"))
+                    .and_then(Value::as_str)
+                    == Some("unavailable");
                 let app_is_shell = app.is_some_and(Self::is_known_shell_name);
                 let is_agent = (app.is_some() && !app_is_shell)
                     || kind == Some("agent")
@@ -486,6 +647,16 @@ impl Model {
                         } else {
                             "unknown"
                         },
+                    )
+                } else if resume_unavailable {
+                    // Historical target preserved after `resume_target: null` / runtime loss;
+                    // blocked from auto-spawn until Core B2.3b distinguishes explicit clear.
+                    (
+                        raw_argv.cloned().unwrap_or(Value::Null),
+                        false,
+                        false,
+                        Some("resume_target_unavailable"),
+                        "agent",
                     )
                 } else if raw_argv.is_some_and(Self::is_proven_resume_argv) {
                     // Proven agent resume command is preserved, but auto-spawn stays
@@ -1959,5 +2130,68 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
         assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
+    }
+
+    #[test]
+    fn sync_pane_resume_state_preserves_history_on_absent_and_null_and_blocks_unsafe_spawn() {
+        use crate::hc::{ResumeTarget, ResumeTargetState};
+
+        let mut m = Model::default();
+        m.add_space("s", "work", "/work", Tab::new("t", "main", "p_agent", "t1"));
+        m.split("p_agent", Axis::Row, "p_shell", "t2");
+
+        // 1. Valid authenticated target persists provider/id/argv/cwd and active status.
+        let valid = ResumeTargetState::Valid(ResumeTarget {
+            provider: "agy".into(),
+            session_id: "conv-1".into(),
+            argv: vec!["agy".into(), "--conversation".into(), "conv-1".into()],
+            cwd: "/work/agy".into(),
+        });
+        assert!(m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), None, false));
+        // Idempotent on repeat.
+        assert!(!m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), None, false));
+
+        // 2. Absent (older Core / transient status) does NOT erase active authenticated target.
+        assert!(!m.sync_pane_resume_state("p_agent", &ResumeTargetState::Absent, "/work/agy", Some("agy"), None, false));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"];
+        assert_eq!(relaunch["resume_status"], json!("active"));
+        assert_eq!(relaunch["argv"], json!(["agy", "--conversation", "conv-1"]));
+
+        // 3. Legitimate B1 shell with Absent/Null still gets shell auto-spawn.
+        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", Some("zsh"), None, true));
+
+        // 4. Null (e.g. Core finish before finished) marks target unavailable WITHOUT erasing history.
+        assert!(m.sync_pane_resume_state("p_agent", &ResumeTargetState::Null, "/work/agy", Some("agy"), None, false));
+        let relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"];
+        assert_eq!(relaunch["resume_status"], json!("unavailable"));
+        assert_eq!(relaunch["argv"], json!(["agy", "--conversation", "conv-1"]));
+
+        let sleep = m.recovery_sleep_state("s", &["p_agent".into(), "p_shell".into()]).unwrap();
+        let panes = sleep["panes"].as_array().unwrap();
+        assert_eq!(panes[0]["pane"], json!("p_agent"));
+        assert_eq!(panes[0]["recoverable"], json!(false));
+        assert_eq!(panes[0]["auto_spawn"], json!(false));
+        assert_eq!(panes[0]["reason"], json!("resume_target_unavailable"));
+        assert_eq!(panes[1]["pane"], json!("p_shell"));
+        assert_eq!(panes[1]["auto_spawn"], json!(true));
+
+        // 5. Shell -> unknown agent (Absent, no confirmed shell) invalidates shell argv/kind.
+        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", None, None, false));
+        let shell_relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_shell"];
+        assert!(shell_relaunch.get("argv").is_none());
+        assert!(shell_relaunch.get("kind").is_none());
+
+        // 6. Legacy argv without resume_target is invalidated on Absent when not a confirmed shell.
+        m.update_relaunch("p_shell", "/work", Some(&["claude".into(), "--resume".into(), "old-1".into()]));
+        assert!(m.sync_pane_resume_state("p_shell", &ResumeTargetState::Absent, "/work", Some("claude"), None, false));
+        let legacy_relaunch = &m.space("s").unwrap().rest["relaunch"]["panes"]["p_shell"];
+        assert!(legacy_relaunch.get("argv").is_none());
+        assert_eq!(legacy_relaunch["kind"], json!("agent"));
+
+        // 7. Historical target preserves original machine when host changes/absent without new Valid target.
+        assert!(m.sync_pane_resume_state("p_agent", &valid, "/work/agy", Some("agy"), Some("alpha"), false));
+        assert!(!m.sync_pane_resume_state("p_agent", &ResumeTargetState::Absent, "/work/agy", Some("agy"), Some("beta"), false));
+        assert!(m.sync_pane_resume_state("p_agent", &ResumeTargetState::Null, "/work/agy", Some("agy"), None, false));
+        assert_eq!(m.space("s").unwrap().rest["relaunch"]["panes"]["p_agent"]["machine"], json!("alpha"));
     }
 }

@@ -43,6 +43,69 @@ pub fn agent_since(record: &Value) -> Option<u64> {
     record[AGENT_SINCE].as_u64().or_else(|| record["status_ms"].as_u64()).filter(|&ms| ms > 0)
 }
 
+/// Sanitized, read-only projection of an authenticated OSC 7577 resume recipe from Core.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResumeTarget {
+    pub provider: String,
+    pub session_id: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+}
+
+/// Tri-state parse result for `terminal["resume_target"]`, distinguishing an older
+/// Core (field absent), an explicit `null` projection, a validated target, and an
+/// untrusted/malformed payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumeTargetState {
+    Absent,
+    Null,
+    Valid(ResumeTarget),
+    Invalid,
+}
+
+fn valid_resume_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_resume_cwd(dir: &str) -> bool {
+    !dir.is_empty()
+        && !dir.chars().any(char::is_control)
+        && std::path::Path::new(dir).is_absolute()
+        && !std::path::Path::new(dir).components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+pub fn parse_resume_target(rec: &Value) -> ResumeTargetState {
+    let Some(raw) = rec.get("resume_target") else {
+        return ResumeTargetState::Absent;
+    };
+    if raw.is_null() {
+        return ResumeTargetState::Null;
+    }
+    let Ok(target) = serde_json::from_value::<ResumeTarget>(raw.clone()) else {
+        return ResumeTargetState::Invalid;
+    };
+    let expected_flag = match target.provider.as_str() {
+        "agy" => "--conversation",
+        "commandcode" | "opencode" => "--session",
+        _ => return ResumeTargetState::Invalid,
+    };
+    if !valid_resume_session_id(&target.session_id) || !valid_resume_cwd(&target.cwd) {
+        return ResumeTargetState::Invalid;
+    }
+    if target.argv.len() != 3
+        || target.argv[0] != target.provider
+        || target.argv[1] != expected_flag
+        || target.argv[2] != target.session_id
+    {
+        return ResumeTargetState::Invalid;
+    }
+    ResumeTargetState::Valid(target)
+}
+
 /// Event streams are lines; DATA frame boundaries can fall anywhere in a line.
 #[derive(Default)]
 pub struct EventLines {
@@ -226,6 +289,7 @@ impl EventLines {
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
             "foreground" => t["foreground"] = data.clone(),
+            "resume_target" => set(&["resume_target"]),
             _ => return false,
         }
         true
@@ -821,6 +885,89 @@ mod tests {
         old.push(b"{\"method\":\"mis");
         let mut replacement = EventLines::default();
         assert!(replacement.push(b"{\"method\":\"missed\"}\n").docs);
+    }
+
+    #[test]
+    fn event_lines_propagates_and_validates_resume_target() {
+        let mut lines = EventLines::new(&json!({
+            "seq": 10,
+            "terminals": [{"address": "t1", "state": "live"}]
+        }));
+        assert_eq!(parse_resume_target(&lines.live()["terminals"][0]), ResumeTargetState::Absent);
+
+        let set_event = json!({
+            "method": "event",
+            "params": {
+                "seq": 11,
+                "type": "resume_target",
+                "terminal": "t1",
+                "data": {
+                    "resume_target": {
+                        "provider": "opencode",
+                        "session_id": "oc-42",
+                        "argv": ["opencode", "--session", "oc-42"],
+                        "cwd": "/work/repo"
+                    }
+                }
+            }
+        });
+        let pushed = lines.push(format!("{set_event}\n").as_bytes());
+        assert!(pushed.terminals);
+        assert_eq!(
+            parse_resume_target(&lines.live()["terminals"][0]),
+            ResumeTargetState::Valid(ResumeTarget {
+                provider: "opencode".into(),
+                session_id: "oc-42".into(),
+                argv: vec!["opencode".into(), "--session".into(), "oc-42".into()],
+                cwd: "/work/repo".into(),
+            })
+        );
+
+        let null_event = json!({
+            "method": "event",
+            "params": {
+                "seq": 12,
+                "type": "resume_target",
+                "terminal": "t1",
+                "data": { "resume_target": null }
+            }
+        });
+        assert!(lines.push(format!("{null_event}\n").as_bytes()).terminals);
+        assert_eq!(parse_resume_target(&lines.live()["terminals"][0]), ResumeTargetState::Null);
+
+        assert_eq!(
+            parse_resume_target(&json!({
+                "resume_target": {
+                    "provider": "opencode",
+                    "session_id": "oc-42",
+                    "argv": ["opencode", "--session", "oc-42", "--model", "x"],
+                    "cwd": "/work/repo"
+                }
+            })),
+            ResumeTargetState::Invalid
+        );
+        assert_eq!(
+            parse_resume_target(&json!({
+                "resume_target": {
+                    "provider": "agy",
+                    "session_id": "-bad",
+                    "argv": ["agy", "--conversation", "-bad"],
+                    "cwd": "/work/repo"
+                }
+            })),
+            ResumeTargetState::Invalid
+        );
+        assert_eq!(
+            parse_resume_target(&json!({
+                "resume_target": {
+                    "provider": "commandcode",
+                    "session_id": "cc-1",
+                    "argv": ["commandcode", "--session", "cc-1"],
+                    "cwd": "relative/dir"
+                }
+            })),
+            ResumeTargetState::Invalid
+        );
     }
 
     #[test]
