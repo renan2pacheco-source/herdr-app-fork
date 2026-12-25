@@ -139,6 +139,108 @@ describe("herdr-sim workspace switch contract", () => {
     expect(sim.serial).toBe("avd:New");
     expect(starts).toBe(0);
   });
+
+  test("render(cx) on workspace switch stops old session without calling cx.notify() during render", async () => {
+    let spaces = [{ id: "A", active: true }];
+    const bindings = new Map([
+      ["panel.serial:A", "emulator-5554"],
+      ["panel.serial:B", "emulator-5556"],
+    ]);
+    const spawned = [];
+    const View = class {};
+    const InputState = { new: () => ({ on() {}, value: () => "", set_value() {} }) };
+    const uiProxy = () => new Proxy(() => uiProxy(), {
+      get: (_t, prop) => prop === "then" ? undefined : () => uiProxy(),
+      apply: () => uiProxy(),
+    });
+    const uiClass = uiProxy();
+    const noop = () => {};
+    const { HerdrSim } = new Function(
+      "View", "div", "svg", "videoSurface", "Button", "h_flex", "Input", "InputState", "v_flex",
+      "appHome", "checking", "exec", "nextCommand", "props", "readTextFile", "setShared", "shared", "spaces", "theme", "writeTextFile", "startVideo",
+      `${source}\nreturn { HerdrSim };`,
+    )(
+      View, uiProxy, uiProxy, uiProxy, uiClass, uiProxy, uiClass, InputState, uiProxy,
+      noop, () => false, noop, () => new Promise(() => {}), () => null, noop,
+      (key, value) => bindings.set(key, value),
+      (key) => bindings.get(key),
+      () => spaces,
+      () => ({
+        background: "#111", surface: "#222", raised: "#333", border: "#444",
+        input: "#555", foreground: "#eee", muted: "#aaa", dim: "#777",
+        working: "#0f0", blocked: "#f00",
+      }),
+      noop,
+      noop,
+    );
+
+    const initCx = {
+      focus_handle: () => ({ focus: noop }),
+      spawn: (task) => spawned.push(task),
+      notify: noop,
+      timer: { every: () => ({ cancel: noop }) },
+    };
+    const sim = new HerdrSim();
+    sim.init({}, initCx);
+    let stoppedOldSession = 0;
+    sim.session = { stop: () => { stoppedOldSession++; } };
+    sim.status = "ready";
+    sim.picking = true;
+    sim.error = "stale";
+    const initialGen = sim.generation;
+    const initialSelGen = sim.selectionGeneration;
+    const initialRefGen = sim.deviceRefreshGeneration;
+
+    let renderNotifyCalls = 0;
+    const renderCx = {
+      spawn: (task) => spawned.push(task),
+      notify: () => {
+        renderNotifyCalls++;
+        throw new Error("cx.notify() is not allowed during the render phase; request a re-render from an event handler instead");
+      },
+    };
+
+    // Initial render on A: no workspace change, no notify
+    expect(() => sim.render(renderCx)).not.toThrow();
+    expect(renderNotifyCalls).toBe(0);
+
+    // Switch workspace A -> B, then render(cx)
+    spaces = [{ id: "B", active: true }];
+    spawned.length = 0;
+    let fetchCalls = 0;
+    sim.fetchDevices = async () => {
+      fetchCalls++;
+      return [{ id: "emulator-5556", booted: true }];
+    };
+    let startedSerial = null;
+    sim.start = () => { startedSerial = sim.serial; };
+
+    expect(() => sim.render(renderCx)).not.toThrow();
+    expect(renderNotifyCalls).toBe(0);
+    expect(stoppedOldSession).toBe(1);
+    expect(sim.session).toBeNull();
+    expect(sim.status).toBe("idle");
+    expect(sim.error).toBeNull();
+    expect(sim.picking).toBe(false);
+    expect(sim.workspaceId).toBe("B");
+    expect(sim.spaceKey).toBe("panel.serial:B");
+    expect(sim.serial).toBe("emulator-5556");
+    expect(sim.generation).toBe(initialGen + 1);
+    expect(sim.selectionGeneration).toBe(initialSelGen + 1);
+    expect(sim.deviceRefreshGeneration).toBe(initialRefGen + 2);
+    expect(spawned.length).toBe(1);
+
+    // Subsequent render on B does not re-sync or loop
+    expect(() => sim.render(renderCx)).not.toThrow();
+    expect(spawned.length).toBe(1);
+
+    // Spawned refreshDevices task runs outside render and safely starts/notifies
+    let taskNotifyCalls = 0;
+    await spawned[0]({ spawn: (t) => spawned.push(t), notify: () => { taskNotifyCalls++; } });
+    expect(fetchCalls).toBe(1);
+    expect(startedSerial).toBe("emulator-5556");
+    expect(taskNotifyCalls).toBe(0); // start() handles its own notify
+  });
 });
 
 describe("herdr-sim phone frame", () => {

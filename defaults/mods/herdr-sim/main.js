@@ -165,13 +165,13 @@ export default class HerdrSim extends View {
   }
 
   syncWorkspace(cx) {
-    if (this.workspaceBound || this.closed) return;
+    if (this.workspaceBound || this.closed || checking()) return;
     const nextSpaceId = activeSpaceId();
     if (nextSpaceId === this.workspaceId) return;
     this.picking = false;
     this.selectionGeneration++;
     this.deviceRefreshGeneration++;
-    this.stop(cx);
+    this.resetSession();
     this.workspaceId = nextSpaceId;
     this.spaceKey = serialKey(nextSpaceId);
     this.serial = shared(this.spaceKey) ?? "";
@@ -397,13 +397,17 @@ export default class HerdrSim extends View {
     });
   }
 
-  stop(cx) {
+  resetSession() {
     this.generation++;
     this.pointerDown = false;
     this.session?.stop();
     this.session = null;
     this.status = "idle";
     this.error = null;
+  }
+
+  stop(cx) {
+    this.resetSession();
     cx.notify();
   }
 
