@@ -146,3 +146,6 @@ What’s New and to the notes under Settings → Updates.
 
 Never stop, signal, or restart someone else's app or core. Use an isolated
 app home and core session for testing.
+
+## Upstream no fork
+Upstream só entra por branch de merge dedicada, com árvore limpa e backup antes; trabalho local livre nas branches do fork. (26/12/2026)
