@@ -1,4 +1,6 @@
-# Build and test every supported platform; release.yml handles packaging.
+# Build and test on Linux only (fork decision 2026-12-26: macOS/Windows
+# runners were paid for a signal nobody used; release.yml still packages
+# every platform on tags). Re-add matrix entries to restore coverage.
 #
 # Rust caches use one pinned toolchain and only master pushes save, so PR
 # caches can't evict the ones everybody restores. setup-zig caches separately.
@@ -57,10 +59,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match release's glibc floor and native platform runners.
-          - { platform: linux-x86_64, runner: ubuntu-22.04 }
-          - { platform: macos-aarch64, runner: macos-15 }
-          - { platform: windows-x86_64, runner: windows-2022 }
+          # ubuntu-24.04: android-video (default feature) needs ffmpeg >= 6.1
+          # (sws_scale_frame/AV_PIX_FMT_VAAPI); 22.04 ships ffmpeg 4.4 and
+          # herdr-shell does not compile there. Tests only; release.yml
+          # keeps its own runner/glibc floor. Linux-only: see header.
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -99,7 +102,8 @@ jobs:
           scripts/ci-apt \
             pkg-config clang libclang-dev \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev
+            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
+            libavcodec-dev libavutil-dev libswscale-dev
       - name: Windows build dependencies
         if: runner.os == 'Windows'
         run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
@@ -186,7 +190,7 @@ jobs:
           bun test scripts/docs.test.ts
           bun scripts/docs.ts check
 
-  # Keep the required check name stable while requiring every platform and the dependency check.
+  # Keep the required check name stable while requiring the Linux platform tests and the dependency check.
   test:
     needs: [platform-tests, dependencies]
     if: always()
