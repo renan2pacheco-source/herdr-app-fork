@@ -1,5 +1,14 @@
 # Herdr app
 
+## Política de builds, espaço e retenção (Renan, 25/12/2026)
+
+- Antes de compilar, consulte `~/Projetos_Central/POLITICA-BUILDS.md` e `df -h`. Centralize **novos** artefatos em `~/Projetos_Central/.builds/`; reutilize cache compatível por projeto/toolchain/lockfile, sem uma cópia por agente. Use worktree isolado quando necessário, não clone duplicado; não mova caminhos ativos.
+- Uma build pesada por host, protegida pelo lock `~/Projetos_Central/.builds/locks/build.lock`, `nice -n 10` e até dois jobs/workers. Preserve 80 GiB livres; se o build não couber ou o lock estiver ocupado, faça só código/testes focais e informe o coordenador.
+- Não reconstrua o mesmo SHA/perfil/lockfile com evidência válida. Preserve o primeiro artefato aprovado, SHA256 e log curto. Uma tentativa de fallback somente após causa concreta; não reinstale toolchains, duplique caches nem faça downgrade em sequência. Se falhar, registre erro e pare a fase.
+- Retenha localmente a versão em uso, um rollback verificado e candidato pendente. GitHub privado confirmado é histórico de código: preserve commits únicos/diffs e não envie segredos, chaves ou dados de alunos; nunca enviar ao upstream errado. Não confunda push com deploy. Após integração/validação, peça ao coordenador retirar artefatos intermediários e worktrees limpos sem referências; nada de limpeza geral ou `rm -rf` de fontes, configs, dependências em uso ou Downloads. Não apague histórico/sessões dos agentes ativos.
+- Ao finalizar: informe caminho canônico, commit, comando/resultado focal, tamanho e hash do artefato, o que é descartável e o que deve permanecer. Sem backups completos de target/build por padrão.
+
+
 The Herdr 2 desktop app (`herdr-app`): a native GPUI client of
 [herdr-core](https://github.com/herdrdev/herdr-core). Can (`ogulcancelik`)
 maintains it.
