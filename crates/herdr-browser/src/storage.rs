@@ -38,6 +38,8 @@ pub struct BrowserSettings {
     pub home_page: String,
     pub default_profile: String,
     pub appearance: String, // "system" | "light" | "dark"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 impl Default for BrowserSettings {
@@ -46,6 +48,7 @@ impl Default for BrowserSettings {
             home_page: "https://www.google.com".to_owned(),
             default_profile: "default".to_owned(),
             appearance: "system".to_owned(),
+            engine: None,
         }
     }
 }
@@ -352,6 +355,24 @@ mod tests {
         cfg.appearance = "dark".to_owned();
         store.save_settings(&cfg).unwrap();
         assert_eq!(store.get_settings().unwrap().appearance, "dark");
+    }
+
+    #[test]
+    fn settings_engine_is_optional_legacy_compatible_and_round_trips() {
+        let legacy = r#"{"home_page":"https://example.com","default_profile":"default","appearance":"dark"}"#;
+        let parsed: BrowserSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.engine, None);
+
+        let mut cfg = BrowserSettings::default();
+        assert_eq!(cfg.engine, None);
+        let none_raw = serde_json::to_string(&cfg).unwrap();
+        assert!(!none_raw.contains("engine"));
+
+        cfg.engine = Some("webkit".to_owned());
+        let raw = serde_json::to_string(&cfg).unwrap();
+        assert!(raw.contains("\"engine\":\"webkit\""));
+        let back: BrowserSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.engine.as_deref(), Some("webkit"));
     }
 
     #[test]

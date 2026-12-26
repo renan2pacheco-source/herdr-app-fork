@@ -5,6 +5,13 @@ use std::collections::HashMap;
 #[cfg(feature = "webkit")]
 pub mod webkit;
 
+pub mod selection;
+
+pub use selection::{
+    EngineCapabilities, EngineInfo, EngineKind, FallbackNotice, capability_report,
+    resolve_for_startup, resolve_requested,
+};
+
 fn default_scale() -> f64 {
     1.0
 }

@@ -2,7 +2,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cookies, read_firefox_cookies};
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
-use herdr_browser::engine::{BrowserEngine, DeltaTracker, LoadState, ViewportSpec};
+use herdr_browser::engine::{
+    BrowserEngine, DeltaTracker, EngineKind, LoadState, ViewportSpec, capability_report,
+    resolve_for_startup, resolve_requested,
+};
 use herdr_browser::ipc::{
     RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
 };
@@ -1399,6 +1402,14 @@ fn run_daemon() -> Result<()> {
     if let Err(e) = engine.set_appearance(&settings.appearance) {
         eprintln!("herdr-browser: set_appearance failed: {e:#}");
     }
+    match resolve_for_startup(settings.engine.as_deref()) {
+        Ok((_, Some(notice))) => eprintln!(
+            "herdr-browser: requested engine {:?} unavailable ({}); using {} (explicit fallback; preference kept)",
+            notice.requested, notice.reason, notice.active
+        ),
+        Ok((_, None)) => {}
+        Err(e) => eprintln!("herdr-browser: engine resolution failed: {e:#}"),
+    }
 
     let mut capture_schedule = CaptureSchedule::new(Instant::now());
     let mut last_activity_at = Instant::now();
@@ -2319,9 +2330,15 @@ fn dispatch_rpc(
         "settings.get" => Ok(serde_json::to_value(store.get_settings()?)?),
         "settings.set" => {
             let settings: BrowserSettings = serde_json::from_value(p.clone())?;
+            let active_engine = resolve_requested(settings.engine.as_deref())?;
             engine.set_appearance(&settings.appearance)?;
             store.save_settings(&settings)?;
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "engine": active_engine.id() }))
+        }
+        "engine.capabilities" => {
+            let settings = store.get_settings().unwrap_or_default();
+            let report = capability_report(settings.engine.as_deref(), EngineKind::WebKit);
+            Ok(serde_json::to_value(report)?)
         }
         _ => bail!("unknown method: {method}"),
     }
