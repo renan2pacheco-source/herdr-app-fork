@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "iOS simulator",
+      "command": "mod.open",
+      "args": { "name": "herdr-ios-sim" },
+      "words": "ios iphone simbox simulator native"
+    }
+  ]
+}
