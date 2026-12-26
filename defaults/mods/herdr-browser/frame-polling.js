@@ -1,3 +1,7 @@
+export function canPollBrowser({ closed, hasConsumer }) {
+  return Boolean(!closed && hasConsumer);
+}
+
 export function shouldPollTabList({ visible, active, hasBridge, pollTick }) {
   if (!visible) return false;
   const interval = active ? (hasBridge ? 1 : 25) : (hasBridge ? 6 : 63);

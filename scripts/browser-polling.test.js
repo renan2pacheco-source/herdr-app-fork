@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   shouldPollTabList,
+  canPollBrowser,
   frameCaptureParams,
   shouldRequestFrameCapture,
   shouldSyncActiveTab,
@@ -12,6 +13,12 @@ async function flushPromises() {
 }
 
 describe("browser frame polling", () => {
+  test("does not poll or start CLI fallback without a live consumer lease", () => {
+    expect(canPollBrowser({ closed: false, hasConsumer: false })).toBe(false);
+    expect(canPollBrowser({ closed: true, hasConsumer: true })).toBe(false);
+    expect(canPollBrowser({ closed: false, hasConsumer: true })).toBe(true);
+  });
+
   test("stays quiet for hidden windows", () => {
     expect(shouldPollTabList({ visible: false, active: true, hasBridge: true, pollTick: 1 })).toBe(false);
   });

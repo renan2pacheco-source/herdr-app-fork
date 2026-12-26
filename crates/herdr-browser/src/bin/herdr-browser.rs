@@ -46,6 +46,13 @@ enum DaemonCmd {
 }
 
 #[derive(Subcommand)]
+enum ConsumerAction {
+    Acquire,
+    Renew { consumer_id: String },
+    Release { consumer_id: String },
+}
+
+#[derive(Subcommand)]
 enum DialogCmd {
     /// Accept the pending JavaScript alert/confirm/prompt dialog
     Accept {
@@ -67,6 +74,12 @@ enum Cmd {
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCmd>,
+    },
+    /// Hold the shared daemon for one browser pane until release or lease expiry
+    #[command(hide = true)]
+    Consumer {
+        #[command(subcommand)]
+        action: ConsumerAction,
     },
     /// Open URL in a tab (starts daemon automatically); --wait waits for load before returning. On wait failure, the tab remains open.
     Open {
@@ -522,6 +535,22 @@ fn main() -> Result<()> {
         },
         Cmd::AgentHelp => {
             print_agent_help();
+            Ok(())
+        }
+        Cmd::Consumer { action } => {
+            let (method, params) = match action {
+                ConsumerAction::Acquire => ("consumer.acquire", json!({})),
+                ConsumerAction::Renew { consumer_id } => {
+                    ("consumer.renew", json!({ "consumer_id": consumer_id }))
+                }
+                ConsumerAction::Release { consumer_id } => {
+                    ("consumer.release", json!({ "consumer_id": consumer_id }))
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&send_rpc(method, params)?)?
+            );
             Ok(())
         }
         Cmd::Open { url, profile, show, wait, timeout_ms } => {
@@ -1172,9 +1201,10 @@ fn respond_to_line(
     match serde_json::from_str::<RpcRequest>(line) {
         Ok(req) => {
             let active = rpc_is_active(&req.method, &req.params);
-            let is_shutdown = req.method == "daemon.shutdown";
+            let response = handle_rpc(&req, engine, store, deltas, listener, pending);
+            let is_shutdown = req.method == "daemon.shutdown" && response.ok;
             (
-                handle_rpc(&req, engine, store, deltas, listener, pending),
+                response,
                 active,
                 is_shutdown,
             )
@@ -1521,6 +1551,14 @@ fn run_daemon() -> Result<()> {
                 next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
             }
         }
+        if herdr_browser::ipc::should_shutdown_daemon(
+            tabs.is_empty(),
+            herdr_browser::ipc::live_consumers(),
+            last_activity_at.elapsed(),
+        ) {
+            shutdown = true;
+            break;
+        }
         std::thread::sleep(capture_poll_sleep(Instant::now(), next_capture_deadline));
     }
     let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
@@ -1601,6 +1639,23 @@ fn dispatch_rpc(
     pending: &mut Vec<(UnixStream, String)>,
 ) -> Result<serde_json::Value> {
     match method {
+        "consumer.acquire" => {
+            Ok(json!({ "consumer_id": herdr_browser::ipc::acquire_consumer() }))
+        }
+        "consumer.renew" => {
+            let consumer_id = p
+                .get("consumer_id")
+                .and_then(|v| v.as_str())
+                .context("consumer_id required")?;
+            Ok(json!({ "renewed": herdr_browser::ipc::renew_consumer(consumer_id) }))
+        }
+        "consumer.release" => {
+            let consumer_id = p
+                .get("consumer_id")
+                .and_then(|v| v.as_str())
+                .context("consumer_id required")?;
+            Ok(json!({ "released": herdr_browser::ipc::release_consumer(consumer_id) }))
+        }
         "tab.create" => {
             let profile = p.get("profile_id").and_then(|v| v.as_str()).unwrap_or("default");
             anyhow::ensure!(
@@ -2279,7 +2334,16 @@ fn dispatch_rpc(
             let origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
             Ok(serde_json::to_value(find_credentials(origin)?)?)
         }
-        "daemon.shutdown" => Ok(json!({ "ok": true })),
+        "daemon.shutdown" => {
+            anyhow::ensure!(
+                herdr_browser::ipc::can_shutdown_daemon(
+                    engine.list_tabs().is_empty(),
+                    herdr_browser::ipc::live_consumers()
+                ),
+                "daemon_in_use: another browser consumer is active"
+            );
+            Ok(json!({ "ok": true }))
+        }
         "settings.get" => Ok(serde_json::to_value(store.get_settings()?)?),
         "settings.set" => {
             let settings: BrowserSettings = serde_json::from_value(p.clone())?;

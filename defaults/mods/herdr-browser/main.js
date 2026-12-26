@@ -2,6 +2,7 @@ import { View, div, svg, shmSurface } from "gpui-kit";
 import { Button, h_flex, Input, InputState, v_flex } from "gpui-base";
 import { checking, exec, focused, nextCommand, panes, props, run, spaces, theme, window } from "herdr";
 import {
+  canPollBrowser,
   shouldPollTabList,
   frameCaptureParams,
   shouldRequestFrameCapture,
@@ -189,6 +190,8 @@ export default class HerdrBrowser extends View {
     this.activateSeq = 0;
     this.inputChain = Promise.resolve();
     this.closed = false;
+    this.consumerId = null;
+    this.lastConsumerRenewAt = 0;
 
     const initialUrl = props()?.url || "https://www.google.com";
     this.pollTick = 0;
@@ -255,6 +258,12 @@ export default class HerdrBrowser extends View {
   }
 
   async fastRpc(method, params, cliFallbackArgs) {
+    if (this.closed && method !== "consumer.release") {
+      throw new Error("browser pane is closed");
+    }
+    if (!this.consumerId && method !== "consumer.acquire" && method !== "consumer.release") {
+      throw new Error("browser consumer lease is missing");
+    }
     if (typeof globalThis.__herdrBrowserRpc === "function") {
       try {
         return await globalThis.__herdrBrowserRpc(method, params || {});
@@ -380,11 +389,20 @@ export default class HerdrBrowser extends View {
   boot(initialUrl, cx) {
     cx.spawn(async (cx) => {
       try {
+        const lease = await this.fastRpc("consumer.acquire", {}, ["consumer", "acquire"]);
+        this.consumerId = lease?.consumer_id || null;
+        if (!this.consumerId) throw new Error("browser consumer lease was not acquired");
+        if (this.closed) {
+          if (this.consumerId) await this.fastRpc("consumer.release", { consumer_id: this.consumerId }, ["consumer", "release", this.consumerId]).catch(() => {});
+          this.consumerId = null;
+          return;
+        }
         const [cfg, profs, list] = await Promise.all([
           this.fastRpc("settings.get", {}, ["settings"]).catch(() => null),
           this.fastRpc("profile.list", {}, ["profile", "list"]).catch(() => null),
           this.fastRpc("tab.list", {}, ["tabs"]),
         ]);
+        if (this.closed) return;
         if (cfg) {
           this.settings = cfg;
           this.appearance = cfg.appearance || "system";
@@ -398,6 +416,7 @@ export default class HerdrBrowser extends View {
           this.activeTabId = list.find((t) => t.active)?.id || list[list.length - 1].id;
           this.lastServerActiveId = this.activeTabId;
         } else {
+          if (this.closed) return;
           const startUrl = initialUrl || cfg?.home_page || "https://www.google.com";
           const tab = await this.fastRpc(
             "tab.create",
@@ -421,9 +440,22 @@ export default class HerdrBrowser extends View {
 
   startPolling(cx) {
     cx.timer.every(16, (cx) => {
-      if (this.closed) return;
-      if (window()?.visible === false) return;
+      if (!canPollBrowser({ closed: this.closed, hasConsumer: Boolean(this.consumerId) })) return;
       this.pollTick++;
+      if (this.consumerId && Date.now() - this.lastConsumerRenewAt >= 500) {
+        this.lastConsumerRenewAt = Date.now();
+        const consumerId = this.consumerId;
+        this.fastRpc("consumer.renew", { consumer_id: consumerId }, ["consumer", "renew", consumerId])
+          .then((result) => {
+            if (!result?.renewed && this.consumerId === consumerId) {
+              this.consumerId = null;
+              this.error = "Lease do navegador expirou; reabra o painel para reconectar.";
+              cx.notify();
+            }
+          })
+          .catch(() => {});
+      }
+      if (window()?.visible === false) return;
       const overlayOpen = this.menuOpen || Boolean(this.modal);
       const tab = this.activeTab();
       const hasBridge = typeof globalThis.__herdrBrowserRpc === "function";
@@ -1401,6 +1433,11 @@ export default class HerdrBrowser extends View {
 
   async close() {
     this.closed = true;
+    const consumerId = this.consumerId;
+    this.consumerId = null;
+    if (consumerId) {
+      await this.fastRpc("consumer.release", { consumer_id: consumerId }, ["consumer", "release", consumerId]).catch(() => {});
+    }
   }
 
   iconBtn(id, icon, tooltip, onClick, t, active = false, disabled = false) {

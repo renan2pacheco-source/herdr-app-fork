@@ -3,10 +3,93 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 
 pub const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::collections::HashMap;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const CONSUMER_LEASE_TTL: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub struct ConsumerLeases {
+    leases: HashMap<String, Instant>,
+}
+
+impl ConsumerLeases {
+    pub fn acquire(&mut self, id: String, now: Instant) {
+        self.leases.insert(id, now);
+    }
+
+    pub fn renew(&mut self, id: &str, now: Instant) -> bool {
+        if let Some(last_seen) = self.leases.get_mut(id) {
+            *last_seen = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release(&mut self, id: &str) -> bool {
+        self.leases.remove(id).is_some()
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) {
+        self.leases
+            .retain(|_, last_seen| now.duration_since(*last_seen) < CONSUMER_LEASE_TTL);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+}
+
+fn consumer_leases() -> &'static Mutex<ConsumerLeases> {
+    static LEASES: OnceLock<Mutex<ConsumerLeases>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(ConsumerLeases::default()))
+}
+
+pub fn acquire_consumer() -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    consumer_leases()
+        .lock()
+        .unwrap()
+        .acquire(id.clone(), Instant::now());
+    id
+}
+
+pub fn renew_consumer(id: &str) -> bool {
+    let now = Instant::now();
+    let mut leases = consumer_leases().lock().unwrap();
+    leases.prune_expired(now);
+    leases.renew(id, now)
+}
+
+pub fn release_consumer(id: &str) -> bool {
+    consumer_leases().lock().unwrap().release(id)
+}
+
+pub fn live_consumers() -> usize {
+    let now = Instant::now();
+    let mut leases = consumer_leases().lock().unwrap();
+    leases.prune_expired(now);
+    leases.leases.len()
+}
+
+pub fn can_shutdown_daemon(no_tabs: bool, consumers: usize) -> bool {
+    no_tabs && consumers == 0
+}
+
+pub fn should_shutdown_daemon(no_tabs: bool, consumers: usize, idle: Duration) -> bool {
+    can_shutdown_daemon(no_tabs, consumers) && idle >= Duration::from_millis(500)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -172,6 +255,52 @@ fn spawn_daemon() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn consumer_lease_keeps_other_panels_alive_and_releases_only_its_own_token() {
+        let now = Instant::now();
+        let mut leases = ConsumerLeases::default();
+        leases.acquire("panel-a".into(), now);
+        leases.acquire("panel-b".into(), now);
+
+        assert!(leases.release("panel-a"));
+        assert!(!leases.is_empty());
+        assert!(!leases.release("unknown"));
+        assert!(leases.renew("panel-b", now + Duration::from_millis(500)));
+        leases.prune_expired(now + Duration::from_millis(1900));
+        assert!(
+            !leases.is_empty(),
+            "renewed consumer must keep daemon alive"
+        );
+    }
+
+    #[test]
+    fn last_consumer_release_and_dead_consumer_expiry_allow_shutdown() {
+        let now = Instant::now();
+        let mut leases = ConsumerLeases::default();
+        leases.acquire("panel".into(), now);
+        assert!(leases.release("panel"));
+        assert!(leases.is_empty());
+
+        leases.acquire("crashed-panel".into(), now);
+        leases.prune_expired(now + CONSUMER_LEASE_TTL);
+        assert!(leases.is_empty());
+    }
+
+    #[test]
+    fn shutdown_requires_no_tabs_no_other_owner_and_idle_grace() {
+        let grace = Duration::from_millis(500);
+        assert!(!should_shutdown_daemon(false, 0, grace));
+        assert!(!should_shutdown_daemon(true, 1, grace));
+        assert!(!should_shutdown_daemon(
+            true,
+            0,
+            grace - Duration::from_millis(1)
+        ));
+        assert!(should_shutdown_daemon(true, 0, grace));
+        assert!(!can_shutdown_daemon(false, 0));
+        assert!(!can_shutdown_daemon(true, 1));
+    }
 
     // One fn for all cases: they share the XDG_RUNTIME_DIR mutation, so they
     // must not run in parallel with each other.
