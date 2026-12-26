@@ -1337,7 +1337,7 @@ fn image_data_accepts_a_uint8_array(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&probe).unwrap();
     std::fs::write(
         probe.join("main.js"),
-        "import { View, imageData } from 'gpui-kit'; export default class Demo extends View { render() { return imageData(new Uint8Array([1, 2, 3])).size(20); } }",
+        "import { View, div, imageData } from 'gpui-kit'; export default class Demo extends View { render() { return div().children([imageData(new Uint8Array([1, 2, 3])).size(20), imageData('<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>').size(20)]); } }",
     )
     .unwrap();
     let window = cx.add_window(|_, _| Empty);
@@ -1358,11 +1358,15 @@ fn image_data_accepts_a_uint8_array(cx: &mut TestAppContext) {
     for (source, expected) in [
         (
             "imageData('not bytes')",
-            "imageData(bytes) expects a Uint8Array",
+            "imageData(text) expects self-contained SVG markup",
+        ),
+        (
+            "imageData('<svg><image href=\"/etc/passwd\"/></svg>')",
+            "imageData(text) expects self-contained SVG markup",
         ),
         (
             "imageData(new Uint8Array(8 * 1024 * 1024 + 1))",
-            "imageData(bytes) exceeds the 8 MiB limit",
+            "imageData(data) exceeds the 8 MiB limit",
         ),
     ] {
         std::fs::write(

@@ -49,6 +49,7 @@ type Rendered = {
   items: (Rendered | string)[];
   id?: string;
   src?: string;
+  data?: Uint8Array | string;
   click?: (event: unknown, cx: unknown) => void;
 };
 
@@ -90,6 +91,7 @@ let record = false;
 let platform = "linux";
 let wslList: { code: number; stdout: string; stderr: string } | Error;
 let execHandler: ((cmd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | null = null;
+let qrTextHandler: ((path: string) => Promise<string | null>) | null = null;
 let appSettings: Record<string, any> = { zoom: 1 };
 const commands: string[] = [];
 let otherLayouts: Record<string, { title?: string }> = {};
@@ -107,6 +109,14 @@ const values: Record<string, any> = {
   svg: (src: string) => {
     const el = makeElement();
     if (record) el.src = src;
+    return el;
+  },
+  imageData: (bytes: Uint8Array | string) => {
+    const el = makeElement();
+    if (record) {
+      el.src = "imageData";
+      el.data = bytes;
+    }
     return el;
   },
   Popup: { new: makeElement },
@@ -130,7 +140,8 @@ const values: Record<string, any> = {
   shared: () => shown.name,
   appHome: () => "/home",
   notify: (n: any) => { disk.toasts.push(n); },
-  readTextFile: async () => {
+  readTextFile: async (path: string) => {
+    if (qrTextHandler && path.endsWith("/qr.svg")) return qrTextHandler(path);
     if (disk.readFail) throw new Error(disk.readFail);
     return disk.raw;
   },
@@ -520,6 +531,8 @@ test("mobile section generates QR only on explicit click, validates qrPath, and 
     mobile_bridge: { enabled: true, mode: "private_wss", private_endpoint: "wss://my-box.ts.net:8443" },
   };
   const execCalls: Array<[string, string[]]> = [];
+  const qrFixture = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><path fill="#000" d="M0 0h1v1H0z"/></svg>';
+  const qrReadPaths: string[] = [];
   let statusPayload: any = {
     ok: true,
     running: true,
@@ -548,6 +561,10 @@ test("mobile section generates QR only on explicit click, validates qrPath, and 
     if (args[0] === "pair") return { code: 0, stdout: JSON.stringify(pairPayload), stderr: "" };
     return { code: 1, stdout: "", stderr: "unexpected" };
   };
+  qrTextHandler = async (path: string) => {
+    qrReadPaths.push(path);
+    return qrFixture;
+  };
   try {
     const view = new Settings();
     await view.loadMobile();
@@ -561,43 +578,78 @@ test("mobile section generates QR only on explicit click, validates qrPath, and 
     pairPayload = { ok: true, hasActiveInvite: true, inviteExpiresAt: Date.now() + 60_000, qrPath: "/tmp/evil/other.svg" };
     await settled((cx) => qrBtn!.click!(null, cx));
     tree = view.mobile({});
-    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    expect(qrReadPaths).toEqual([]);
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && i.src === "imageData")).toEqual([]);
 
     // Valid pair
     pairPayload = { ok: true, hasActiveInvite: true, inviteExpiresAt: Date.now() + 120_000, qrPath: "/tmp/herdr-mobile-bridge/qr.svg" };
     await settled((cx) => qrBtn!.click!(null, cx));
     expect(execCalls.filter(([c]) => c === "herdr-mobile-bridge").at(-1)).toEqual(["herdr-mobile-bridge", ["pair"]]);
+    expect(qrReadPaths).toEqual(["/tmp/herdr-mobile-bridge/qr.svg"]);
     tree = view.mobile({});
-    const svgs = [...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string");
-    expect(svgs.map((s) => s.src)).toEqual(["/tmp/herdr-mobile-bridge/qr.svg"]);
+    const qrImages = [...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && i.src === "imageData");
+    expect(qrImages).toHaveLength(1);
+    expect(qrImages[0].data).toEqual(qrFixture);
 
     // Rotation (inviteExpiresAt mismatch) clears stale QR
     statusPayload = { ...statusPayload, hasActiveInvite: true, inviteExpiresAt: pairPayload.inviteExpiresAt + 5000 };
     await view.loadMobile();
     tree = view.mobile({});
-    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && i.src === "imageData")).toEqual([]);
     const textAfterRotate = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
     expect(textAfterRotate.some((s) => s.includes("Convite atualizado"))).toBe(true);
 
     // Consumed on subsequent status check
-    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() + 60_000 };
+    view.mobileInvite = { qrSvg: qrFixture, expiresAt: Date.now() + 60_000 };
     statusPayload = { ...statusPayload, hasActiveInvite: false, inviteExpiresAt: null };
     await view.loadMobile();
     tree = view.mobile({});
-    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && i.src === "imageData")).toEqual([]);
     const textAfterConsume = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
     expect(textAfterConsume.some((s) => s.includes("Convite utilizado"))).toBe(true);
 
     // Expired at render time
-    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() - 1000 };
+    view.mobileInvite = { qrSvg: qrFixture, expiresAt: Date.now() - 1000 };
     view.mobileInviteState = "active";
     tree = view.mobile({});
-    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && typeof i.src === "string")).toEqual([]);
+    expect([...renderedItems(tree)].filter((i): i is Rendered => typeof i !== "string" && i.src === "imageData")).toEqual([]);
     const textAfterExpire = [...renderedItems(tree)].filter((i) => typeof i === "string") as string[];
     expect(textAfterExpire.some((s) => s.includes("QR expirado"))).toBe(true);
   } finally {
     record = false;
     execHandler = null;
+    qrTextHandler = null;
+    appSettings = { zoom: 1 };
+  }
+});
+
+test("mobile section rejects oversized QR bytes before rendering", async () => {
+  record = true;
+  appSettings = { zoom: 1, mobile_bridge: { enabled: true, mode: "loopback" } };
+  execHandler = async (cmd, args) => {
+    if (cmd === "herdr-mobile-bridge" && args[0] === "status") {
+      return { code: 0, stdout: JSON.stringify({ ok: true, running: true, mode: "loopback", endpoint: "ws://127.0.0.1:9999", devices: [] }), stderr: "" };
+    }
+    if (cmd === "herdr-mobile-bridge" && args[0] === "pair") {
+      return { code: 0, stdout: JSON.stringify({ ok: true, hasActiveInvite: true, inviteExpiresAt: Date.now() + 120_000, qrPath: "/tmp/herdr-mobile-bridge/qr.svg" }), stderr: "" };
+    }
+    if (cmd === "sh") return { code: 0, stdout: "/tmp/herdr-mobile-bridge/qr.svg\n", stderr: "" };
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  qrTextHandler = async () => "x".repeat(1024 * 1024 + 1);
+  try {
+    const view = new Settings();
+    await view.loadMobile();
+    const qrButton = control(view.mobile({}), "st-mobile-generate-qr");
+    await settled((cx) => qrButton!.click!(null, cx));
+    const tree = view.mobile({});
+    expect(view.mobileInvite).toBeNull();
+    expect(view.mobileError).toBe("QR inválido ou indisponível.");
+    expect([...renderedItems(tree)].some((item) => typeof item !== "string" && item.src === "imageData")).toBe(false);
+  } finally {
+    record = false;
+    execHandler = null;
+    qrTextHandler = null;
     appSettings = { zoom: 1 };
   }
 });
@@ -724,7 +776,7 @@ test("mobile section reports expired instead of consumed after TTL and drops sta
     expect(control(tree, "st-mobile-revoke-confirm-0")).toBeUndefined();
 
     // Status reporting inactive after the local invite TTL is expiry, not consumption.
-    view.mobileInvite = { qrPath: "/tmp/herdr-mobile-bridge/qr.svg", expiresAt: Date.now() - 1000 };
+    view.mobileInvite = { qrSvg: "<svg/>", expiresAt: Date.now() - 1000 };
     view.mobileInviteState = "active";
     await view.loadMobile();
     expect(view.mobileInviteState).toBe("expired");

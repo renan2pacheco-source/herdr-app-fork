@@ -1,11 +1,12 @@
 // App-owned settings mod. Writes changes immediately; no Save step.
 
-import { View, div, svg, image } from "gpui-kit";
+import { View, div, svg, image, imageData } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { localAgentInventory, hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
 import { alertEnabled, toggleAlert } from "./alert-policy.js";
 
 const I = (name) => `frame/settings/${name}.svg`;
+const MAX_MOBILE_QR_BYTES = 1024 * 1024;
 
 const SECTIONS = [
   { id: "look", title: "Look", icon: "palette" },
@@ -91,6 +92,18 @@ async function verifySafeQrPath(qrPath) {
     ]);
     const resolved = (out && out.code === 0 ? out.stdout : "").trim();
     return resolved && resolved === qrPath ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readSafeQrSvg(qrPath) {
+  try {
+    const svgText = await readTextFile(qrPath);
+    if (typeof svgText !== "string" || svgText.length === 0 || svgText.length > MAX_MOBILE_QR_BYTES) {
+      return null;
+    }
+    return svgText;
   } catch {
     return null;
   }
@@ -2090,7 +2103,19 @@ export default class Settings extends View {
         this.mobileError = "Resposta de pareamento inválida ou caminho de QR inseguro.";
         return;
       }
-      this.mobileInvite = { qrPath: safeQrPath, expiresAt: data.inviteExpiresAt };
+      const qrSvg = await readSafeQrSvg(safeQrPath);
+      const afterRead = readMobileBridgeConfig();
+      if (!afterRead.enabled || !afterRead.endpointOk || afterRead.fingerprint !== fpBefore) {
+        this.clearMobileState();
+        return;
+      }
+      if (this.mobileEpoch !== epoch) return;
+      if (!qrSvg || data.inviteExpiresAt <= Date.now()) {
+        this.mobileInvite = null;
+        this.mobileError = "QR inválido ou indisponível.";
+        return;
+      }
+      this.mobileInvite = { qrSvg, expiresAt: data.inviteExpiresAt };
       this.mobileInviteState = "active";
     } catch {
       this.mobileInvite = null;
@@ -2225,7 +2250,7 @@ export default class Settings extends View {
             t,
             "QR de pareamento",
             `QR de uso único válido por ${ttlSec}s.`,
-            div().p(8).rounded(6).bg("#ffffff").child(svg(this.mobileInvite.qrPath).w(180).h(180)),
+            div().p(8).rounded(6).bg("#ffffff").child(imageData(this.mobileInvite.qrSvg).w(180).h(180)),
           ),
         );
       }

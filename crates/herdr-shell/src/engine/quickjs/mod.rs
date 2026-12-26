@@ -9256,20 +9256,41 @@ fn image_data_constructor<'js>(
     value: Value<'js>,
 ) -> JsResult<SpecId> {
     const MAX_IMAGE_DATA_BYTES: usize = 8 * 1024 * 1024;
-    let typed_array = TypedArray::<u8>::from_js(&ctx, value)
-        .map_err(|_| Exception::throw_type(&ctx, "imageData(bytes) expects a Uint8Array"))?;
-    let bytes = typed_array
-        .as_bytes()
-        .ok_or_else(|| {
+    let bytes = if value.is_string() {
+        let text = String::from_js(&ctx, value)?;
+        if text.len() > MAX_IMAGE_DATA_BYTES {
+            return Err(Exception::throw_range(
+                &ctx, "imageData(data) exceeds the 8 MiB limit",
+            ));
+        }
+        let bytes = text.into_bytes();
+        if !crate::spec::is_safe_svg_image_data(&bytes) {
+            return Err(Exception::throw_type(
+                &ctx,
+                "imageData(text) expects self-contained SVG markup",
+            ));
+        }
+        bytes
+    } else {
+        let typed_array = TypedArray::<u8>::from_js(&ctx, value)
+            .map_err(|_| Exception::throw_type(&ctx, "imageData(data) expects SVG text or a Uint8Array"))?;
+        let bytes = typed_array.as_bytes().ok_or_else(|| {
             Exception::throw_type(&ctx, "imageData(bytes) received a detached Uint8Array")
         })?;
-    if bytes.len() > MAX_IMAGE_DATA_BYTES {
-        return Err(Exception::throw_range(
-            &ctx,
-            "imageData(bytes) exceeds the 8 MiB limit",
-        ));
-    }
-    Ok(upgrade(runtime, &ctx)?.push_node(Component::ImageData(bytes.to_vec())))
+        if bytes.len() > MAX_IMAGE_DATA_BYTES {
+            return Err(Exception::throw_range(
+                &ctx, "imageData(data) exceeds the 8 MiB limit",
+            ));
+        }
+        if crate::spec::is_svg_image_data(bytes) && !crate::spec::is_safe_svg_image_data(bytes) {
+            return Err(Exception::throw_type(
+                &ctx,
+                "imageData(bytes) SVG must be self-contained",
+            ));
+        }
+        bytes.to_vec()
+    };
+    Ok(upgrade(runtime, &ctx)?.push_node(Component::ImageData(bytes)))
 }
 
 fn video_frame_constructor<'js>(

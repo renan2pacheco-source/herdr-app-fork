@@ -1522,7 +1522,8 @@ Once a file's style is known, call `state.set_tab_size(4, false)`.
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
 For decoded pixels, return `videoFrame(width, height, rgba)` from a retained
 view's `render()`: it accepts exactly `width * height * 4` RGBA bytes (up to
-8 MiB) and prepares them off the UI thread. For encoded PNG/JPEG use `imageData(bytes)`.
+8 MiB) and prepares them off the UI thread. For encoded PNG/JPEG use `imageData(bytes)`;
+for self-contained SVG markup, use `imageData(svgText)` (external references are rejected).
 The full surface is in `gpui-kit.d.ts` next to this file.
 
 ### The `herdr` module

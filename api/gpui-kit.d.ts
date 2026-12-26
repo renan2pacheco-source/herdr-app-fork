@@ -20341,8 +20341,11 @@ declare module "gpui-kit" {
    */
   export function image(path: string): NativeElement;
 
-  /** A PNG or JPEG image from encoded bytes, without loading it from disk. */
-  export function imageData(bytes: Uint8Array): NativeElement;
+  /**
+   * A full-color PNG or JPEG image from encoded bytes, or SVG markup from a string.
+   * Images are rendered from memory, without loading a path from disk.
+   */
+  export function imageData(data: Uint8Array | string): NativeElement;
 
   /**
    * A raw RGBA8 frame for a retained view, prepared off the UI thread.

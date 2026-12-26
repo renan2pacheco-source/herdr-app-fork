@@ -380,7 +380,7 @@ pub(crate) enum Component {
     AvatarFallback,
     /// A full-color image, loaded from the application's own directory.
     Image(String),
-    /// A PNG or JPEG image supplied directly as bytes by the script.
+    /// A full-color PNG/JPEG image or self-contained SVG supplied directly by the script.
     ImageData(Vec<u8>),
     /// Raw pixels converted once per retained description.
     VideoFrame(Rc<VideoFrameSpec>),
@@ -521,6 +521,39 @@ pub(crate) enum Component {
     /// item it draws, so rows need not state a height; `uniform_list` measures
     /// one and places the rest by it. See [`ListSpec`].
     List(Rc<ListSpec>),
+}
+
+pub(crate) fn is_svg_image_data(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        let text = text.trim_start_matches('\u{feff}').trim_start();
+        text.starts_with("<svg") || text.starts_with("<?xml")
+    })
+}
+
+pub(crate) fn is_safe_svg_image_data(bytes: &[u8]) -> bool {
+    if !is_svg_image_data(bytes) {
+        return false;
+    }
+    let Some(text) = std::str::from_utf8(bytes).ok() else {
+        return false;
+    };
+    let lowercase = text.to_ascii_lowercase();
+    ![
+        "href",
+        "url(",
+        "<!doctype",
+        "<!entity",
+        "<script",
+        "<image",
+        "<use",
+        "<style",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+    ]
+    .iter()
+    .any(|marker| lowercase.contains(marker))
 }
 
 #[derive(Clone, Debug, PartialEq)]

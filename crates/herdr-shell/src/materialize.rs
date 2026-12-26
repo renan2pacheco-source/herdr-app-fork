@@ -74,6 +74,44 @@ thread_local! {
     static FACTORY_MATERIALIZE_ERRORS: RefCell<Vec<Option<anyhow::Error>>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+mod image_data_format_tests {
+    use super::image_data_format;
+
+    #[test]
+    fn image_data_recognizes_svg_bytes_without_changing_png_or_jpeg() {
+        assert!(matches!(
+            image_data_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            gpui::ImageFormat::Svg
+        ));
+        assert!(matches!(
+            image_data_format(b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            gpui::ImageFormat::Svg
+        ));
+        assert!(matches!(
+            image_data_format(b"\x89PNG\r\n\x1a\n"),
+            gpui::ImageFormat::Png
+        ));
+        assert!(matches!(
+            image_data_format(b"\xff\xd8\xff"),
+            gpui::ImageFormat::Jpeg
+        ));
+    }
+
+    #[test]
+    fn image_data_rejects_svg_external_resource_references() {
+        assert!(crate::spec::is_safe_svg_image_data(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>"
+        ));
+        assert!(!crate::spec::is_safe_svg_image_data(
+            b"<svg><image href=\"/etc/passwd\"/></svg>"
+        ));
+        assert!(!crate::spec::is_safe_svg_image_data(
+            b"<svg><rect style=\"fill:url(http://example.invalid/a)\"/></svg>"
+        ));
+    }
+}
+
 /// Runs `build`, turning the first registered-component failure inside it into
 /// an `Err`.
 fn with_error_frame(build: impl FnOnce() -> AnyElement) -> anyhow::Result<AnyElement> {
@@ -1816,11 +1854,7 @@ fn materialize_media_component(
         }
         Component::ImageData(bytes) => {
             warn_unhonoured_a11y(&behavior, "imageData", &[]);
-            let format = if bytes.starts_with(&[0xff, 0xd8]) {
-                gpui::ImageFormat::Jpeg
-            } else {
-                gpui::ImageFormat::Png
-            };
+            let format = image_data_format(&bytes);
             let source = gpui::ImageSource::Image(Arc::new(gpui::Image::from_bytes(format, bytes)));
             let mut image = gpui::img(source).id(element_id(id, behavior.key.clone()));
             image.style().refine(&refinement);
@@ -1902,6 +1936,17 @@ fn materialize_media_component(
             .into_any_element()
         }
         _ => unreachable!(),
+    }
+}
+
+fn image_data_format(bytes: &[u8]) -> gpui::ImageFormat {
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return gpui::ImageFormat::Jpeg;
+    }
+    if crate::spec::is_svg_image_data(bytes) {
+        gpui::ImageFormat::Svg
+    } else {
+        gpui::ImageFormat::Png
     }
 }
 
