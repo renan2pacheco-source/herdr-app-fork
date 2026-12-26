@@ -462,15 +462,30 @@ export default class HerdrBrowser extends View {
             );
             if (Array.isArray(list)) {
               const selected = list.find((t) => t.id === this.activeTabId) || list.find((t) => t.active) || list[0];
-              if (selected?.frame_seq > 0 && selected.frame_seq !== this.lastFrameSeq) {
+              const frameSeqChanged = selected?.frame_seq > 0 && selected.frame_seq !== this.lastFrameSeq;
+              if (frameSeqChanged) {
                 this.lastFrameSeq = selected.frame_seq;
                 this.lastFrameAt = Date.now();
+                console.debug("herdr-browser phase", {
+                  phase: "frame_seq_observed",
+                  tab_id: selected.id,
+                  frame_seq: selected.frame_seq,
+                  timestamp_unix_ms: Date.now(),
+                });
               }
               const nextFrameSig = selected
                 ? `${selected.id}|${selected.frame_seq ?? ""}|${selected.is_loading ? 1 : 0}`
                 : "";
               if (nextFrameSig !== this.lastFrameSig) {
                 this.lastFrameSig = nextFrameSig;
+                if (frameSeqChanged) {
+                  console.debug("herdr-browser phase", {
+                    phase: "frame_seq_notify",
+                    tab_id: selected.id,
+                    frame_seq: selected.frame_seq,
+                    timestamp_unix_ms: Date.now(),
+                  });
+                }
                 const localSelected = this.tabs.find((t) => t.id === selected?.id);
                 if (localSelected) localSelected.frame_seq = selected.frame_seq;
                 cx.notify();

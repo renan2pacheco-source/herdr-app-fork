@@ -390,6 +390,7 @@ pub(crate) struct DecodedVideoFrame {
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SERVER_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrcpySessionStatus {
@@ -1021,20 +1022,201 @@ impl Drop for TempServerArtifact {
 }
 
 fn materialize_scrcpy_server(session_id: u64) -> Result<TempServerArtifact, String> {
-    let path = std::env::temp_dir().join(format!(
-        "herdr-scrcpy-server-{}-{session_id}.jar",
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|_| "creating the temporary scrcpy server file failed".to_owned())?;
-    if let Err(error) = file.write_all(SCRCPY_SERVER_24).and_then(|()| file.flush()) {
-        let _ = std::fs::remove_file(&path);
-        return Err(format!("writing the scrcpy server file failed: {error}"));
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    materialize_scrcpy_server_in(
+        session_id,
+        SCRCPY_SERVER_24,
+        runtime.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn materialize_scrcpy_server_in(
+    session_id: u64,
+    server: &[u8],
+    runtime: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Result<TempServerArtifact, String> {
+    materialize_scrcpy_server_with_writer(
+        session_id,
+        server,
+        runtime,
+        home,
+        create_unique_scrcpy_server,
+    )
+}
+
+fn materialize_scrcpy_server_with_writer(
+    session_id: u64,
+    server: &[u8],
+    runtime: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    create: impl Fn(&std::path::Path, u64, &[u8]) -> std::io::Result<TempServerArtifact>,
+) -> Result<TempServerArtifact, String> {
+    let mut failures = Vec::new();
+    if let Some(runtime) = runtime {
+        match ensure_private_child(runtime, "herdr-scrcpy-server", true)
+            .and_then(|dir| create(&dir, session_id, server))
+        {
+            Ok(artifact) => return Ok(artifact),
+            Err(error) => failures.push(format!("runtime {}: {error}", runtime.display())),
+        }
     }
-    Ok(TempServerArtifact(path))
+    if let Some(home) = home {
+        match home_scrcpy_server_dir(home).and_then(|dir| create(&dir, session_id, server)) {
+            Ok(artifact) => return Ok(artifact),
+            Err(error) => failures.push(format!("home cache {}: {error}", home.display())),
+        }
+    }
+    if failures.is_empty() {
+        return Err(
+            "cannot create a private scrcpy server file: set XDG_RUNTIME_DIR or HOME to an absolute user directory"
+                .to_owned(),
+        );
+    }
+    Err(format!(
+        "cannot create the temporary scrcpy server; check XDG_RUNTIME_DIR and HOME/.cache permissions and quota ({})",
+        failures.join("; ")
+    ))
+}
+
+fn home_scrcpy_server_dir(home: &std::path::Path) -> std::io::Result<PathBuf> {
+    validate_server_directory(home, false)?;
+    #[cfg(windows)]
+    let cache = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData/Local"));
+    #[cfg(not(windows))]
+    let cache = home.join(".cache");
+    match create_private_directory(&cache) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    validate_server_directory(&cache, false)?;
+    ensure_private_child(&cache, "herdr-scrcpy-server", false)
+}
+
+fn ensure_private_child(
+    parent: &std::path::Path,
+    child: &str,
+    parent_private: bool,
+) -> std::io::Result<PathBuf> {
+    validate_server_directory(parent, parent_private)?;
+    let path = parent.join(child);
+    match create_private_directory(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    validate_server_directory(&path, true)?;
+    Ok(path)
+}
+
+fn create_private_directory(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
+fn validate_server_directory(path: &std::path::Path, private: bool) -> std::io::Result<()> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} must be an absolute path", path.display()),
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a real directory", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not owned by the current user", path.display()),
+            ));
+        }
+        let mode = metadata.mode();
+        let unsafe_bits = if private { 0o077 } else { 0o022 };
+        if mode & unsafe_bits != 0 || mode & 0o300 != 0o300 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} has unsafe or non-writable permissions", path.display()),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if metadata.permissions().readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn create_unique_scrcpy_server(
+    directory: &std::path::Path,
+    session_id: u64,
+    server: &[u8],
+) -> std::io::Result<TempServerArtifact> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..16 {
+        let nonce = NEXT_SERVER_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "herdr-scrcpy-server-{}-{session_id}-{timestamp}-{nonce}.jar",
+            std::process::id()
+        ));
+        match create_scrcpy_server_file(&path, server) {
+            Ok(artifact) => return Ok(artifact),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find an unused scrcpy server filename after 16 attempts",
+    ))
+}
+
+fn create_scrcpy_server_file(
+    path: &std::path::Path,
+    server: &[u8],
+) -> std::io::Result<TempServerArtifact> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let artifact = TempServerArtifact(path.to_path_buf());
+    if let Err(error) = file.write_all(server).and_then(|()| file.flush()) {
+        drop(file);
+        drop(artifact);
+        return Err(error);
+    }
+    Ok(artifact)
 }
 
 fn run_adb(
@@ -2551,5 +2733,124 @@ mod tests {
         assert!(parser.push(&zero).is_err());
         assert_eq!(parser.pending_len(), 0);
         assert!(parser.push(&packet(0, 8, &[0x43])).is_ok());
+    }
+
+    #[test]
+    fn lifecycle_scrcpy_server_prefers_private_runtime_and_cleans_up() {
+        let runtime = tempfile::tempdir().expect("runtime root");
+        let home = tempfile::tempdir().expect("home");
+        let artifact = materialize_scrcpy_server_in(
+            47,
+            SCRCPY_SERVER_24,
+            Some(runtime.path()),
+            Some(home.path()),
+        )
+        .expect("private runtime artifact");
+        assert!(
+            artifact
+                .0
+                .starts_with(runtime.path().join("herdr-scrcpy-server"))
+        );
+        assert_eq!(std::fs::read(&artifact.0).unwrap(), SCRCPY_SERVER_24);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(artifact.0.parent().unwrap())
+                .unwrap()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let path = artifact.0.clone();
+        drop(artifact);
+        assert!(!path.exists(), "RAII removes the temporary server file");
+    }
+
+    #[test]
+    fn lifecycle_scrcpy_server_names_do_not_collide_for_same_session() {
+        let runtime = tempfile::tempdir().expect("runtime root");
+        let home = tempfile::tempdir().expect("home");
+        let first = materialize_scrcpy_server_in(
+            50,
+            SCRCPY_SERVER_24,
+            Some(runtime.path()),
+            Some(home.path()),
+        )
+        .expect("first artifact");
+        let second = materialize_scrcpy_server_in(
+            50,
+            SCRCPY_SERVER_24,
+            Some(runtime.path()),
+            Some(home.path()),
+        )
+        .expect("second artifact");
+        assert_ne!(first.0, second.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_scrcpy_server_rejects_symlinked_runtime_and_falls_back_home() {
+        use std::os::unix::fs::symlink;
+
+        let runtime_target = tempfile::tempdir().expect("runtime target");
+        let runtime_parent = tempfile::tempdir().expect("runtime parent");
+        let runtime_link = runtime_parent.path().join("runtime-link");
+        symlink(runtime_target.path(), &runtime_link).expect("runtime symlink");
+        let home = tempfile::tempdir().expect("home");
+        let artifact = materialize_scrcpy_server_in(
+            48,
+            SCRCPY_SERVER_24,
+            Some(&runtime_link),
+            Some(home.path()),
+        )
+        .expect("home fallback");
+
+        assert!(
+            artifact
+                .0
+                .starts_with(home.path().join(".cache/herdr-scrcpy-server"))
+        );
+        assert!(!runtime_target.path().join("herdr-scrcpy-server").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_scrcpy_server_exclusive_create_does_not_follow_file_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let target = directory.path().join("target.jar");
+        let link = directory.path().join("candidate.jar");
+        std::fs::write(&target, b"sentinel").unwrap();
+        symlink(&target, &link).expect("artifact symlink");
+
+        assert!(create_scrcpy_server_file(&link, b"server").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_scrcpy_server_falls_back_home_after_runtime_quota_error() {
+        let runtime = tempfile::tempdir().expect("runtime root");
+        let home = tempfile::tempdir().expect("home");
+        let runtime_artifact_dir = runtime.path().join("herdr-scrcpy-server");
+        let artifact = materialize_scrcpy_server_with_writer(
+            49,
+            SCRCPY_SERVER_24,
+            Some(runtime.path()),
+            Some(home.path()),
+            |directory, session_id, server| {
+                if directory == runtime_artifact_dir.as_path() {
+                    return Err(std::io::Error::from_raw_os_error(libc::EDQUOT));
+                }
+                create_unique_scrcpy_server(directory, session_id, server)
+            },
+        )
+        .expect("home cache fallback after EDQUOT");
+
+        assert!(
+            artifact
+                .0
+                .starts_with(home.path().join(".cache/herdr-scrcpy-server"))
+        );
     }
 }
