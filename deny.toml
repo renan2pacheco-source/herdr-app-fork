@@ -29,6 +29,11 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# ffmpeg-sys-next (optional android-video-ffmpeg feature of herdr-shell)
+# is WTFPL-licensed; permissive, scoped exception instead of a blanket allow.
+exceptions = [
+    { allow = ["WTFPL"], name = "ffmpeg-sys-next" },
+]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
