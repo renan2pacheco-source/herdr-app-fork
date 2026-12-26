@@ -88,7 +88,7 @@ pub fn start() {
         use std::io::Write;
         let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
         let mut last = [0u64; 8];
-        let mut presentation_samples = std::collections::VecDeque::new();
+        let mut presentation_samples: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
