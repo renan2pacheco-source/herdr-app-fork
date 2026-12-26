@@ -100,23 +100,51 @@ pub fn send_rpc_with_timeout(
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     let path = socket_path();
-    let mut stream = UnixStream::connect(&path).or_else(|_| {
-        spawn_daemon().map_err(std::io::Error::other)?;
-        // Cold GTK/WebKit start can take seconds; retry with backoff up to the request timeout (cap 10s).
-        let deadline = std::time::Instant::now()
-            + timeout.min(Duration::from_secs(10)).max(Duration::from_millis(500));
-        let mut delay = Duration::from_millis(50);
-        loop {
-            if let Ok(s) = UnixStream::connect(&path) {
-                return Ok(s);
-            }
-            if std::time::Instant::now() >= deadline {
-                return UnixStream::connect(&path);
-            }
-            std::thread::sleep(delay);
-            delay = (delay * 2).min(Duration::from_millis(500));
-        }
-    })?;
+    let mut stream = connect_or_start(&path, timeout, spawn_daemon)?;
+    rpc_on_stream(&mut stream, method, params, timeout)
+}
+
+pub fn send_shutdown_rpc() -> Result<serde_json::Value> {
+    send_shutdown_rpc_at(&socket_path())
+}
+
+fn send_shutdown_rpc_at(path: &std::path::Path) -> Result<serde_json::Value> {
+    let Some(mut stream) = connect_shutdown(path)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = RpcRequest {
+        id: 1,
+        method: "daemon.shutdown".to_owned(),
+        params: serde_json::json!({}),
+    };
+    let line = serde_json::to_string(&request)? + "\n";
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    let response: RpcResponse = serde_json::from_str(&response).context("invalid RPC reply")?;
+    if response.ok {
+        Ok(response.result.unwrap_or(serde_json::Value::Null))
+    } else {
+        anyhow::bail!(response.error.unwrap_or_else(|| "unknown error".to_owned()))
+    }
+}
+
+fn connect_shutdown(path: &std::path::Path) -> Result<Option<UnixStream>> {
+    match UnixStream::connect(path) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn rpc_on_stream(
+    stream: &mut UnixStream,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     stream.set_read_timeout(Some(timeout))?;
     let req = RpcRequest {
         id: 1,
@@ -139,6 +167,62 @@ pub fn send_rpc_with_timeout(
         Ok(resp.result.unwrap_or(serde_json::Value::Null))
     } else {
         anyhow::bail!(resp.error.unwrap_or_else(|| "unknown error".to_owned()))
+    }
+}
+
+fn rpc_with_start(
+    method: &str,
+    path: &std::path::Path,
+    timeout: Duration,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<serde_json::Value> {
+    let mut stream = connect_or_start(path, timeout, start)?;
+    rpc_on_stream(&mut stream, method, serde_json::json!({}), timeout)
+}
+
+fn connect_or_start(
+    path: &std::path::Path,
+    timeout: Duration,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<UnixStream> {
+    if let Ok(stream) = UnixStream::connect(path) {
+        return Ok(stream);
+    }
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    use std::os::fd::AsRawFd;
+    anyhow::ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0,
+        "locking browser daemon startup"
+    );
+
+    if let Ok(stream) = UnixStream::connect(path) {
+        return Ok(stream);
+    }
+    start()?;
+    let deadline = std::time::Instant::now()
+        + timeout.min(Duration::from_secs(10)).max(Duration::from_millis(500));
+    let mut delay = Duration::from_millis(50);
+    loop {
+        if let Ok(stream) = UnixStream::connect(path) {
+            return Ok(stream);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "browser daemon socket did not appear",
+            )
+            .into());
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(500));
     }
 }
 
@@ -172,6 +256,65 @@ fn spawn_daemon() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn lifecycle_shutdown_missing_socket_does_not_start_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("browser.sock");
+        assert_eq!(
+            send_shutdown_rpc_at(&path).expect("idempotent shutdown"),
+            serde_json::Value::Null
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn lifecycle_concurrent_cold_starts_start_only_one_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("browser.sock");
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            let starts = starts.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                rpc_with_start("tabs.list", &path, Duration::from_secs(2), || {
+                    starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let listener = UnixListener::bind(&path)?;
+                    std::thread::spawn(move || {
+                        for _ in 0..2 {
+                            let (mut stream, _) = listener.accept().expect("accept");
+                            let mut request = String::new();
+                            BufReader::new(&mut stream)
+                                .read_line(&mut request)
+                                .expect("read request");
+                            let reply = RpcResponse {
+                                id: 1,
+                                ok: true,
+                                result: Some(serde_json::Value::Null),
+                                error: None,
+                            };
+                            writeln!(
+                                stream,
+                                "{}",
+                                serde_json::to_string(&reply).expect("serialize")
+                            )
+                            .expect("reply");
+                        }
+                    });
+                    Ok(())
+                })
+            }));
+        }
+        barrier.wait();
+        for worker in workers {
+            let _ = worker.join().expect("worker");
+        }
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     // One fn for all cases: they share the XDG_RUNTIME_DIR mutation, so they
     // must not run in parallel with each other.
