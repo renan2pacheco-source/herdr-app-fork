@@ -459,17 +459,25 @@ export async function startLoopbackMobileBridge(
     return svg;
   };
 
-  const pairingUrl = issueOnStart ? buildOfferUrl(currentInvite.token) : "";
-  const qrSvg = issueOnStart ? await writeQrIfConfigured(pairingUrl) : "";
+  let currentPairingUrl = issueOnStart ? buildOfferUrl(currentInvite.token) : "";
+  let currentQrSvg = issueOnStart ? await writeQrIfConfigured(currentPairingUrl) : "";
 
   return {
     endpoint,
     advertisedEndpoint,
     publicKeyB64,
-    oneTimeToken: currentInvite.token,
-    expiresAt: currentInvite.expiresAt,
-    pairingUrl,
-    qrSvg,
+    get oneTimeToken() {
+      return currentInvite.token;
+    },
+    get expiresAt() {
+      return currentInvite.expiresAt;
+    },
+    get pairingUrl() {
+      return currentPairingUrl;
+    },
+    get qrSvg() {
+      return currentQrSvg;
+    },
     hasActiveInvite() {
       return !currentInvite.consumed && currentInvite.token.length > 0 && now() <= currentInvite.expiresAt;
     },
@@ -486,6 +494,8 @@ export async function startLoopbackMobileBridge(
       };
       const nextUrl = buildOfferUrl(currentInvite.token);
       const nextSvg = await writeQrIfConfigured(nextUrl);
+      currentPairingUrl = nextUrl;
+      currentQrSvg = nextSvg;
       return {
         oneTimeToken: currentInvite.token,
         expiresAt: currentInvite.expiresAt,

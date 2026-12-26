@@ -212,10 +212,17 @@ exit 2
     const pairJson = JSON.parse(pairOut);
     expect(pairJson.ok).toBe(true);
     expect(pairJson.hasActiveInvite).toBe(true);
+    expect(pairJson.inviteExpiresAt).toBeGreaterThan(Date.now());
     expect(pairOut).not.toContain("orca://");
     expect(existsSync(join(stateDir, "qr.svg"))).toBe(true);
     expect(statSync(join(stateDir, "qr.svg")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(stateDir, "qr.svg"), "utf8")).toContain("<svg");
+    const statusAfterPair = JSON.parse(
+      new TextDecoder().decode(
+        Bun.spawnSync(["bun", "run", join(import.meta.dir, "launcher.ts"), "status", "--state-dir", stateDir]).stdout,
+      ),
+    );
+    expect(statusAfterPair.inviteExpiresAt).toBe(pairJson.inviteExpiresAt);
 
     // Verify second start on active stateDir is rejected without removing control.sock, qr.svg, or duplicating identity.
     const stateJson = JSON.parse(readFileSync(join(stateDir, "mobile-bridge-state.json"), "utf8"));

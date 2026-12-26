@@ -47,6 +47,22 @@ afterEach(async () => {
 });
 
 describe("mobile bridge opt-in, config, 0600 persistence & security", () => {
+  it("exposes the current invite expiry after issuing an on-demand invite", async () => {
+    const nowMs = 1_700_000_000_000;
+    const bridge = await startLoopbackMobileBridge({
+      issueOnStart: false,
+      now: () => nowMs,
+      ttlMs: 60_000,
+      runHcReadOnly: async () => ({ spaces: [] }),
+    });
+    bridges.push(bridge);
+
+    expect(bridge.expiresAt).toBe(0);
+    const invite = await bridge.issueInvite();
+    expect(invite.expiresAt).toBeGreaterThan(nowMs);
+    expect(bridge.expiresAt).toBe(invite.expiresAt);
+  });
+
   it("is disabled by default and validates private WSS/Tailscale endpoints strictly", async () => {
     expect(DEFAULT_MOBILE_BRIDGE_CONFIG.enabled).toBe(false);
     await expect(
