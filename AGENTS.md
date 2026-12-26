@@ -75,6 +75,10 @@ names every command and settings.json key; the rest is on you. Keep it a
 map with rules and short examples: the `.d.ts` files are generated and are
 the full API.
 
+## Design e QA visual
+
+Antes de alterar interface, mods, temas ou layouts, leia [DESIGN.md](DESIGN.md) e use a skill compartilhada `project-design-system`. Preserve o layout e estado dos agentes, use tokens dinâmicos e não altere a fonte terminal para ajustar a UI. Valide render real, screenshots sintéticas antes/depois e troca tema escuro/claro em bancada isolada, incluindo foco, telas compactas e ausência de erros; nunca capture dados privados. Respeite o lock único de build da política acima, sem reiniciar app/Core reais. Se faltar evidência visual, declare o bloqueio em vez de afirmar conclusão.
+
 ## What ships in the box
 
 `defaults/` is built into the app: mods, `layouts/*.json`, `keys.json`
