@@ -40,6 +40,22 @@ Close a space and end its terminals (asks first unless confirmed).
 | `id` | no |
 | `confirmed` | no |
 
+## `space.sleep`
+
+End a space's terminal trees while keeping its space, tabs and panes for later.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+
+## `space.wake`
+
+Restart a sleeping space's terminal panes in their saved folders and resume known agents.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+
 ## `space.rename`
 
 Rename a space (asks the person when no name; an empty name: called after where its first terminal is again).
@@ -384,6 +400,36 @@ Search the focused terminal's screen and scrollback; the find bar and query stay
 
 No arguments.
 
+## `file.open`
+
+Open a file preview tab in the `files` mod (optional 1-based line, target space, and focus, default true).
+
+| Argument | Required |
+|---|---|
+| `path` | yes |
+| `line` | no |
+| `space` | no |
+| `focus` | no |
+
+## `file.diff`
+
+Open a diff view tab in the `changes` mod (optional path, target space, and focus, default true).
+
+| Argument | Required |
+|---|---|
+| `path` | no |
+| `space` | no |
+| `focus` | no |
+
+## `file.open_changed`
+
+Open the `changes` mod tab showing changed files in the space (optional target space and focus, default true).
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+| `focus` | no |
+
 ## `agent.focus`
 
 Show an agent (sub-agents too).
@@ -513,6 +559,65 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `panel.open`
+
+Show the side panel on a space (default: active) and select its child (files, changes, browser, herdr-sim).
+
+| Argument | Required |
+|---|---|
+| `child` | yes |
+| `space` | no |
+| `focus` | no |
+
+## `panel.close`
+
+Hide the side panel on a space (default: active).
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+
+## `panel.select`
+
+Select a child in the side panel stack without changing visibility.
+
+| Argument | Required |
+|---|---|
+| `child` | yes |
+| `space` | no |
+
+## `simulator.bind`
+
+Bind an Android device or AVD target to a space and optionally connect.
+
+| Argument | Required |
+|---|---|
+| `target` | yes |
+| `space` | no |
+| `connect` | no |
+
+## `simulator.unbind`
+
+Clear the bound Android device or AVD target for a space.
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+
+## `simulator.reconnect`
+
+Reconnect the simulator stream for a space.
+
+| Argument | Required |
+|---|---|
+| `space` | no |
+
+## `mobile.pair`
+
+Open the Mobile Pairing panel (disabled by default until mobile_bridge opt-in and a private transport endpoint are configured).
+
+No arguments.
+
 ## `app.help`
 
 Toggle the keys dialog.
@@ -548,7 +653,7 @@ No arguments.
 
 ## `app.settings`
 
-Open Settings. Sections are look, machines, alerts, updates, privacy, and keyboard (macOS only).
+Open Settings. Sections are look, agents, machines, integrations, alerts, updates, privacy, and keyboard (macOS only).
 
 | Argument | Required |
 |---|---|
