@@ -832,24 +832,17 @@ impl WebKitEngine {
                     if tab.bgra_buf.len() != needed {
                         tab.bgra_buf.resize(needed, 0);
                     }
-                    let row_bytes = w as usize * channels;
-                    if channels == 4 {
-                        for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
-                            let src_row = &src[y * rowstride..y * rowstride + row_bytes];
-                            for (px, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                                dst.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
-                            }
-                        }
-                    } else {
-                        for (y, dst_row) in tab.bgra_buf.chunks_exact_mut(w as usize * 4).enumerate() {
-                            let src_row = &src[y * rowstride..y * rowstride + row_bytes];
-                            for (px, dst) in src_row.chunks_exact(channels).zip(dst_row.chunks_exact_mut(4)) {
-                                dst[0] = px[2];
-                                dst[1] = px[1];
-                                dst[2] = px[0];
-                                dst[3] = 255;
-                            }
-                        }
+                    let copied = copy_pixbuf_to_bgra(
+                        src,
+                        w as usize,
+                        h as usize,
+                        channels,
+                        rowstride,
+                        &mut tab.bgra_buf,
+                    );
+                    if !copied {
+                        eprintln!("herdr-browser: invalid Pixbuf dimensions or pixel layout");
+                        continue;
                     }
                     if let Some(started) = copy_started {
                         capture_stage_samples
@@ -2390,6 +2383,52 @@ fn copy_cairo_rows(src: &[u8], width: usize, height: usize, stride: usize, dst: 
     }
 }
 
+fn copy_pixbuf_to_bgra(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    rowstride: usize,
+    dst: &mut [u8],
+) -> bool {
+    if !matches!(channels, 3 | 4) {
+        return false;
+    }
+    let Some(src_row_bytes) = width.checked_mul(channels) else {
+        return false;
+    };
+    let Some(dst_row_bytes) = width.checked_mul(4) else {
+        return false;
+    };
+    let Some(src_len) = rowstride.checked_mul(height) else {
+        return false;
+    };
+    let Some(dst_len) = dst_row_bytes.checked_mul(height) else {
+        return false;
+    };
+    if rowstride < src_row_bytes || src.len() < src_len || dst.len() < dst_len {
+        return false;
+    }
+
+    for y in 0..height {
+        let src_start = y * rowstride;
+        let src_row = &src[src_start..src_start + src_row_bytes];
+        let dst_start = y * dst_row_bytes;
+        let dst_row = &mut dst[dst_start..dst_start + dst_row_bytes];
+        if channels == 4 {
+            dst_row.copy_from_slice(src_row);
+            for pixel in dst_row.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        } else {
+            for (pixel, bgra) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                bgra.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+    }
+    true
+}
+
 fn write_shm_frame(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()> {
     let tmp = path.with_extension("bgra.tmp");
     let mut f = OpenOptions::new()
@@ -2563,7 +2602,9 @@ mod tests {
 
     #[test]
     fn copies_cairo_rows_with_and_without_stride_padding() {
-        let src = [1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99];
+        let src = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99,
+        ];
         let mut dst = [0; 16];
         copy_cairo_rows(&src, 2, 2, 10, &mut dst);
         assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
@@ -2572,6 +2613,31 @@ mod tests {
         let tight_src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         copy_cairo_rows(&tight_src, 2, 2, 8, &mut contiguous);
         assert_eq!(contiguous, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
+    fn copies_pixbuf_rgba_rows_to_bgra_with_stride_padding() {
+        let src = [1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99];
+        let mut dst = [0; 16];
+        assert!(copy_pixbuf_to_bgra(&src, 2, 2, 4, 10, &mut dst));
+        assert_eq!(dst, [3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16]);
+    }
+
+    #[test]
+    fn copies_pixbuf_rgb_rows_with_opaque_alpha() {
+        let src = [1, 2, 3, 4, 5, 6];
+        let mut dst = [0; 8];
+        assert!(copy_pixbuf_to_bgra(&src, 2, 1, 3, 6, &mut dst));
+        assert_eq!(dst, [3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn rejects_invalid_pixbuf_layout_without_panicking() {
+        let mut dst = [0; 8];
+        assert!(!copy_pixbuf_to_bgra(&[0; 8], 2, 1, 2, 4, &mut dst));
+        assert!(!copy_pixbuf_to_bgra(&[0; 8], 2, 1, 4, 7, &mut dst));
+        assert!(!copy_pixbuf_to_bgra(&[0; 7], 2, 1, 4, 8, &mut dst));
+        assert!(!copy_pixbuf_to_bgra(&[0; 8], 2, 1, 4, 8, &mut dst[..7]));
     }
 
     fn run_on_gtk_thread<F: FnOnce() + Send + 'static>(f: F) {
