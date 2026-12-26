@@ -3,10 +3,175 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 
 pub const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::collections::HashMap;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const CONSUMER_LEASE_TTL: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub struct ConsumerLeases {
+    leases: HashMap<String, Instant>,
+}
+
+impl ConsumerLeases {
+    pub fn acquire(&mut self, id: String, now: Instant) {
+        self.leases.insert(id, now);
+    }
+
+    pub fn renew(&mut self, id: &str, now: Instant) -> bool {
+        if let Some(last_seen) = self.leases.get_mut(id) {
+            *last_seen = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release(&mut self, id: &str) -> bool {
+        self.leases.remove(id).is_some()
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) {
+        self.leases
+            .retain(|_, last_seen| now.duration_since(*last_seen) < CONSUMER_LEASE_TTL);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leases.is_empty()
+    }
+
+    pub fn validate_attached(&mut self, id: &str, now: Instant) -> bool {
+        self.prune_expired(now);
+        self.renew(id, now)
+    }
+}
+
+fn consumer_leases() -> &'static Mutex<ConsumerLeases> {
+    static LEASES: OnceLock<Mutex<ConsumerLeases>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(ConsumerLeases::default()))
+}
+
+pub fn acquire_consumer() -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let id = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        epoch,
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    consumer_leases()
+        .lock()
+        .unwrap()
+        .acquire(id.clone(), Instant::now());
+    id
+}
+
+pub fn renew_consumer(id: &str) -> bool {
+    let now = Instant::now();
+    let mut leases = consumer_leases().lock().unwrap();
+    leases.prune_expired(now);
+    leases.renew(id, now)
+}
+
+pub fn release_consumer(id: &str) -> bool {
+    consumer_leases().lock().unwrap().release(id)
+}
+
+pub fn rpc_requires_consumer(method: &str) -> bool {
+    !matches!(method, "consumer.acquire" | "consumer.renew" | "consumer.release")
+}
+
+pub fn rpc_requires_strict_consumer(method: &str) -> bool {
+    method == "tab.focus"
+}
+
+pub fn params_without_consumer(method: &str, params: &serde_json::Value) -> serde_json::Value {
+    if !rpc_requires_consumer(method) || rpc_requires_strict_consumer(method) {
+        return params.clone();
+    }
+    let mut clean = params.clone();
+    if let Some(object) = clean.as_object_mut() {
+        object.remove("consumer_id");
+    }
+    clean
+}
+
+pub fn authorize_rpc_params(
+    leases: &mut ConsumerLeases,
+    method: &str,
+    params: &serde_json::Value,
+    now: Instant,
+) -> Result<serde_json::Value, &'static str> {
+    let consumer_id = match params.get("consumer_id") {
+        None => None,
+        Some(serde_json::Value::String(id)) => Some(id.as_str()),
+        Some(_) => return Err("consumer_id must be a string"),
+    };
+    validate_rpc_consumer(leases, method, consumer_id, now)?;
+    Ok(params_without_consumer(method, params))
+}
+
+pub fn authorize_consumer_params(
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let mut leases = consumer_leases().lock().unwrap();
+    authorize_rpc_params(&mut leases, method, params, Instant::now())
+}
+
+pub fn validate_rpc_consumer(
+    leases: &mut ConsumerLeases,
+    method: &str,
+    consumer_id: Option<&str>,
+    now: Instant,
+) -> Result<(), &'static str> {
+    if !rpc_requires_consumer(method) {
+        return Ok(());
+    }
+    let Some(id) = consumer_id else {
+        return if rpc_requires_strict_consumer(method) {
+            Err("consumer_id required")
+        } else {
+            Ok(())
+        };
+    };
+    if leases.validate_attached(id, now) {
+        Ok(())
+    } else {
+        Err("consumer lease expired or unknown")
+    }
+}
+
+pub fn is_consumer_live(id: &str) -> bool {
+    let now = Instant::now();
+    let mut leases = consumer_leases().lock().unwrap();
+    leases.prune_expired(now);
+    leases.leases.contains_key(id)
+}
+
+pub fn live_consumers() -> usize {
+    let now = Instant::now();
+    let mut leases = consumer_leases().lock().unwrap();
+    leases.prune_expired(now);
+    leases.leases.len()
+}
+
+pub fn can_shutdown_daemon(no_tabs: bool, consumers: usize) -> bool {
+    no_tabs && consumers == 0
+}
+
+pub fn should_shutdown_daemon(no_tabs: bool, consumers: usize, idle: Duration) -> bool {
+    can_shutdown_daemon(no_tabs, consumers) && idle >= Duration::from_millis(500)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -94,13 +259,21 @@ pub fn send_rpc(method: &str, params: serde_json::Value) -> Result<serde_json::V
     send_rpc_with_timeout(method, params, Duration::from_secs(10))
 }
 
+/// Send one request to an already running daemon without spawning or retrying it.
+pub fn send_rpc_existing(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let path = socket_path();
+    let stream = UnixStream::connect(&path)
+        .with_context(|| format!("connecting to existing browser daemon at {}", path.display()))?;
+    send_rpc_stream(stream, method, params, Duration::from_secs(10))
+}
+
 pub fn send_rpc_with_timeout(
     method: &str,
     params: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     let path = socket_path();
-    let mut stream = UnixStream::connect(&path).or_else(|_| {
+    let stream = UnixStream::connect(&path).or_else(|_| {
         spawn_daemon().map_err(std::io::Error::other)?;
         // Cold GTK/WebKit start can take seconds; retry with backoff up to the request timeout (cap 10s).
         let deadline = std::time::Instant::now()
@@ -117,6 +290,15 @@ pub fn send_rpc_with_timeout(
             delay = (delay * 2).min(Duration::from_millis(500));
         }
     })?;
+    send_rpc_stream(stream, method, params, timeout)
+}
+
+fn send_rpc_stream(
+    mut stream: UnixStream,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     stream.set_read_timeout(Some(timeout))?;
     let req = RpcRequest {
         id: 1,
@@ -173,6 +355,164 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
+    #[test]
+    fn consumer_lease_keeps_other_panels_alive_and_releases_only_its_own_token() {
+        let now = Instant::now();
+        let mut leases = ConsumerLeases::default();
+        leases.acquire("panel-a".into(), now);
+        leases.acquire("panel-b".into(), now);
+
+        assert!(leases.release("panel-a"));
+        assert!(!leases.is_empty());
+        assert!(!leases.release("unknown"));
+        assert!(leases.renew("panel-b", now + Duration::from_millis(500)));
+        leases.prune_expired(now + Duration::from_millis(1900));
+        assert!(
+            !leases.is_empty(),
+            "renewed consumer must keep daemon alive"
+        );
+    }
+
+    #[test]
+    fn last_consumer_release_and_dead_consumer_expiry_allow_shutdown() {
+        let now = Instant::now();
+        let mut leases = ConsumerLeases::default();
+        leases.acquire("panel".into(), now);
+        assert!(leases.release("panel"));
+        assert!(leases.is_empty());
+
+        leases.acquire("crashed-panel".into(), now);
+        leases.prune_expired(now + CONSUMER_LEASE_TTL);
+        assert!(leases.is_empty());
+    }
+
+    #[test]
+    fn shutdown_requires_no_tabs_no_other_owner_and_idle_grace() {
+        let grace = Duration::from_millis(500);
+        assert!(!should_shutdown_daemon(false, 0, grace));
+        assert!(!should_shutdown_daemon(true, 1, grace));
+        assert!(!should_shutdown_daemon(
+            true,
+            0,
+            grace - Duration::from_millis(1)
+        ));
+        assert!(should_shutdown_daemon(true, 0, grace));
+        assert!(!can_shutdown_daemon(false, 0));
+        assert!(!can_shutdown_daemon(true, 1));
+    }
+
+    #[test]
+    fn attached_lease_is_required_for_panel_rpc_but_legacy_clients_remain_supported() {
+        assert!(rpc_requires_consumer("tab.create"));
+        assert!(!rpc_requires_consumer("consumer.acquire"));
+        assert!(!rpc_requires_consumer("consumer.release"));
+    }
+
+    #[test]
+    fn expired_and_restart_lost_leases_are_rejected_before_dispatch() {
+        let now = Instant::now();
+        let mut daemon = ConsumerLeases::default();
+        daemon.acquire("panel-old".into(), now);
+        assert!(daemon.validate_attached("panel-old", now + Duration::from_millis(1)));
+        assert!(!daemon.validate_attached(
+            "panel-old",
+            now + Duration::from_millis(1) + CONSUMER_LEASE_TTL,
+        ));
+
+        let restarted_daemon = ConsumerLeases::default();
+        assert!(restarted_daemon.is_empty()); // A fresh daemon has no inherited lease state.
+        let mut restarted_daemon = restarted_daemon;
+        assert!(validate_rpc_consumer(
+            &mut restarted_daemon,
+            "tab.create",
+            Some("panel-old"),
+            now,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn concurrent_panel_leases_do_not_revoke_each_other() {
+        let now = Instant::now();
+        let mut daemon = ConsumerLeases::default();
+        daemon.acquire("panel-a".into(), now);
+        daemon.acquire("panel-b".into(), now);
+        assert!(daemon.validate_attached("panel-a", now));
+        assert!(daemon.release("panel-a"));
+        assert!(daemon.validate_attached("panel-b", now + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn stale_panel_create_is_rejected_without_dispatch_and_unleased_cli_stays_compatible() {
+        let now = Instant::now();
+        let mut daemon = ConsumerLeases::default();
+        daemon.acquire("panel".into(), now);
+        let mut create_dispatched = false;
+        let gate = validate_rpc_consumer(
+            &mut daemon,
+            "tab.create",
+            Some("panel"),
+            now + CONSUMER_LEASE_TTL,
+        );
+        if gate.is_ok() { create_dispatched = true; }
+        assert!(gate.is_err());
+        assert!(!create_dispatched, "stale panel request must stop before engine dispatch");
+        assert!(validate_rpc_consumer(&mut daemon, "tab.create", None, now).is_ok());
+    }
+
+    #[test]
+    fn panel_lease_is_envelope_only_and_does_not_break_typed_a3_rpc_params() {
+        let params = serde_json::json!({
+            "tab_id":"qa-tab", "url":"file:///fixture.html",
+            "document_generation":7, "consumer_id":"panel-token"
+        });
+        let clean = params_without_consumer("page.capture_png", &params);
+        assert_eq!(clean, serde_json::json!({
+            "tab_id":"qa-tab", "url":"file:///fixture.html", "document_generation":7
+        }));
+        let renew = serde_json::json!({"consumer_id":"panel-token"});
+        assert_eq!(params_without_consumer("consumer.renew", &renew), renew);
+    }
+
+    #[test]
+    fn authorization_rejects_malformed_or_expired_tokens_and_keeps_legacy_cli_params() {
+        let now = Instant::now();
+        let mut daemon = ConsumerLeases::default();
+        daemon.acquire("live".into(), now);
+        let allowed = authorize_rpc_params(
+            &mut daemon,
+            "tab.create",
+            &serde_json::json!({"url":"file:///fixture.html","consumer_id":"live"}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(allowed, serde_json::json!({"url":"file:///fixture.html"}));
+        assert!(authorize_rpc_params(
+            &mut daemon,
+            "tab.create",
+            &serde_json::json!({"url":"file:///fixture.html","consumer_id":false}),
+            now,
+        )
+        .is_err());
+        assert!(authorize_rpc_params(
+            &mut daemon,
+            "tab.create",
+            &serde_json::json!({"url":"file:///fixture.html","consumer_id":"expired"}),
+            now,
+        )
+        .is_err());
+        assert_eq!(
+            authorize_rpc_params(
+                &mut daemon,
+                "tab.create",
+                &serde_json::json!({"url":"file:///fixture.html"}),
+                now,
+            )
+            .unwrap(),
+            serde_json::json!({"url":"file:///fixture.html"})
+        );
+    }
+
     // One fn for all cases: they share the XDG_RUNTIME_DIR mutation, so they
     // must not run in parallel with each other.
     #[test]
@@ -203,5 +543,40 @@ mod tests {
 
         // Dead socket file left behind: next bind reclaims it.
         let _listener2 = bind_listener().expect("reclaim stale socket");
+    }
+
+    #[test]
+    fn tab_focus_requires_live_consumer_and_preserves_consumer_id() {
+        let mut leases = ConsumerLeases::default();
+        let now = Instant::now();
+        let err = authorize_rpc_params(
+            &mut leases,
+            "tab.focus",
+            &serde_json::json!({ "tab_id": "t1", "focused": true, "generation": 1 }),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err, "consumer_id required");
+
+        let cid = "c1".to_owned();
+        leases.acquire(cid.clone(), now);
+        let ok = authorize_rpc_params(
+            &mut leases,
+            "tab.focus",
+            &serde_json::json!({ "consumer_id": cid, "tab_id": "t1", "focused": true, "generation": 1 }),
+            now,
+        )
+        .expect("live lease must authorize tab.focus");
+        assert_eq!(ok.get("consumer_id").and_then(|v| v.as_str()), Some(cid.as_str()));
+
+        assert!(leases.release(&cid));
+        let expired = authorize_rpc_params(
+            &mut leases,
+            "tab.focus",
+            &serde_json::json!({ "consumer_id": cid, "tab_id": "t1", "focused": true, "generation": 2 }),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(expired, "consumer lease expired or unknown");
     }
 }

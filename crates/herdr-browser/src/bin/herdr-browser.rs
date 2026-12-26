@@ -4,7 +4,7 @@ use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cook
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
 use herdr_browser::engine::{BrowserEngine, DeltaTracker, LoadState, ViewportSpec};
 use herdr_browser::ipc::{
-    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
+    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_existing, send_rpc_with_timeout,
 };
 use herdr_browser::scripts::{
     A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_fill_js_indexed,
@@ -17,6 +17,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -46,6 +47,13 @@ enum DaemonCmd {
 }
 
 #[derive(Subcommand)]
+enum ConsumerAction {
+    Acquire,
+    Renew { consumer_id: String },
+    Release { consumer_id: String },
+}
+
+#[derive(Subcommand)]
 enum DialogCmd {
     /// Accept the pending JavaScript alert/confirm/prompt dialog
     Accept {
@@ -63,10 +71,18 @@ enum DialogCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the fixture-scoped Model Context Protocol server over stdio
+    McpStdio,
     /// Run background WebKitGTK browser daemon (used by herdr-app & CLI)
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCmd>,
+    },
+    /// Hold the shared daemon for one browser pane until release or lease expiry
+    #[command(hide = true)]
+    Consumer {
+        #[command(subcommand)]
+        action: ConsumerAction,
     },
     /// Open URL in a tab (starts daemon automatically); --wait waits for load before returning. On wait failure, the tab remains open.
     Open {
@@ -195,6 +211,9 @@ enum Cmd {
         tab: Option<String>,
         #[arg(long)]
         expect_url: Option<String>,
+        /// Document generation returned by snapshot; rejects references after navigation
+        #[arg(long)]
+        document_generation: Option<u64>,
     },
     /// Fill an input by @eN ref or CSS selector
     Fill {
@@ -209,6 +228,9 @@ enum Cmd {
         tab: Option<String>,
         #[arg(long)]
         expect_url: Option<String>,
+        /// Document generation returned by snapshot; rejects references after navigation
+        #[arg(long)]
+        document_generation: Option<u64>,
     },
     /// Type text key-by-key into an element by @eN ref or CSS selector
     Type {
@@ -483,9 +505,84 @@ fn read_text_arg(positional: Option<String>, flag: Option<String>, from_stdin: b
     Ok(flag.or(positional).unwrap_or_default())
 }
 
+fn run_mcp_stdio() -> Result<()> {
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+    let fixture_url = std::env::var("HERDR_BROWSER_MCP_FIXTURE_URL").ok();
+    let lease_id = Arc::new(Mutex::new(None::<String>));
+    let stop_heartbeat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heartbeat_id = Arc::clone(&lease_id);
+    let heartbeat_stop = Arc::clone(&stop_heartbeat);
+    let heartbeat = std::thread::spawn(move || {
+        while !heartbeat_stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            if heartbeat_stop.load(Ordering::Relaxed) { break; }
+            let id = heartbeat_id.lock().unwrap().clone();
+            if let Some(id) = id {
+                let renewal = send_rpc_existing("consumer.renew", json!({"consumer_id": id}));
+                let expired = renewal.as_ref().map(|v| v.get("renewed").and_then(|b| b.as_bool()) != Some(true)).unwrap_or(true);
+                if expired {
+                    if let Ok(lease) = send_rpc_existing("consumer.acquire", json!({})) {
+                        if let Some(next) = lease.get("consumer_id").and_then(|v| v.as_str()) {
+                            let mut current = heartbeat_id.lock().unwrap();
+                            if current.as_deref() == Some(id.as_str()) {
+                                *current = Some(next.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let transport_id = Arc::clone(&lease_id);
+    let mut server = herdr_browser::mcp::BrowserMcp::new(fixture_url, move |method: &str, mut params: serde_json::Value| {
+        let mut current = transport_id.lock().unwrap();
+        if current.is_none() {
+            let lease = send_rpc_existing("consumer.acquire", json!({}))
+                .map_err(|error| format!("{error:#}"))?;
+            *current = lease.get("consumer_id").and_then(|v| v.as_str()).map(str::to_owned);
+            if current.is_none() { return Err("daemon returned no consumer lease".into()); }
+        }
+        params["consumer_id"] = json!(current.as_deref().unwrap());
+        send_rpc_existing(method, params).map_err(|error| format!("{error:#}"))
+    });
+    let stdin = std::io::stdin();
+    let mut input = BufReader::new(stdin.lock());
+    let mut stdout = std::io::stdout().lock();
+    let mut line = Vec::new();
+    let result = (|| -> Result<()> { loop {
+        line.clear();
+        let count = input.read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            anyhow::bail!("MCP stdio request exceeds 1 MiB cap");
+        }
+        let response = match serde_json::from_slice::<serde_json::Value>(&line) {
+            Ok(request) => server.handle_request(request),
+            Err(error) => Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":null,
+                "error":{"code":-32700,"message":format!("parse error: {error}")}
+            })),
+        };
+        if let Some(response) = response {
+            serde_json::to_writer(&mut stdout, &response)?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        }
+    } Ok(()) })();
+    stop_heartbeat.store(true, Ordering::Relaxed);
+    let _ = heartbeat.join();
+    if let Some(id) = lease_id.lock().unwrap().take() {
+        let _ = send_rpc_existing("consumer.release", json!({"consumer_id": id}));
+    }
+    result
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::McpStdio => run_mcp_stdio(),
         Cmd::Daemon { action } => match action {
             Some(DaemonCmd::Shutdown) => {
                 let res = send_rpc("daemon.shutdown", json!({}))?;
@@ -522,6 +619,24 @@ fn main() -> Result<()> {
         },
         Cmd::AgentHelp => {
             print_agent_help();
+            Ok(())
+        }
+        Cmd::Consumer { action } => {
+            let (method, params, starts_daemon) = match action {
+                ConsumerAction::Acquire => ("consumer.acquire", json!({}), true),
+                ConsumerAction::Renew { consumer_id } => {
+                    ("consumer.renew", json!({ "consumer_id": consumer_id }), false)
+                }
+                ConsumerAction::Release { consumer_id } => {
+                    ("consumer.release", json!({ "consumer_id": consumer_id }), false)
+                }
+            };
+            let response = if starts_daemon { send_rpc(method, params)? }
+                else { send_rpc_existing(method, params)? };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&response)?
+            );
             Ok(())
         }
         Cmd::Open { url, profile, show, wait, timeout_ms } => {
@@ -621,14 +736,31 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Click { target, index, tab, expect_url } => {
-            let res = send_rpc("page.click", target_params(tab, target, index, expect_url))?;
+        Cmd::Click {
+            target,
+            index,
+            tab,
+            expect_url,
+            document_generation,
+        } => {
+            let res = send_rpc(
+                "page.click",
+                target_params(tab, target, index, expect_url, document_generation),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Cmd::Fill { target, index, value, value_stdin, tab, expect_url } => {
+        Cmd::Fill {
+            target,
+            index,
+            value,
+            value_stdin,
+            tab,
+            expect_url,
+            document_generation,
+        } => {
             let text = read_text_arg(None, value, value_stdin)?;
-            let mut params = target_params(tab, target, index, expect_url);
+            let mut params = target_params(tab, target, index, expect_url, document_generation);
             params["value"] = json!(text);
             let res = send_rpc("page.fill", params)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
@@ -887,8 +1019,15 @@ fn target_params(
     target: String,
     index: usize,
     expect_url: Option<String>,
+    document_generation: Option<u64>,
 ) -> serde_json::Value {
-    json!({"tab_id":tab,"target":target,"index":index,"expect_url":expect_url})
+    json!({
+        "tab_id": tab,
+        "target": target,
+        "index": index,
+        "expect_url": expect_url,
+        "document_generation": document_generation
+    })
 }
 
 fn wait_for_page(
@@ -1172,9 +1311,10 @@ fn respond_to_line(
     match serde_json::from_str::<RpcRequest>(line) {
         Ok(req) => {
             let active = rpc_is_active(&req.method, &req.params);
-            let is_shutdown = req.method == "daemon.shutdown";
+            let response = handle_rpc(&req, engine, store, deltas, listener, pending);
+            let is_shutdown = req.method == "daemon.shutdown" && response.ok;
             (
-                handle_rpc(&req, engine, store, deltas, listener, pending),
+                response,
                 active,
                 is_shutdown,
             )
@@ -1521,6 +1661,15 @@ fn run_daemon() -> Result<()> {
                 next_capture_deadline = Some(capture_schedule.deadline(capture_interval));
             }
         }
+        engine.prune_dead_focus_owner(herdr_browser::ipc::is_consumer_live);
+        if herdr_browser::ipc::should_shutdown_daemon(
+            tabs.is_empty(),
+            herdr_browser::ipc::live_consumers(),
+            last_activity_at.elapsed(),
+        ) {
+            shutdown = true;
+            break;
+        }
         std::thread::sleep(capture_poll_sleep(Instant::now(), next_capture_deadline));
     }
     let _ = std::fs::remove_file(herdr_browser::ipc::socket_path());
@@ -1574,7 +1723,13 @@ fn handle_rpc(
     listener: &UnixListener,
     pending: &mut Vec<(UnixStream, String)>,
 ) -> RpcResponse {
-    let res = dispatch_rpc(&req.method, &req.params, engine, store, deltas, listener, pending);
+    let params = match herdr_browser::ipc::authorize_consumer_params(&req.method, &req.params) {
+        Ok(params) => params,
+        Err(error) => return RpcResponse {
+            id: req.id, ok: false, result: None, error: Some(error.into()),
+        },
+    };
+    let res = dispatch_rpc(&req.method, &params, engine, store, deltas, listener, pending);
     match res {
         Ok(val) => RpcResponse {
             id: req.id,
@@ -1601,6 +1756,27 @@ fn dispatch_rpc(
     pending: &mut Vec<(UnixStream, String)>,
 ) -> Result<serde_json::Value> {
     match method {
+        "consumer.acquire" => {
+            Ok(json!({ "consumer_id": herdr_browser::ipc::acquire_consumer() }))
+        }
+        "consumer.renew" => {
+            let consumer_id = p
+                .get("consumer_id")
+                .and_then(|v| v.as_str())
+                .context("consumer_id required")?;
+            Ok(json!({ "renewed": herdr_browser::ipc::renew_consumer(consumer_id) }))
+        }
+        "consumer.release" => {
+            let consumer_id = p
+                .get("consumer_id")
+                .and_then(|v| v.as_str())
+                .context("consumer_id required")?;
+            let released = herdr_browser::ipc::release_consumer(consumer_id);
+            if released {
+                engine.blur_consumer(consumer_id);
+            }
+            Ok(json!({ "released": released }))
+        }
         "tab.create" => {
             let profile = p.get("profile_id").and_then(|v| v.as_str()).unwrap_or("default");
             anyhow::ensure!(
@@ -1683,6 +1859,24 @@ fn dispatch_rpc(
             let zoom = p.get("zoom").and_then(|v| v.as_f64()).unwrap_or(1.0);
             engine.set_zoom(&tab_id, zoom)?;
             Ok(json!({ "zoom": zoom }))
+        }
+        "tab.focus" => {
+            let consumer_id = p
+                .get("consumer_id")
+                .and_then(|v| v.as_str())
+                .context("consumer_id required")?;
+            let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
+            let focused = p
+                .get("focused")
+                .and_then(|v| v.as_bool())
+                .context("focused boolean required")?;
+            let generation = p
+                .get("generation")
+                .and_then(|v| v.as_u64())
+                .context("generation u64 required")?;
+            let applied = engine.set_tab_focus(&tab_id, consumer_id, generation, focused)?;
+            engine.pump_events();
+            Ok(json!({ "ok": true, "applied": applied }))
         }
         "tab.viewport" => {
             let tab_id = resolve_tab_id(engine, p.get("tab_id").and_then(|v| v.as_str()))?;
@@ -2176,6 +2370,45 @@ fn dispatch_rpc(
             pb.savev(path, "png", &[])?;
             Ok(json!({ "path": path, "width": w, "height": h }))
         }
+        "page.capture_png" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CapturePngArgs { tab_id: String, url: String, document_generation: u64 }
+            let args: CapturePngArgs = serde_json::from_value(p.clone()).context("invalid page.capture_png request")?;
+            anyhow::ensure!(args.url.starts_with("file:///") && !args.url.contains('?') && !args.url.contains('#'), "only local fixture URLs are allowed");
+            let tab = engine.list_tabs().into_iter().find(|tab| tab.id == args.tab_id).context("tab not found")?;
+            anyhow::ensure!(tab.url == args.url, "browser_expected_url_mismatch: fixture URL changed");
+            check_document_generation(Some(args.document_generation), tab.document_generation)?;
+            let tab = if tab.frame_seq == 0 || !std::path::Path::new(&tab.shm_path).exists() {
+                engine.ensure_frame_captured(&args.tab_id)?
+            } else { tab };
+            let mut frame = std::fs::File::open(&tab.shm_path).context("no frame captured yet")?;
+            let mut header = [0u8; 8];
+            frame.read_exact(&mut header).context("invalid frame buffer")?;
+            let w = u32::from_le_bytes(header[0..4].try_into()?);
+            let h = u32::from_le_bytes(header[4..8].try_into()?);
+            anyhow::ensure!(w > 0 && w <= 1920 && h > 0 && h <= 1080, "screenshot dimensions exceed 1920x1080");
+            let raw_len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).context("frame size overflow")?;
+            anyhow::ensure!(raw_len <= 8_294_400, "frame exceeds byte limit");
+            let mut bgra = vec![0u8; raw_len];
+            frame.read_exact(&mut bgra).context("truncated frame buffer")?;
+            let mut extra = [0u8; 1];
+            anyhow::ensure!(frame.read(&mut extra)? == 0, "invalid frame buffer length");
+            let mut rgba = Vec::with_capacity(raw_len);
+            for px in bgra.chunks_exact(4) { rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]); }
+            let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+                &gdk_pixbuf::glib::Bytes::from_owned(rgba), gdk_pixbuf::Colorspace::Rgb,
+                true, 8, w as i32, h as i32, (w * 4) as i32,
+            );
+            let png = pixbuf.save_to_bufferv("png", &[]).context("PNG encoding failed")?;
+            anyhow::ensure!(!png.is_empty() && png.len() <= 2_097_152, "encoded PNG exceeds 2097152 byte limit");
+            anyhow::ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG encoder returned invalid data");
+            Ok(json!({
+                "tab_id":args.tab_id,"url":args.url,"document_generation":args.document_generation,
+                "mime_type":"image/png","width":w,"height":h,"byte_len":png.len(),
+                "png_base64":herdr_browser::mcp::encode_base64(&png)
+            }))
+        }
         "profile.list" => Ok(serde_json::to_value(store.list_profiles()?)?),
         "profile.create" => {
             let id = p.get("id").and_then(|v| v.as_str()).context("id required")?;
@@ -2279,7 +2512,16 @@ fn dispatch_rpc(
             let origin = p.get("origin").and_then(|v| v.as_str()).context("origin required")?;
             Ok(serde_json::to_value(find_credentials(origin)?)?)
         }
-        "daemon.shutdown" => Ok(json!({ "ok": true })),
+        "daemon.shutdown" => {
+            anyhow::ensure!(
+                herdr_browser::ipc::can_shutdown_daemon(
+                    engine.list_tabs().is_empty(),
+                    herdr_browser::ipc::live_consumers()
+                ),
+                "daemon_in_use: another browser consumer is active"
+            );
+            Ok(json!({ "ok": true }))
+        }
         "settings.get" => Ok(serde_json::to_value(store.get_settings()?)?),
         "settings.set" => {
             let settings: BrowserSettings = serde_json::from_value(p.clone())?;
@@ -2306,7 +2548,7 @@ fn agent_help_text() -> &'static str {
          \x20 snapshot --json returns structured refs/lines plus tab_id and document_generation\n\
          \x20 text [--selector <target>] [--index <n>] [--expect-url <substr>]\n\
          \x20 query <target> [--attr <name>]... [--prop <name>]... [--all] [--text] [--index <n>]\n\
-         \x20 click <target> [--index <n>] | fill <target> [--index <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
+         \x20 click <target> [--index <n>] [--document-generation <n>] | fill <target> [--index <n>] [--document-generation <n>] [--value <v> | --value-stdin] | type <target> [--index <n>] [<text> | --value <v> | --value-stdin]\n\
          \x20 click/fill accept document_generation from a snapshot to reject stale refs with browser_document_changed.\n\
          \x20 select <target> <value> [--index <n>] | check <target> [--index <n>] | uncheck <target> [--index <n>] | hover <target> [--index <n>] | focus <target> [--index <n>]\n\
          \x20 Targets accept CSS, @eN, role=NAME, label=TEXT, or text=TEXT; --index is 0-based.\n\
@@ -2502,9 +2744,44 @@ mod tests {
     #[test]
     fn target_params_send_action_index() {
         assert_eq!(
-            target_params(Some("tab".into()), "text=Send".into(), 2, Some("/form".into())),
-            json!({"tab_id":"tab","target":"text=Send","index":2,"expect_url":"/form"})
+            target_params(
+                Some("tab".into()),
+                "text=Send".into(),
+                2,
+                Some("/form".into()),
+                Some(17),
+            ),
+            json!({
+                "tab_id":"tab", "target":"text=Send", "index":2,
+                "expect_url":"/form", "document_generation":17
+            })
         );
+    }
+
+    #[test]
+    fn target_params_keep_generation_optional_for_legacy_calls() {
+        assert_eq!(
+            target_params(Some("tab".into()), "#submit".into(), 0, None, None),
+            json!({
+                "tab_id":"tab", "target":"#submit", "index":0,
+                "expect_url":null, "document_generation":null
+            })
+        );
+    }
+
+    #[test]
+    fn action_generation_from_before_navigation_is_rejected() {
+        let params = target_params(
+            Some("tab-1".into()),
+            "@e1".into(),
+            0,
+            Some("file:///fixture.html".into()),
+            Some(4),
+        );
+        let stale_generation = params["document_generation"].as_u64();
+
+        let error = check_document_generation(stale_generation, 5).unwrap_err();
+        assert!(format!("{error:#}").contains("browser_document_changed"));
     }
 
     #[test]
