@@ -59,8 +59,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Match release's glibc floor. Linux-only: see header comment.
-          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          # ubuntu-24.04: android-video (default feature) needs ffmpeg >= 6.1
+          # (sws_scale_frame/AV_PIX_FMT_VAAPI); 22.04 ships ffmpeg 4.4 and
+          # herdr-shell does not compile there. Tests only; release.yml
+          # keeps its own runner/glibc floor. Linux-only: see header.
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
