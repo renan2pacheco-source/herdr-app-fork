@@ -10,7 +10,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -441,6 +441,7 @@ pub(crate) struct WaylandClientState {
 #[derive(Clone)]
 struct PresentationFeedbackContext {
     surface_id: u64,
+    submit_id: u64,
     submit_ns: Option<u128>,
 }
 
@@ -449,6 +450,7 @@ struct PresentationFeedbackContext {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentationFeedbackRecord {
     pub surface_id: u64,
+    pub submit_id: u64,
     pub presented: bool,
     pub timestamp_ns: Option<u128>,
     pub refresh_ns: Option<u32>,
@@ -457,6 +459,17 @@ pub struct PresentationFeedbackRecord {
 }
 
 const PRESENTATION_FEEDBACK_CAPACITY: usize = 4096;
+static PRESENTATION_SUBMIT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_presentation_submit_id() -> u64 {
+    PRESENTATION_SUBMIT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn unix_timestamp_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos())
+}
 
 struct PresentationFeedbackQueue(Mutex<VecDeque<PresentationFeedbackRecord>>);
 
@@ -682,7 +695,11 @@ impl WaylandClientState {
 pub struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
 impl WaylandClientStatePtr {
-    pub(crate) fn request_presentation_feedback(&self, surface: &wl_surface::WlSurface) {
+    pub(crate) fn request_presentation_feedback(
+        &self,
+        surface: &wl_surface::WlSurface,
+        submit_id: u64,
+    ) {
         if !PRESENTATION_FEEDBACK_ENABLED.load(Ordering::Acquire) {
             return;
         }
@@ -697,6 +714,7 @@ impl WaylandClientStatePtr {
             &state.globals.qh,
             PresentationFeedbackContext {
                 surface_id,
+                submit_id,
                 submit_ns: state.presentation_clock_id.and_then(clock_ns),
             },
         );
@@ -1831,6 +1849,7 @@ fn presented_feedback_record(
         .and_then(|duration| u64::try_from(duration).ok());
     PresentationFeedbackRecord {
         surface_id: context.surface_id,
+        submit_id: context.submit_id,
         presented: true,
         timestamp_ns,
         refresh_ns: Some(refresh_ns),
@@ -1842,6 +1861,7 @@ fn presented_feedback_record(
 fn discarded_feedback_record(context: &PresentationFeedbackContext) -> PresentationFeedbackRecord {
     PresentationFeedbackRecord {
         surface_id: context.surface_id,
+        submit_id: context.submit_id,
         presented: false,
         timestamp_ns: None,
         refresh_ns: None,
@@ -1885,6 +1905,16 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationFeed
             wp_presentation_feedback::Event::SyncOutput { .. } => return,
             _ => return,
         };
+        log::debug!(
+            "wayland_presentation phase=feedback submit_id={} surface_id={} presented={} timestamp_unix_ns={} presentation_clock_ns={:?} refresh_ns={:?} flags={}",
+            context.submit_id,
+            record.surface_id,
+            record.presented,
+            unix_timestamp_ns(),
+            record.timestamp_ns,
+            record.refresh_ns,
+            record.flags
+        );
         presentation_feedback_queue().push(record);
     }
 }
@@ -1921,6 +1951,13 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_callback::Event::Done { .. } = event {
+            log::debug!(
+                "wayland_presentation phase=wayland_frame_callback surface_id={surface_id:?} window_found={} timestamp_unix_ns={}",
+                get_window(&mut state.get_client().borrow_mut(), surface_id).is_some(),
+                unix_timestamp_ns()
+            );
+        }
         let client = state.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
@@ -3450,6 +3487,7 @@ mod tests {
         for surface_id in 0..=PRESENTATION_FEEDBACK_CAPACITY as u64 {
             queue.push(PresentationFeedbackRecord {
                 surface_id,
+                submit_id: surface_id + 100,
                 presented: true,
                 timestamp_ns: Some(u128::from(surface_id)),
                 refresh_ns: Some(16_666_667),
@@ -3472,6 +3510,7 @@ mod tests {
             for surface_id in 0..1000 {
                 producer_queue.push(PresentationFeedbackRecord {
                     surface_id,
+                    submit_id: surface_id + 100,
                     presented: true,
                     timestamp_ns: None,
                     refresh_ns: None,
@@ -3503,10 +3542,12 @@ mod tests {
     fn presented_feedback_has_timestamp_and_latency_but_discarded_does_not() {
         let context = PresentationFeedbackContext {
             surface_id: 42,
+            submit_id: 7,
             submit_ns: Some(100),
         };
         let presented = presented_feedback_record(&context, Some(150), 16_000_000, 5);
         assert_eq!(presented.surface_id, 42);
+        assert_eq!(presented.submit_id, 7);
         assert!(presented.presented);
         assert_eq!(presented.timestamp_ns, Some(150));
         assert_eq!(presented.refresh_ns, Some(16_000_000));
@@ -3515,6 +3556,7 @@ mod tests {
 
         let discarded = discarded_feedback_record(&context);
         assert_eq!(discarded.surface_id, 42);
+        assert_eq!(discarded.submit_id, 7);
         assert!(!discarded.presented);
         assert_eq!(discarded.timestamp_ns, None);
         assert_eq!(discarded.refresh_ns, None);

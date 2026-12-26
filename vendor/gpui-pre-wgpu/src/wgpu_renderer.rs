@@ -1144,12 +1144,13 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
-        self.draw_with_pre_present_hook(scene, || {})
+        self.draw_with_pre_present_hook(scene, None, || {})
     }
 
     pub fn draw_with_pre_present_hook(
         &mut self,
         scene: &Scene,
+        submit_id: Option<u64>,
         before_present: impl FnOnce(),
     ) -> bool {
         #[cfg(target_family = "wasm")]
@@ -1231,6 +1232,15 @@ impl WgpuRenderer {
 
         self.scene_valid = true;
         before_present();
+        if let Some(submit_id) = submit_id {
+            log::debug!(
+                "wayland_presentation phase=queue_present submit_id={} timestamp_unix_ns={}",
+                submit_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos())
+            );
+        }
         core.resources.queue.present(frame);
         true
     }

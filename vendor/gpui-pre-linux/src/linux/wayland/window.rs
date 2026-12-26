@@ -2096,9 +2096,33 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw_with_pre_present_hook(scene, || {
-            client.request_presentation_feedback(&surface);
-        }) {
+        let submit_id = super::next_presentation_submit_id();
+        log::debug!(
+            "wayland_presentation phase=gpui_draw submit_id={} timestamp_unix_ns={}",
+            submit_id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        let submitted = renderer.draw_with_pre_present_hook(scene, Some(submit_id), || {
+            log::debug!(
+                "wayland_presentation phase=submit submit_id={} timestamp_unix_ns={}",
+                submit_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos())
+            );
+            client.request_presentation_feedback(&surface, submit_id);
+        });
+        log::debug!(
+            "wayland_presentation phase=draw_result submit_id={} submitted={} timestamp_unix_ns={}",
+            submit_id,
+            submitted,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        );
+        if submitted {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
