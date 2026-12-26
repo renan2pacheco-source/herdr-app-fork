@@ -142,6 +142,52 @@ pub fn send_rpc_with_timeout(
     }
 }
 
+pub fn send_shutdown_rpc() -> Result<serde_json::Value> {
+    send_shutdown_rpc_at(&socket_path())
+}
+
+fn send_shutdown_rpc_at(path: &std::path::Path) -> Result<serde_json::Value> {
+    let Some(mut stream) = connect_shutdown(path)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = RpcRequest {
+        id: 1,
+        method: "daemon.shutdown".to_owned(),
+        params: serde_json::json!({}),
+    };
+    let line = serde_json::to_string(&request)? + "\n";
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    let response: RpcResponse = serde_json::from_str(&response).context("invalid RPC reply")?;
+    if response.ok {
+        Ok(response.result.unwrap_or(serde_json::Value::Null))
+    } else {
+        anyhow::bail!(response.error.unwrap_or_else(|| "unknown error".to_owned()))
+    }
+}
+
+fn connect_shutdown(path: &std::path::Path) -> Result<Option<UnixStream>> {
+    match UnixStream::connect(path) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_socket() => Ok(None),
+                Err(metadata_error)
+                    if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Ok(None)
+                }
+                _ => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn spawn_daemon() -> Result<()> {
     let exe = std::env::current_exe()?;
     let state_dir = crate::storage::default_state_dir();
@@ -172,6 +218,35 @@ fn spawn_daemon() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn lifecycle_shutdown_missing_socket_does_not_start_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("browser.sock");
+        assert_eq!(
+            send_shutdown_rpc_at(&path).expect("idempotent shutdown"),
+            serde_json::Value::Null
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn lifecycle_shutdown_stale_socket_is_idempotent_without_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("browser.sock");
+        let listener = UnixListener::bind(&path).expect("bind private test socket");
+        drop(listener);
+        assert!(std::fs::symlink_metadata(&path)
+            .expect("stale socket remains")
+            .file_type()
+            .is_socket());
+
+        assert_eq!(
+            send_shutdown_rpc_at(&path).expect("idempotent stale shutdown"),
+            serde_json::Value::Null
+        );
+        assert!(path.exists(), "shutdown must not unlink stale socket");
+    }
 
     // One fn for all cases: they share the XDG_RUNTIME_DIR mutation, so they
     // must not run in parallel with each other.

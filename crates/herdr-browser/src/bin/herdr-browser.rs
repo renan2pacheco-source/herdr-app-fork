@@ -4,7 +4,7 @@ use herdr_browser::cookies_import::{find_firefox_cookie_dbs, parse_netscape_cook
 use herdr_browser::engine::webkit::{WebKitEngine, start_picker_script};
 use herdr_browser::engine::{BrowserEngine, DeltaTracker, LoadState, ViewportSpec};
 use herdr_browser::ipc::{
-    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout,
+    RpcRequest, RpcResponse, bind_listener, send_rpc, send_rpc_with_timeout, send_shutdown_rpc,
 };
 use herdr_browser::scripts::{
     A11Y_SNAPSHOT_JS, PASSWORD_READ_ON_CONSENT_JS, action_check_js, action_fill_js_indexed,
@@ -488,7 +488,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Daemon { action } => match action {
             Some(DaemonCmd::Shutdown) => {
-                let res = send_rpc("daemon.shutdown", json!({}))?;
+                let res = send_shutdown_rpc()?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 Ok(())
             }
