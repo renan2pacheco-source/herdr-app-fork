@@ -6,10 +6,16 @@ use std::collections::HashMap;
 pub mod webkit;
 
 pub mod selection;
+pub mod sidecar;
 
 pub use selection::{
     EngineCapabilities, EngineInfo, EngineKind, FallbackNotice, capability_report,
     resolve_for_startup, resolve_requested,
+};
+pub use sidecar::{
+    HealthReport, SidecarHealth, SIDECAR_BIN_ENV, SIDECAR_DEFAULT_BIN, SIDECAR_HEALTH_ARG,
+    SIDECAR_PROTOCOL_VERSION, SHM_HEADER_BYTES, SHM_MAGIC, SHM_PIXEL_FORMAT, SHM_SLOTS,
+    probe_sidecar,
 };
 
 fn default_scale() -> f64 {

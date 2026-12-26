@@ -174,3 +174,26 @@ Nenhum código de terceiro é copiado neste plano. Porte futuro exige verificaç
 1. Slice 1: seleção/capability/validação + persistência (este plano), testes leves e commit escopado.
 2. Check de integração default (`cargo check`/`cargo test` no crate) quando liberado por lock/recursos; se faltar `webkit2gtk-4.1-dev`, reportar bloqueio exato sem instalar.
 3. Só depois: spike Servo time-boxed (critérios do ramo 1A) ou desenho do sidecar CEF on-demand (ramo 1B/2), com harness sintético e fallback explícito.
+
+## 8. pilotos headless separados: Blood Browser (leitura) vs Obscura (interação)
+
+Rastreabilidade do plano autoritativo:
+
+- **P0-HD1** — contrato mínimo do sidecar CEF futuro: JSON-RPC (envelope `RpcRequest/RpcResponse`; métodos `engine.health`, `engine.shutdown`, `tab.create`, `tab.close`, `page.navigate`, `page.eval`) + SHM `HRING02` (header de 96 bytes, 3 slots, BGRA) e **healthcheck real** (`crates/herdr-browser/src/engine/sidecar.rs`). CEF só fica `available=true` quando um binário real existe, executa e responde `--healthcheck` com relatório compatível; sem binário é `absent`/`incompatible` e `EngineKind::Cef` permanece indisponível. Stub de teste exercita a mecânica do processo, mas não é o binário CEF e não liga a capability de produção.
+- **P0-HD2** — fixture HTTP local 100% sintética, sem credenciais/cookies/tokens/requests externos: [`docs/qa/fixtures/sidecar-smoke.html`](./fixtures/sidecar-smoke.html) (JS/DOM, botão, imagem SVG data-URI), servida por helper de teste em `engine/sidecar.rs`. O smoke de JS/clique/screenshot roda num engine; CEF ainda não existe, então não é simulado.
+
+Benchmark cloud **56/56** reportado (Blood Browser 0.1.1 vs Obscura 0.2.9; valores do BRIEF/plano mestre, **não re-medidos** neste worktree):
+
+| métrica | Blood 0.1.1 | Obscura 0.2.9 |
+|---|---:|---:|
+| HTML p50 | 5.95 ms | 14.67 ms |
+| JS p50 | 5.94 ms | 15.09 ms |
+| RSS JS | 13.74 MiB | 32.01 MiB |
+| click | 75.60 ms | 16.81 ms |
+| screenshot | 72.10 ms | 43.80 ms |
+
+Design de pilotos separados (headless é ferramenta de agente, **não** engine visual do painel e não substitui WebKit nem o sidecar CEF on-demand):
+
+- **Blood Browser — perfil de leitura/extração read-only:** fetch, markdown, links e extração estruturada; sem ações de escrita, clique ou transação. Menor RSS e latência de carregamento no benchmark; indicado para varredura/leitura em massa. Sessão efêmera, sem cookie/login real.
+- **Obscura 0.2.9 — perfil de interação:** clique, digitação, eval, navegação e screenshot (backends `chrome/lightpanda/obscura/firefox` via `agent-browser`). Mais rápido em click/screenshot no benchmark; indicado quando a tarefa exige agir na página. Não publica frame SHM/`frame_seq` para o GPUI, logo não é `BrowserEngine` de aba.
+- **Regra comum:** nenhum dos dois automatiza login ou sessão privada; perfis isolados/efêmeros; sem cookies reais; sem dependência pesada embutida no app. Headless fica separado do engine visual (WebKit hoje; CEF sidecar como futuro backend sob demanda com fallback explícito).

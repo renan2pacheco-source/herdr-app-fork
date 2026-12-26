@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Herdr sidecar smoke fixture</title>
+  <!--
+    P0-HD2 synthetic local fixture for a future CEF sidecar / WebKit smoke.
+    Served over http://127.0.0.1:<port>/ only. No credentials, cookies, tokens,
+    external requests or real profiles. The image is an inline SVG data URI.
+    Future engine smoke: open page, read #out ("dom-ready:4"), click #btn and
+    expect #out="clicked", then capture a screenshot. The HTTP-level test in
+    engine/sidecar.rs only verifies serving + markup; JS/DOM/click run in an
+    engine, which does not exist for CEF yet (not simulated).
+  -->
+</head>
+<body data-smoke="herdr-sidecar" data-purpose="synthetic-smoke">
+  <h1 id="title">sidecar smoke</h1>
+  <button id="btn" type="button">go</button>
+  <div id="out">pending</div>
+  <img id="pic" alt="synthetic green square" width="16" height="16"
+       src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='%234caf50'/></svg>">
+  <script>
+    (function () {
+      var out = document.getElementById('out');
+      var btn = document.getElementById('btn');
+      btn.addEventListener('click', function () {
+        out.textContent = 'clicked';
+      });
+      out.textContent = 'dom-ready:' +
+        document.querySelectorAll('#title,#btn,#out,#pic').length;
+    })();
+  </script>
+</body>
+</html>
