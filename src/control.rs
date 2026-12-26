@@ -184,11 +184,13 @@ pub fn client(args: &[String]) -> i32 {
         Err(e) => return fail(&format!("no Herdr window at {}: {e}", socket().display())),
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
-    let mut line = String::new();
-    if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() || BufReader::new(&stream).read_line(&mut line).is_err() {
+    if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
         return fail("the window hung up");
     }
-    let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    let reply = match read_reply(BufReader::new(&stream)) {
+        Ok(reply) => reply,
+        Err(error) => return fail(&error),
+    };
     if args.first().is_some_and(|v| v == "shot") {
         if let Some(error) = reply.get("error") {
             return fail(error.as_str().unwrap_or("screenshot failed"));
@@ -267,9 +269,37 @@ fn fail(message: &str) -> i32 {
     2
 }
 
+fn read_reply(mut reader: impl BufRead) -> Result<Value, String> {
+    let mut line = String::new();
+    if reader
+        .read_line(&mut line)
+        .map_err(|_| "the window hung up".to_owned())?
+        == 0
+    {
+        return Err("the window hung up".into());
+    }
+    serde_json::from_str(&line).map_err(|e| format!("the window returned invalid JSON: {e}"))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_reply_rejects_eof() {
+        assert!(read_reply(&b""[..]).is_err());
+    }
+
+    #[test]
+    fn command_reply_rejects_invalid_json() {
+        assert!(read_reply(&b"not json\n"[..]).is_err());
+    }
+
+    #[test]
+    fn command_reply_keeps_valid_object() {
+        let reply = read_reply(&br#"{"ok":true,"count":2}"#[..]).unwrap();
+        assert_eq!(reply, json!({"ok": true, "count": 2}));
+    }
 
     #[test]
     fn flag_values_that_parse_as_json_are_json() {
